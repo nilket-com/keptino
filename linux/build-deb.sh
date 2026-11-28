@@ -5,7 +5,9 @@
 #   linux/build-deb.sh [--sign KEY] [OUTDIR]
 # OUTDIR (default target/deb) receives the .deb, SHA256SUMS and BUILDINFO,
 # the record of what built it. --sign KEY adds SHA256SUMS.sig with an SSH
-# signing key (ssh-keygen -Y sign, namespace keptino-release).
+# signing key (ssh-keygen -Y sign, namespace keptino-release), then checks
+# it against allowed_signers (ADR 0047). For a key held by ssh-tpm-agent,
+# KEY is its .pub file and SSH_AUTH_SOCK the agent's socket.
 set -euo pipefail
 sign_key=
 if [[ ${1:-} == --sign ]]; then
@@ -30,7 +32,14 @@ dirty=no
 # The binary names its sources in panic and log locations; these prefixes
 # replace the builder's paths, so neither the user name nor the checkout
 # location reaches the package. trim-paths is not yet stable.
-export RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$root=/keptino"
+# Generic standard library code compiled into these crates names its
+# source too: under rustup's rust-src component, inside the builder's home,
+# when that is installed. It is mapped back to the /rustc/<commit> path the
+# precompiled library already uses, so a build with or without rust-src
+# gives the same bytes.
+sysroot=$(rustc --print sysroot)
+rustc_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+export RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$root=/keptino --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$rustc_commit"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/reproducible}
 
 heavy=
@@ -50,6 +59,8 @@ deb=$(cd "$out" && ls keptino_*.deb)
 (cd "$out" && sha256sum "$deb" BUILDINFO >SHA256SUMS)
 if [[ -n $sign_key ]]; then
 	ssh-keygen -q -Y sign -f "$sign_key" -n keptino-release "$out/SHA256SUMS"
+	# A signature by a key users cannot check against is no release.
+	"$linux/verify-release.sh" "$out"
 fi
 printf 'Built %s\n' "$out/$deb"
 cat "$out/SHA256SUMS"

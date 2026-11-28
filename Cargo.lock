@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "keptino"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64ct",

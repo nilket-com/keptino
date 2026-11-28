@@ -19,6 +19,8 @@ run cargo clippy --workspace --all-targets --locked -- -D warnings
 run cargo test --workspace --locked
 # The system call filter on every Linux target it is built for (ADR 0029).
 run linux/seccomp-targets.sh
+# A signed release verifies, and a tampered or unsigned one does not (ADR 0047).
+run linux/verify-release-test.sh
 # Advisories: the accepted list in .cargo/audit.toml applies; a finding fails the gate.
 run cargo audit
 run python3 -B ci/test_commit_subjects.py

@@ -1,0 +1,6 @@
+# The keys that may sign Keptino releases (ADR 0047). linux/verify-release.sh
+# checks SHA256SUMS.sig against this file with ssh-keygen -Y verify.
+# Primary: ECDSA P-256 sealed in the release host's TPM (ssh-tpm-agent), PIN on every use.
+keptino-release namespaces="keptino-release" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCCwjZoWpq0XVPXejfGMKqsoKRJTbZwpcZFpJJ4xI5Hdc6kxZTsuRsS91OSR+RXkw3oNPygJjLPRQmZgzw+gkuo= keptino_tpm
+# Backup: ed25519 kept offline under a passphrase, used only if the primary is lost.
+keptino-release namespaces="keptino-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHll79Hc3HKmTTx+IcGulibyzgqujnRvHKyPG639eiB8 keptino
