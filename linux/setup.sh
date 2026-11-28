@@ -263,7 +263,7 @@ require_installed_keptino() {
 provision_pepper() {
     printf 'Deriving pepper from your original seed (requires 4 GiB of memory)...\n'
     systemd-ask-password -n "Enter original pepper seed:" | \
-        /usr/bin/keptino --derive-pepper | \
+        ../ci/heavy /usr/bin/keptino --derive-pepper | \
         systemd-creds encrypt --user --name=pepper - "$temp_dir/pepper.cred"
     local pepper
     pepper=$(systemd-creds decrypt --user --name=pepper "$temp_dir/pepper.cred" -)
@@ -438,7 +438,7 @@ if ! cargo deb --version >/dev/null 2>&1; then
     # --force: cargo skips a crate it has on record even when the binary is broken.
     # The version is pinned because `cargo install` ignores the dependency
     # cooldown in .cargo/config.toml; bump it deliberately after review.
-    cargo install cargo-deb --version 3.6.3 --locked --force
+    ../ci/heavy cargo install cargo-deb --version 3.6.3 --locked --force
     cargo deb --version >/dev/null
 fi
 require_credential_tools systemd-creds systemd-ask-password

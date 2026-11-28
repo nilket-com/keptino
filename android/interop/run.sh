@@ -10,6 +10,9 @@
 #                         the app on a device, say) with the fixture password
 #                         and pepper, and print its entries
 set -euo pipefail
+if [[ ${KEPTINO_HEAVY_ENTRY:-} != "$$" ]]; then
+	exec "$(dirname -- "$0")/../../ci/heavy" bash "$0" "$@"
+fi
 cd "$(dirname "$0")"
 # The workspace's target directory, wherever Cargo resolves it.
 target_dir=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')

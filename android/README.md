@@ -323,12 +323,18 @@ For the full emulator check, use the committed Linux fixtures. Build both APKs w
 `./gradlew assembleDebug assembleDebugAndroidTest`, and run:
 
 ```sh
-python3 test-emulator.py --serial emulator-5556
+python3 test-emulator.py --avd keptino-api37 --memory 2048
 ```
 
-Use the serial printed by `adb devices` and a dedicated emulator with no existing
-screen lock. The script sets a temporary test PIN (default `1234`, configurable
-with `--device-pin`) and clears it at the end. It exercises the real system
+The runner starts the AVD under the host resource limits, waits for Android,
+and shuts it down before checking the resulting files on Linux. Use a dedicated
+AVD with no existing screen lock. The emulator selects its graphics backend
+automatically. Use `--gpu host` to select the host GPU. Use `--serial SERIAL` for an externally
+managed emulator. If its launcher already holds the host lock, invoke the
+tests inside that same job. For a targeted test, append `-- COMMAND [ARG ...]`.
+The command inherits the managed emulator's `ANDROID_SERIAL`. The full suite
+sets a temporary test PIN (default `1234`, configurable with `--device-pin`)
+and clears it at the end. It exercises the real system
 credential prompt, canceled reads and writes, and migration of legacy setup.
 The script starts an isolated Backblaze
 mock and connects through `adb reverse`; it does not depend on emulator host-IP
@@ -340,20 +346,15 @@ Logs and outputs are under `build/reports/interop/`.
 
 To exercise the 4 GiB Argon2id fixture through both editor paths, add
 `--argon2-4gib`. That run previously passed on the Android 17 (API 37)
-x86-64 emulator with 8.5 GiB of guest RAM. The following example starts
-an emulator for the ordinary suite. For the 4 GiB run, increase
-`-memory` to 8704 MiB or more.
+x86-64 emulator with 8.5 GiB of guest RAM. Use `--memory 8704` or more for the 4 GiB run. Create the AVD using the SDK tools.
 
 ```sh
 sdkmanager 'emulator' 'system-images;android-37.0;default;x86_64'
 printf 'no\n' | avdmanager create avd --name keptino-api37 \
   --package 'system-images;android-37.0;default;x86_64' --device pixel_6
-"$ANDROID_HOME/emulator/emulator" -avd keptino-api37 -memory 2048 -cores 4 \
-  -no-window -no-audio -no-snapshot -gpu software
 ```
 
-Start the emulator in another terminal, wait for Android to boot, then run the
-test script. The test script replaces the debug application's test setup and
+The test script replaces the debug application's test setup and
 vault files; use a dedicated emulator with no personal vaults. A real phone has
 not been used to validate memory availability or OEM lifecycle behavior.
 

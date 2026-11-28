@@ -12,6 +12,9 @@
 #                                            a node you run, with a
 #                                            certificate this machine trusts
 set -euo pipefail
+if [[ ${KEPTINO_HEAVY_ENTRY:-} != "$$" ]]; then
+	exec "$(dirname -- "$0")/../ci/heavy" bash "$0" "$@"
+fi
 cd "$(dirname "$0")/.."
 
 remote_host=

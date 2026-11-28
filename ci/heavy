@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Run one foreground command within Keptino's shared host resource budget."""
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+
+
+LOCK = "/tmp/keptino-heavy.lock"
+
+
+def launch_args(command):
+    # An entry-point script can recognize its own re-exec. Children have
+    # different PIDs and go through the runner when invoked independently.
+    return ["sh", "-c", 'export KEPTINO_HEAVY_ENTRY=$$; exec "$@"', "ci/heavy", *command]
+
+
+def existing_owner(fd):
+    # Also interoperate with the original 'flock /tmp/keptino-heavy.lock -c ...'.
+    st = os.fstat(fd)
+    for row in Path("/proc/locks").read_text().splitlines():
+        fields = row.split()
+        if fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
+            continue
+        major, minor, inode = fields[5].split(":")
+        if (int(major, 16), int(minor, 16), int(inode)) == (
+            os.major(st.st_dev), os.minor(st.st_dev), st.st_ino
+        ):
+            return int(fields[4])
+    return None
+
+
+def ancestor(pid):
+    parent = os.getpid()
+    while pid and parent > 1:
+        if parent == pid:
+            return True
+        try:
+            parent = int(Path(f"/proc/{parent}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except FileNotFoundError:
+            break
+    return False
+
+
+def run(command):
+    args = launch_args(command)
+    if sys.platform != "linux":
+        os.execvp(args[0], args)
+    if re.search(r"/keptino-heavy-\d+\.scope(?:/|$)", Path("/proc/self/cgroup").read_text().strip()):
+        os.execvp(args[0], args)
+
+    # Open existing files read-only, including locks created by another UID.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(LOCK, flags)
+    except FileNotFoundError:
+        # linux/setup.sh uses umask 077. Create a lock that other users can
+        # open read-only, while preserving the job's original umask.
+        mask = os.umask(0)
+        try:
+            try:
+                fd = os.open(LOCK, flags | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                fd = os.open(LOCK, flags)
+        finally:
+            os.umask(mask)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SystemExit(f"Expected a regular file at {LOCK}")
+        owner = existing_owner(fd)
+        if not ancestor(owner):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("Waiting for the Keptino heavy-job lock.", file=sys.stderr, flush=True)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        subprocess.run(["free", "-g"], stdout=sys.stderr, check=True)
+        manager = shutil.which("systemd-run") and shutil.which("systemctl") and subprocess.run(
+            ["systemctl", "--user", "show", "--property=Version", "--value"], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        ).returncode == 0
+        if not manager:
+            print("No systemd user manager. Running with the host lock only.", file=sys.stderr)
+            return subprocess.call(args)
+
+        memory = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, value = line.split(":", 1)
+            if key in ("MemTotal", "MemAvailable"):
+                memory[key] = int(value.split()[0]) * 1024
+        maximum = min(memory["MemTotal"] * 2 // 3, memory["MemAvailable"] * 3 // 4)
+        high = maximum * 9 // 10
+        quota = max(100, len(os.sched_getaffinity(0)) * 50)
+        unit = f"keptino-heavy-{os.getpid()}.scope"
+        print(f"{unit}  MemoryHigh={high >> 20} MiB  MemoryMax={maximum >> 20} MiB  "
+              f"CPUQuota={quota}%", file=sys.stderr, flush=True)
+        try:
+            return subprocess.call([
+                "systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+                "--description=Keptino heavy job", f"--unit={unit}",
+                f"--property=MemoryHigh={high}", f"--property=MemoryMax={maximum}",
+                f"--property=CPUQuota={quota}%", *args
+            ])
+        finally:
+            # The foreground command may have spawned a daemon. Reap remaining
+            # scope members before another job can take the lock.
+            subprocess.run(["systemctl", "--user", "stop", unit],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: ci/heavy COMMAND [ARG ...]")
+        print("Queue on /tmp/keptino-heavy.lock and run in a CPU- and memory-limited systemd user scope.")
+        print("Example: ci/heavy cargo build --release")
+        sys.exit(0 if len(sys.argv) > 1 else 2)
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+    try:
+        status = run(sys.argv[1:])
+        sys.exit(status if status >= 0 else 128 - status)
+    except KeyboardInterrupt:
+        sys.exit(130)

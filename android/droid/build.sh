@@ -2,6 +2,9 @@
 # Cross-compiles the vault core and places it where Gradle packages it.
 # Only 64-bit ABIs: unlocking a vault needs a 4 GiB allocation.
 set -euo pipefail
+if [[ ${KEPTINO_HEAVY_ENTRY:-} != "$$" ]]; then
+	exec "$(dirname -- "$0")/../../ci/heavy" bash "$0" "$@"
+fi
 cd "$(dirname "$0")"
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}

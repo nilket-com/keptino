@@ -45,3 +45,24 @@ with the operator. These rules keep that safe.
   commit-history check. Dependencies resolve under the seven-day cooldown in
   `.cargo/config.toml`; override one crate only for a published security fix.
 - Codex's Android device and emulator checks run from `android/`.
+
+## Heavy jobs on the build host
+
+Use `ci/heavy COMMAND [ARG ...]` for ad hoc release builds, workspace tests
+and 4 GiB derivations. The CI gate, Gradle wrapper, native Android build,
+interop and RustFS checks, and the heavy steps in Linux setup enter it
+automatically. For an emulator run, use `android/test-emulator.py --avd NAME`.
+It holds the lock from startup through shutdown. Nested runners share the
+outer job's limits.
+
+On Linux the runner queues on `/tmp/keptino-heavy.lock` and prints `free -g`
+after acquiring it. On a systemd user session it starts one transient scope.
+The memory ceiling is the smaller of two thirds of total RAM and three quarters
+of available RAM at launch. Reclaim starts at 90% of that ceiling. The CPU
+quota is half the CPUs available to the caller, with a minimum of one CPU.
+Linux hosts without a systemd user manager report that they are using the
+lock alone. A scope setup failure stops the command.
+
+Run `python3 ci/test_heavy.py -v` directly on the Linux build host to check
+contention, cancellation, daemon cleanup and lock-only operation. It starts
+independent jobs and needs to run outside an existing job scope.

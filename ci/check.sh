@@ -2,6 +2,9 @@
 # The repository-owned gate, run on a machine the project controls before a
 # push. Android device and emulator checks live under android/.
 set -euo pipefail
+if [[ ${KEPTINO_HEAVY_ENTRY:-} != "$$" ]]; then
+	exec "$(dirname -- "$0")/heavy" bash "$0" "$@"
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"

@@ -182,4 +182,8 @@ APP_ARGS=`save "$@"`
 # Collect all arguments for the java command, following the shell quoting and substitution rules
 eval set -- $DEFAULT_JVM_OPTS $JAVA_OPTS $GRADLE_OPTS "\"-Dorg.gradle.appname=$APP_BASE_NAME\"" -classpath "\"$CLASSPATH\"" org.gradle.wrapper.GradleWrapperMain "$APP_ARGS"
 
+if [ "$(uname -s)" = Linux ]; then
+    # An existing Gradle or Kotlin daemon would build outside this job's scope.
+    exec "$APP_HOME/../ci/heavy" "$JAVACMD" "$@" --no-daemon -Pkotlin.compiler.execution.strategy=in-process
+fi
 exec "$JAVACMD" "$@"
