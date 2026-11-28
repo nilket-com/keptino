@@ -59,3 +59,61 @@ public half and the offline backup's are in `allowed_signers`.
 Sign with the offline backup key (`linux/build-deb.sh --sign` with its
 private file). Then land a decision that removes the lost key from
 `allowed_signers` and adds its replacement.
+
+## Android release APK
+
+Start in a clean checkout of the verified release tag. Set up the SDK and
+JDK as described in the [Android build prerequisites](../android/README.md#build-prerequisites).
+Use the same Bash session for the build and checks below.
+
+Rust panic locations can include the Cargo registry, checkout and Rust
+standard library source paths. Remap all three. Force Gradle's native
+build task to run because its declared inputs omit the compiler flags.
+
+```bash
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+cargo_home=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
+rust_src="$(rustc --print sysroot)/lib/rustlib/src/rust"
+compiler_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s' \
+    "--remap-path-prefix=$cargo_home=/cargo" \
+    "--remap-path-prefix=$root=/keptino" \
+    "--remap-path-prefix=$rust_src=/rustc/$compiler_commit"
+export CARGO_ENCODED_RUSTFLAGS
+(cd android && ./gradlew :app:buildNative --rerun :app:assembleRelease)
+```
+
+Scan the uncompressed contents. Each shipped ABI has its own copy of
+`libdroid.so`. A search of the raw APK can miss paths in compressed members.
+
+```bash
+check_apk_paths() {
+    python3 - "$1" "$HOME" "$root" "$cargo_home" "$rust_src" <<'PY'
+import os
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+prefixes = {os.fsencode(p.rstrip("/") + "/") for p in sys.argv[2:]}
+with ZipFile(sys.argv[1]) as apk:
+    for abi in ("arm64-v8a", "x86_64"):
+        apk.getinfo(f"lib/{abi}/libdroid.so")
+    for member in apk.infolist():
+        data = apk.read(member)
+        if any(p in data or p in os.fsencode(member.filename) for p in prefixes):
+            sys.exit(f"Builder path in {member.filename}")
+print(f"Builder path check passed for {Path(sys.argv[1]).name}")
+PY
+}
+check_apk_paths android/app/build/outputs/apk/release/app-release-unsigned.apk
+```
+
+If a path is found, correct the remapping, rebuild and repeat the check
+before signing. After signing, run `check_apk_paths "$signed_apk"` on the
+exact APK to distribute. Use the SDK's `apksigner verify --print-certs` and
+compare the signer certificate SHA-256 with the trusted Android release pin.
+Check the embedded lineage if the installation has one. Record
+`sha256sum "$signed_apk"` as the download checksum. The 0.3.0 Samsung
+installation matched the retained signed APK byte for byte. Independent
+Android build reproducibility has not been established.
