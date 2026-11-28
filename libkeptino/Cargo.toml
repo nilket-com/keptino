@@ -30,5 +30,3 @@ zeroize = "1.8.2"
 
 [dev-dependencies]
 hex = "0.4.3"
-# Cross-checks the in-tree frame codec against the C library (ADR 0038).
-lz4 = "1.28.1"

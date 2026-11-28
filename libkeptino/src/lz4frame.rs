@@ -279,9 +279,6 @@ pub fn xxh32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use lz4::liblz4::BlockChecksum;
-	use lz4::{BlockMode, BlockSize, ContentChecksum};
-	use std::io::{Read, Write};
 
 	/// Text-like bytes that compress, with a varying tail that does not.
 	fn sample(size: usize) -> Vec<u8> {
@@ -300,72 +297,95 @@ mod tests {
 			.collect()
 	}
 
-	fn real_frame(
-		data: &[u8],
-		level: u32,
-		size: BlockSize,
-		mode: BlockMode,
-		checks: bool,
-	) -> Vec<u8> {
-		let mut builder = lz4::EncoderBuilder::new();
-		builder
-			.level(level)
-			.block_size(size)
-			.block_mode(mode)
-			.checksum(if checks {
-				ContentChecksum::ChecksumEnabled
-			} else {
-				ContentChecksum::NoChecksum
+	/// Bytes that do not compress, so the C library stored them.
+	fn noise(size: usize) -> Vec<u8> {
+		let mut state = 0x2545_f491u32;
+		(0..size)
+			.map(|_| {
+				state ^= state << 13;
+				state ^= state >> 17;
+				state ^= state << 5;
+				state as u8
 			})
-			.block_checksum(if checks {
-				BlockChecksum::BlockChecksumEnabled
-			} else {
-				BlockChecksum::NoBlockChecksum
-			});
-		if checks {
-			builder.content_size(data.len() as u64);
+			.collect()
+	}
+
+	/// Frames the C library (liblz4 1.10.0 through the `lz4` crate 1.28.1)
+	/// wrote before ADR 0045 dropped it, with the bytes each holds. Between
+	/// them they cover linked and independent blocks, compressed and
+	/// stored blocks, 64 KiB, 256 KiB and 4 MiB block maximums, block and
+	/// content checksums on and off, the content size, and the empty frame.
+	fn vectors() -> [(&'static str, &'static [u8], Vec<u8>); 9] {
+		macro_rules! vector {
+			($name:literal, $data:expr) => {
+				(
+					$name,
+					&include_bytes!(concat!("../testdata/lz4/", $name, ".lz4"))[..],
+					$data,
+				)
+			};
 		}
-		let mut encoder = builder.build(Vec::new()).unwrap();
-		encoder.write_all(data).unwrap();
-		let (frame, result) = encoder.finish();
-		result.unwrap();
-		frame
+		[
+			vector!("text-0", sample(0)),
+			vector!("text-1", sample(1)),
+			vector!("text-20000-l0", sample(20_000)),
+			vector!("text-20000-l1-256k-plain", sample(20_000)),
+			vector!("text-20000-l12-independent-plain", sample(20_000)),
+			vector!("text-20000-l9-4m-independent", sample(20_000)),
+			vector!("text-70000-l9", sample(70_000)),
+			vector!("text-140000-l9", sample(140_000)),
+			vector!("noise-20000-l9", noise(20_000)),
+		]
 	}
 
 	#[test]
-	fn reads_every_frame_the_c_library_writes() {
-		for size in [0, 1, 15, 16, 70_000, 300_000] {
-			let data = sample(size);
-			for level in [0, 1, 4, 9, 12] {
-				for block in [BlockSize::Max64KB, BlockSize::Max256KB, BlockSize::Max4MB] {
-					for mode in [BlockMode::Linked, BlockMode::Independent] {
-						for checks in [false, true] {
-							let frame =
-								real_frame(&data, level, block.clone(), mode.clone(), checks);
-							let decoded = read(&frame, data.len()).unwrap_or_else(|_| {
-								panic!(
-									"size {size} level {level} {block:?} {mode:?} checks {checks}"
-								)
-							});
-							assert_eq!(&*decoded, &data[..]);
-						}
-					}
-				}
+	fn reads_every_frame_the_c_library_wrote() {
+		for (name, frame, data) in vectors() {
+			let decoded = read(frame, data.len()).unwrap_or_else(|_| panic!("{name}"));
+			assert_eq!(&*decoded, &data[..], "{name}");
+		}
+	}
+
+	#[test]
+	fn linked_frames_refer_across_blocks() {
+		// Read as independent, the multi-block frames fail: their later
+		// blocks copy from earlier ones, so the linked window is exercised.
+		for (name, frame, data) in vectors() {
+			if !name.starts_with("text-70000") && !name.starts_with("text-140000") {
+				continue;
 			}
+			let mut independent = frame.to_vec();
+			independent[4] |= FLG_INDEPENDENT;
+			let end = 6 + if independent[4] & FLG_CONTENT_SIZE != 0 {
+				8
+			} else {
+				0
+			};
+			independent[end] = header_checksum(&independent[4..end]);
+			assert_eq!(read(&independent, data.len()), Err(Invalid), "{name}");
 		}
 	}
 
 	#[test]
-	fn the_c_library_reads_what_this_writes() {
-		for size in [0, 1, 65_536, 65_537, 300_000] {
+	fn the_writer_stores_independent_64_kib_blocks_without_checksums() {
+		// The header, written out: magic, independent blocks with no
+		// checksums or size, 64 KiB maximum, and its check byte. The C
+		// library wrote the same seven bytes for the same choices.
+		const HEADER: [u8; 7] = [0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82];
+		let c_written = &vectors()[4];
+		assert_eq!(c_written.0, "text-20000-l12-independent-plain");
+		assert_eq!(&c_written.1[..7], &HEADER);
+		for size in [0, 1, 65_536, 65_537, 200_000] {
 			let data = sample(size);
 			let frame = write(&data);
-			let mut decoded = Vec::new();
-			lz4::Decoder::new(&frame[..])
-				.unwrap()
-				.read_to_end(&mut decoded)
-				.unwrap();
-			assert_eq!(decoded, data);
+			let mut expected = HEADER.to_vec();
+			for block in data.chunks(64 << 10) {
+				let stored = block.len() as u32 | 0x8000_0000;
+				expected.extend_from_slice(&stored.to_le_bytes());
+				expected.extend_from_slice(block);
+			}
+			expected.extend_from_slice(&[0, 0, 0, 0]);
+			assert_eq!(&frame[..], &expected[..], "size {size}");
 			assert_eq!(&*read(&frame, size).unwrap(), &data[..]);
 		}
 	}
@@ -383,33 +403,49 @@ mod tests {
 
 	#[test]
 	fn refuses_damage_truncation_trailing_bytes_and_overruns() {
-		let data = sample(100_000);
-		for frame in [
-			real_frame(&data, 9, BlockSize::Max64KB, BlockMode::Linked, true),
-			real_frame(&data, 0, BlockSize::Max64KB, BlockMode::Independent, false),
-			write(&data).to_vec(),
+		let all = vectors();
+		let linked = &all[6];
+		let independent = &all[4];
+		assert_eq!(
+			(linked.0, independent.0),
+			("text-70000-l9", "text-20000-l12-independent-plain")
+		);
+		let written_data = sample(100_000);
+		let written = write(&written_data);
+		for (name, frame, data) in [
+			(linked.0, linked.1, &linked.2),
+			(independent.0, independent.1, &independent.2),
+			("written", &written[..], &written_data),
 		] {
-			assert!(read(&frame, data.len()).is_ok());
-			assert_eq!(read(&frame, data.len() - 1), Err(Invalid), "over budget");
+			assert!(read(frame, data.len()).is_ok(), "{name}");
+			assert_eq!(
+				read(frame, data.len() - 1),
+				Err(Invalid),
+				"{name} over budget"
+			);
 			for cut in [0, 4, 6, 7, frame.len() / 2, frame.len() - 1] {
 				assert_eq!(
 					read(&frame[..cut], data.len()),
 					Err(Invalid),
-					"cut at {cut}"
+					"{name} cut at {cut}"
 				);
 			}
-			let mut trailing = frame.clone();
+			let mut trailing = frame.to_vec();
 			trailing.push(0);
-			assert_eq!(read(&trailing, data.len()), Err(Invalid));
-			let mut header = frame.clone();
+			assert_eq!(read(&trailing, data.len()), Err(Invalid), "{name}");
+			let mut header = frame.to_vec();
 			header[5] ^= 0x40;
-			assert_eq!(read(&header, data.len()), Err(Invalid), "block maximum");
+			assert_eq!(
+				read(&header, data.len()),
+				Err(Invalid),
+				"{name} block maximum"
+			);
 		}
-		let checked = real_frame(&data, 9, BlockSize::Max64KB, BlockMode::Linked, true);
-		let mut damaged = checked.clone();
+		// A flipped bit inside a checksummed frame.
+		let mut damaged = linked.1.to_vec();
 		let middle = damaged.len() / 2;
 		damaged[middle] ^= 1;
-		assert_eq!(read(&damaged, data.len()), Err(Invalid));
+		assert_eq!(read(&damaged, linked.2.len()), Err(Invalid));
 		// A match reaching before the start of the output.
 		let mut frame = Vec::from(&write(b"")[..7]);
 		frame.extend_from_slice(&3u32.to_le_bytes());
