@@ -3,7 +3,9 @@ pub mod keys;
 pub mod persistence;
 mod remote;
 mod secret;
+pub mod strength;
 
+pub use libkeptino::format::KdfParams;
 pub use libkeptino::vault::MetaEntry;
 pub use secret::SecretMemory;
 

@@ -3,9 +3,11 @@ use crate::gui::{
 	messages::{ListFilter, Message},
 	session_lock,
 };
+use crate::storage::KdfParams;
 use crate::storage::{
 	PasswordEntry,
 	persistence::{self, OpenedVault},
+	strength,
 };
 use iced::{
 	Element, Event, Size, Subscription, Task, application, keyboard,
@@ -36,6 +38,8 @@ struct LockedState {
 	creating: bool,
 	/// The new vault's password, entered a second time.
 	db_password_confirm: Zeroizing<String>,
+	/// The new vault's strength (ADR 0042).
+	strength: StrengthForm,
 }
 
 impl LockedState {
@@ -50,7 +54,89 @@ impl LockedState {
 			status: String::new(),
 			creating: false,
 			db_password_confirm: Zeroizing::new(String::new()),
+			strength: StrengthForm::new(KdfParams::CREATE),
 		}
+	}
+}
+
+/// The protection strength fields (ADR 0042): memory in MiB and passes as
+/// typed, which a preset fills in, and the speed measured here for the
+/// estimate.
+pub struct StrengthForm {
+	pub mib: String,
+	pub passes: String,
+	pub rate: Option<f64>,
+}
+
+impl StrengthForm {
+	fn new(cost: KdfParams) -> Self {
+		Self {
+			mib: cost.mib().to_string(),
+			passes: cost.t_cost.to_string(),
+			rate: None,
+		}
+	}
+
+	/// The cost the fields hold, or why it is refused: unreadable, outside
+	/// the floor, or too large for the memory free here.
+	pub fn cost(&self) -> std::result::Result<KdfParams, String> {
+		let mib = self
+			.mib
+			.trim()
+			.replace(',', "")
+			.parse::<u32>()
+			.map_err(|_| "Memory must be a whole number of MiB.".to_string())?;
+		let passes = self
+			.passes
+			.trim()
+			.parse::<u32>()
+			.map_err(|_| "Passes must be a whole number.".to_string())?;
+		let cost = KdfParams::from_setting(mib, passes).map_err(|err| err.to_string())?;
+		strength::fits(cost)?;
+		Ok(cost)
+	}
+
+	/// The line under the fields: the estimate here, or why it is refused.
+	pub fn note(&self) -> String {
+		match self.cost() {
+			Ok(cost) => strength::describe(cost, self.rate),
+			Err(err) => err,
+		}
+	}
+
+	/// Which preset the fields hold, if any.
+	pub fn preset(&self) -> Option<usize> {
+		KdfParams::PRESETS.iter().position(|(_, preset)| {
+			self.mib.trim() == preset.mib().to_string()
+				&& self.passes.trim() == preset.t_cost.to_string()
+		})
+	}
+
+	/// Applies a strength message; `true` when it was one.
+	fn update(&mut self, message: &Message) -> bool {
+		match message {
+			Message::StrengthPreset(index) => {
+				if let Some((_, preset)) = KdfParams::PRESETS.get(*index) {
+					*self = Self {
+						rate: self.rate,
+						..Self::new(*preset)
+					};
+				}
+			}
+			Message::StrengthMemory(text) => self.mib = text.clone(),
+			Message::StrengthPasses(text) => self.passes = text.clone(),
+			Message::StrengthRate(rate) => self.rate = *rate,
+			_ => return false,
+		}
+		true
+	}
+
+	/// Measures the speed here once, off the GUI thread.
+	fn calibrate(&self) -> Task<Message> {
+		if self.rate.is_some() {
+			return Task::none();
+		}
+		Task::perform(async { strength::calibrate() }, Message::StrengthRate)
 	}
 }
 
@@ -70,6 +156,9 @@ pub struct KeysScreen {
 	/// Slots the user chose to drop after their key did not answer.
 	pub dropped: Vec<usize>,
 	pub busy: bool,
+	/// The vault's recorded cost, and the fields for a new one.
+	pub current: KdfParams,
+	pub strength: StrengthForm,
 }
 
 impl KeysScreen {
@@ -84,6 +173,8 @@ impl KeysScreen {
 			confirm_remove: None,
 			dropped: Vec::new(),
 			busy: false,
+			current: persistence::vault_cost(db),
+			strength: StrengthForm::new(persistence::vault_cost(db)),
 		}
 	}
 
@@ -852,12 +943,14 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 			status,
 			creating,
 			db_password_confirm,
+			strength,
 		}) => {
 			if *creating {
 				components::create_screen(
 					db_name,
 					db_password,
 					db_password_confirm,
+					strength,
 					is_processing,
 					status,
 				)
@@ -894,10 +987,14 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 		status,
 		creating,
 		db_password_confirm,
+		strength,
 	}) = app_state
 	else {
 		unreachable!("update_locked called with non-Locked state")
 	};
+	if strength.update(&message) {
+		return Task::none();
+	}
 	match message {
 		Message::AttemptUnlock | Message::AdoptRemote => {
 			if *is_processing || *creating {
@@ -942,6 +1039,9 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 			} else {
 				String::new()
 			};
+			if *creating {
+				return strength.calibrate();
+			}
 		}
 		Message::AttemptCreate => {
 			if *is_processing || !*creating {
@@ -956,13 +1056,20 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 				*db_password_confirm = Zeroizing::new(String::new());
 				return Task::none();
 			}
+			let cost = match strength.cost() {
+				Ok(cost) => cost,
+				Err(err) => {
+					*status = err;
+					return Task::none();
+				}
+			};
 			*is_processing = true;
 			*status = "Creating the vault; deriving the key takes a moment.".into();
 			*db_password_confirm = Zeroizing::new(String::new());
 			let password = std::mem::replace(db_password, Zeroizing::new(String::new()));
 			let db_name_clone = db_name.clone();
 			return Task::perform(
-				async move { persistence::create(&db_name_clone, password).await },
+				async move { persistence::create(&db_name_clone, password, cost).await },
 				Message::UnlockResult,
 			);
 		}
@@ -1079,7 +1186,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		confirm_delete: _,
 		health,
 		keys,
-		draft: _,
+		draft,
 		unsaved,
 		set_names,
 		saving_names,
@@ -1168,8 +1275,73 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			*status = String::new();
 		}
 		Message::ShowKeys => {
-			*keys = Some(Box::new(KeysScreen::new(db)));
+			let screen = KeysScreen::new(db);
+			let calibrate = screen.strength.calibrate();
+			*keys = Some(Box::new(screen));
 			*status = String::new();
+			return calibrate;
+		}
+		Message::StrengthPreset(_)
+		| Message::StrengthMemory(_)
+		| Message::StrengthPasses(_)
+		| Message::StrengthRate(_) => {
+			if let Some(keys) = keys {
+				keys.strength.update(&message);
+			}
+		}
+		Message::ChangeStrength => {
+			let Some(screen) = keys else {
+				return Task::none();
+			};
+			if screen.busy {
+				return Task::none();
+			}
+			// A rekey saves the whole vault: no draft is folded into it.
+			if *draft || *unsaved {
+				*status = "Set or revert the open entry and Save first; a strength change saves the whole vault.".to_string();
+				return Task::none();
+			}
+			let cost = match screen.strength.cost() {
+				Ok(cost) => cost,
+				Err(err) => {
+					*status = err;
+					return Task::none();
+				}
+			};
+			if cost == screen.current {
+				*status = "The vault already has this strength.".to_string();
+				return Task::none();
+			}
+			if screen.password.is_empty() {
+				*status = "Enter the master password to change the strength.".to_string();
+				return Task::none();
+			}
+			screen.busy = true;
+			*status = if screen.slots.is_empty() {
+				"Checking the password, then deriving the new key.".to_string()
+			} else {
+				"Touch your security key when it blinks.".to_string()
+			};
+			let slots = screen.slots.clone();
+			let pin = screen.pin();
+			let password = screen.password.clone();
+			let checked = (db.clone(), password.clone());
+			let build_cost = cost.for_build();
+			return Task::perform(
+				async move {
+					let derive_at =
+						|salt: &[u8; 32], roaming: Option<&[u8; 32]>, cost: KdfParams| {
+							persistence::derive_master_at(&password, salt, roaming, cost)
+						};
+					let verify = |roaming: Option<&[u8; 32]>| {
+						persistence::verify_password(&checked.0, &checked.1, roaming)
+					};
+					crate::storage::keys::change_strength(
+						&derive_at, &verify, &slots, pin, build_cost,
+					)
+				},
+				Message::KeysResult,
+			);
 		}
 		Message::HideKeys => {
 			if keys.as_ref().is_some_and(|k| k.busy) {
@@ -1307,6 +1479,17 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 						"Vault rekeyed. Save to keep it; other devices then adopt the bucket copy."
 							.to_string()
 					};
+				}
+				Ok(crate::storage::keys::KeysOutcome::Restrengthened { key, salt, cost }) => {
+					let key = std::sync::Arc::try_unwrap(key)
+						.unwrap_or_else(|_| unreachable!("the ceremony owns its key"));
+					db.rekey(key, &salt);
+					db.set_kdf(cost);
+					vault.note_rekey();
+					*unsaved = true;
+					screen.current = cost;
+					screen.password = Zeroizing::new(String::new());
+					*status = "Strength changed and the vault rekeyed. Save to keep it; copies saved before keep the old strength.".to_string();
 				}
 				Err(err) => {
 					// A key that did not answer during a removal may be dropped
@@ -2348,6 +2531,123 @@ mod tests {
 		let _ = update(&mut app, Message::UnlockResult(Err("Not created.".into())));
 		let _ = update(&mut app, Message::ToggleCreate);
 		assert!(!locked(&app).0);
+	}
+
+	#[test]
+	fn create_takes_a_preset_or_typed_strength_and_refuses_one_below_the_floor() {
+		let form = |app: &AppState| match app {
+			AppState::Locked(state) => (
+				state.strength.mib.clone(),
+				state.strength.passes.clone(),
+				state.strength.preset(),
+				state.is_processing,
+				state.status.clone(),
+			),
+			AppState::Unlocked(_) => panic!("unlocked"),
+		};
+		let mut app = new();
+		let _ = update(&mut app, Message::ToggleCreate);
+		// Standard is chosen to begin with.
+		assert_eq!(form(&app).2, Some(0));
+		let _ = update(&mut app, Message::StrengthPreset(1));
+		assert_eq!((form(&app).0, form(&app).1), ("1024".into(), "3".into()));
+		assert_eq!(form(&app).2, Some(1));
+		let _ = update(&mut app, Message::StrengthRate(Some(1.5)));
+		let _ = view(&app);
+		// A typed value is no preset; one below the floor is refused before
+		// anything starts.
+		let _ = update(&mut app, Message::StrengthMemory("512".into()));
+		let _ = update(&mut app, Message::StrengthPasses("1".into()));
+		assert_eq!(form(&app).2, None);
+		let _ = view(&app);
+		let _ = update(&mut app, Message::DbNameChanged("new".into()));
+		for message in [
+			Message::DbPasswordChanged(Zeroizing::new("one".into())),
+			Message::DbPasswordConfirmChanged(Zeroizing::new("one".into())),
+			Message::AttemptCreate,
+		] {
+			let _ = update(&mut app, message);
+		}
+		let (.., processing, status) = form(&app);
+		assert!(!processing);
+		assert!(
+			status.starts_with("One pass needs at least 2,048 MiB"),
+			"{status}"
+		);
+		let _ = update(&mut app, Message::StrengthMemory("lots".into()));
+		let _ = update(&mut app, Message::AttemptCreate);
+		assert_eq!(form(&app).4, "Memory must be a whole number of MiB.");
+	}
+
+	#[test]
+	fn a_strength_change_needs_a_saved_vault_and_a_new_cost_and_is_applied() {
+		use crate::storage::keys::KeysOutcome;
+		use libkeptino::vault::KeyStore;
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::ShowKeys);
+		let screen = |app: &AppState| match app {
+			AppState::Unlocked(state) => (
+				state.keys.as_deref().unwrap().busy,
+				state.keys.as_deref().unwrap().current,
+				state.status.clone(),
+				state.unsaved,
+			),
+			AppState::Locked(_) => panic!("locked"),
+		};
+		let start = screen(&app).1;
+		let _ = view(&app);
+		// The fields begin at the vault's own cost, here the 4 MiB test
+		// cost, which no one may choose.
+		let _ = update(
+			&mut app,
+			Message::KeysPasswordInput(Zeroizing::new("pw".into())),
+		);
+		let _ = update(&mut app, Message::ChangeStrength);
+		assert_eq!(screen(&app).2, "Memory must be 64 to 65,536 MiB (64 GiB).");
+		assert!(!screen(&app).0);
+		// Unsaved changes stop it.
+		let preset = KdfParams::PRESETS
+			.iter()
+			.position(|(_, cost)| *cost != start)
+			.unwrap();
+		let _ = update(&mut app, Message::StrengthPreset(preset));
+		if let AppState::Unlocked(state) = &mut app {
+			state.unsaved = true;
+		}
+		let _ = update(&mut app, Message::ChangeStrength);
+		assert!(
+			screen(&app)
+				.2
+				.starts_with("Set or revert the open entry and Save first")
+		);
+		assert!(!screen(&app).0);
+		if let AppState::Unlocked(state) = &mut app {
+			state.unsaved = false;
+		}
+		let _ = update(&mut app, Message::ChangeStrength);
+		assert!(screen(&app).0, "the ceremony runs");
+		// The result is applied: new salt, the new cost recorded, unsaved.
+		let new_salt = [5u8; 32];
+		let key = crate::storage::SecretMemory::from_bytes(&[6; 32]).unwrap();
+		let _ = update(
+			&mut app,
+			Message::KeysResult(Ok(KeysOutcome::Restrengthened {
+				key: std::sync::Arc::new(key),
+				salt: new_salt,
+				cost: KdfParams::STRONG,
+			})),
+		);
+		let AppState::Unlocked(state) = &app else {
+			panic!()
+		};
+		assert_eq!(state.vault.database.salt(), Some(new_salt));
+		assert_eq!(
+			persistence::vault_cost(&state.vault.database),
+			KdfParams::STRONG
+		);
+		assert_eq!(screen(&app).1, KdfParams::STRONG);
+		assert!(screen(&app).3);
+		assert!(screen(&app).2.starts_with("Strength changed"));
 	}
 
 	#[test]

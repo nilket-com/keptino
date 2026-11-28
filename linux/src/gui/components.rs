@@ -5,8 +5,9 @@
 
 use crate::gui::{
 	messages::{ListFilter, Message},
-	state::{GeneratorChoice, KeysScreen},
+	state::{GeneratorChoice, KeysScreen, StrengthForm},
 };
+use crate::storage::KdfParams;
 use crate::{gui::colors, storage::PasswordEntry};
 use iced::{
 	Alignment, Background, Center, Color, Element, Fill, Font, Length, Padding,
@@ -307,6 +308,7 @@ pub fn create_screen<'a>(
 	db_name: &str,
 	db_password: &str,
 	db_password_confirm: &str,
+	strength: &'a StrengthForm,
 	is_processing: &bool,
 	status: &'a str,
 ) -> Element<'a, Message> {
@@ -349,6 +351,7 @@ pub fn create_screen<'a>(
 				.on_input(|value| Message::DbPasswordConfirmChanged(Zeroizing::new(value)))
 				.on_submit(Message::AttemptCreate)
 		),
+		labeled_row("Strength", row![strength_fields(strength)]),
 		space::vertical().height(4),
 		row![space::horizontal().width(LABEL_WIDTH + 12), buttons],
 		container(text(status).size(14).color(colors::SKY))
@@ -358,6 +361,54 @@ pub fn create_screen<'a>(
 	.width(560);
 	let panel = container(center(fields)).width(Fill).height(Fill);
 	column![title_bar(None), panel].into()
+}
+
+/// The protection strength (ADR 0042): the presets, which fill the two
+/// fields, the fields themselves, and the estimate or the reason a value
+/// is refused.
+fn strength_fields(form: &StrengthForm) -> Element<'_, Message> {
+	let chosen = form.preset();
+	let mut presets = row![].spacing(8);
+	for (index, (name, _)) in KdfParams::PRESETS.iter().enumerate() {
+		let (edge, label) = if chosen == Some(index) {
+			(colors::CYAN, colors::CYAN)
+		} else {
+			(colors::COBALT, colors::TEXT)
+		};
+		presets = presets.push(outline_button(
+			name,
+			Message::StrengthPreset(index),
+			edge,
+			label,
+		));
+	}
+	let fields = row![
+		styled_text_input("MiB", &form.mib)
+			.font(Font::MONOSPACE)
+			.width(110)
+			.on_input(Message::StrengthMemory),
+		text("MiB").size(14).color(colors::MUTED),
+		styled_text_input("passes", &form.passes)
+			.font(Font::MONOSPACE)
+			.width(70)
+			.on_input(Message::StrengthPasses),
+		text("passes").size(14).color(colors::MUTED),
+	]
+	.spacing(8)
+	.align_y(Center);
+	let note = form.note();
+	let refused = form.cost().is_err();
+	column![
+		presets,
+		fields,
+		text(note).size(13).color(if refused {
+			colors::AMBER
+		} else {
+			colors::MUTED
+		}),
+	]
+	.spacing(8)
+	.into()
 }
 
 /// Which hidden fields the user has revealed.
@@ -1222,8 +1273,9 @@ pub fn keys_screen<'a>(keys: &'a KeysScreen, status: &'a str) -> Element<'a, Mes
 			}),
 		);
 	}
-	let needs_password = keys.slots.is_empty() || keys.confirm_remove.is_some();
-	if needs_password {
+	// Every rekey and a strength change need the password; only adding a
+	// key does not, and the field costs nothing there.
+	{
 		body = body.push(
 			styled_text_input("master password, to rekey", &keys.password)
 				.secure(true)
@@ -1251,6 +1303,30 @@ pub fn keys_screen<'a>(keys: &'a KeysScreen, status: &'a str) -> Element<'a, Mes
 			.text_size(14)
 			.on_toggle(|_| Message::KeysToggleTouchOnly),
 	);
+	body = body.push(space::vertical().height(8));
+	body = body.push(
+		text("Protection strength")
+			.size(18)
+			.font(BOLD)
+			.color(colors::TEXT),
+	);
+	body = body.push(
+		text(format!(
+			"Now {} MiB and {} {}. Changing it rekeys the vault with the password above; copies saved before keep the old strength.",
+			keys.current.mib(),
+			keys.current.t_cost,
+			if keys.current.t_cost == 1 { "pass" } else { "passes" }
+		))
+		.size(14)
+		.color(colors::MUTED),
+	);
+	body = body.push(strength_fields(&keys.strength));
+	body = body.push(row![outline_button(
+		"Change strength",
+		Message::ChangeStrength,
+		colors::COBALT,
+		colors::TEXT
+	)]);
 	let action = if keys.slots.is_empty() {
 		filled_button("Protect with a security key", Message::ProtectVault)
 	} else {

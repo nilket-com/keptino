@@ -5,6 +5,7 @@
 //! rules are `libkeptino`'s; this module supplies the I/O around them.
 
 use crate::storage::keys::{self, RekeyMarker};
+use crate::storage::strength;
 use crate::{
 	logger::{error, info, warn},
 	storage::{
@@ -300,8 +301,15 @@ fn creation_blocker(dir: &Path, db_name: &str) -> Option<String> {
 /// Creates `db_name` (ADR 0018): only after the bucket answered that no
 /// such object exists, and with the local file and revision record written
 /// only after the new vault reached the bucket. A request that fails or
-/// loses a race leaves nothing on this machine.
-pub async fn create(db_name: &str, password: Zeroizing<String>) -> Result<OpenedVault, String> {
+/// loses a race leaves nothing on this machine. The vault is derived and
+/// recorded at `cost`, the strength the user chose (ADR 0042), or at the
+/// test cost in a debug build.
+pub async fn create(
+	db_name: &str,
+	password: Zeroizing<String>,
+	cost: KdfParams,
+) -> Result<OpenedVault, String> {
+	let cost = cost.for_build();
 	let dir = base_path();
 	if let Some(blocker) = creation_blocker(&dir, db_name) {
 		return Err(blocker);
@@ -309,6 +317,7 @@ pub async fn create(db_name: &str, password: Zeroizing<String>) -> Result<Opened
 	if password.is_empty() {
 		return Err("Enter a master password for the new vault.".into());
 	}
+	strength::fits(cost)?;
 	let taken = || {
 		format!("A vault named \"{db_name}\" already exists in the bucket. Use Unlock to open it.")
 	};
@@ -328,14 +337,14 @@ pub async fn create(db_name: &str, password: Zeroizing<String>) -> Result<Opened
 		Ok(key) => Derived::Key(key),
 		Err(err) => Derived::Failed(err),
 	};
-	let database = unlock(db_name, None, None, KdfParams::CREATE_DEFAULT, derive)
+	let database = unlock(db_name, None, None, cost, derive)
 		.map_err(|err: UnlockError<String>| err.to_string())?
 		.database;
 	let fail = |database: &Database, err: String| {
 		database.zeroize();
 		Err(err)
 	};
-	let bytes = match database.encode(WRITE_AAD_FORMAT, KdfParams::CREATE_DEFAULT) {
+	let bytes = match database.encode(WRITE_AAD_FORMAT, cost) {
 		Ok(bytes) => bytes,
 		Err(err) => return fail(&database, format!("Not created: {err}")),
 	};
@@ -457,6 +466,11 @@ async fn open(db_name: &str, input: UnlockInput, adopt: bool) -> Result<OpenedVa
 	let pepper = load_pepper()?;
 	let cancel = std::sync::atomic::AtomicBool::new(false);
 	let derive = |candidate: &Candidate<'_>| {
+		// A recorded cost larger than this machine can hold is named,
+		// before a key is asked or an arena allocated (ADR 0042).
+		if let Err(err) = strength::fits(candidate.cost) {
+			return Derived::Failed(format!("This vault cannot open here. {err}"));
+		}
 		let roaming = if candidate.slots.is_empty() {
 			None
 		} else {
@@ -592,6 +606,18 @@ pub fn derive_master(
 ) -> Result<SecretMemory, String> {
 	let pepper = load_pepper()?;
 	master_key_derivation(password, &pepper, salt, roaming, vault_cost(db))
+}
+
+/// A master key for `salt` at `cost` rather than the vault's own: what a
+/// strength change derives its new key with (ADR 0042).
+pub fn derive_master_at(
+	password: &str,
+	salt: &[u8; SALT_SIZE],
+	roaming: Option<&[u8; crypto::ROAMING_SIZE]>,
+	cost: KdfParams,
+) -> Result<SecretMemory, String> {
+	let pepper = load_pepper()?;
+	master_key_derivation(password, &pepper, salt, roaming, cost)
 }
 
 /// What a rekey says when the typed password is not the vault's.

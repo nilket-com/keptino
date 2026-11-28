@@ -8,6 +8,7 @@ use crate::logger::{info, warn};
 use crate::storage::persistence::base_path;
 use libkeptino::crypto::{ROAMING_SIZE, SALT_SIZE};
 use libkeptino::fido::ceremony::{Failure, Outcome};
+use libkeptino::format::KdfParams;
 use libkeptino::roaming::{KeySlot, MAX_SLOTS, UvMode};
 use std::fs;
 use std::path::PathBuf;
@@ -101,6 +102,14 @@ pub enum KeysOutcome {
 		salt: [u8; SALT_SIZE],
 		slots: Vec<KeySlot>,
 	},
+	/// The strength changed (ADR 0042): a new master key and salt derived
+	/// at `cost`, which the vault now records. The slots are unchanged: the
+	/// roaming secret they wrap carries over.
+	Restrengthened {
+		key: std::sync::Arc<crate::storage::SecretMemory>,
+		salt: [u8; SALT_SIZE],
+		cost: KdfParams,
+	},
 }
 
 /// The security key side of the keys screen: enroll into an existing
@@ -140,6 +149,40 @@ pub type Derive<'a> = &'a dyn Fn(
 /// secret when it has one, against the key the vault is open under
 /// (ADR 0041). Every rekey calls it before deriving a new key.
 pub type Verify<'a> = &'a dyn Fn(Option<&[u8; ROAMING_SIZE]>) -> Result<(), String>;
+
+/// Derives a master key for a salt and an optional roaming secret at a
+/// given cost: what a strength change derives its new key with.
+pub type DeriveAt<'a> = &'a dyn Fn(
+	&[u8; SALT_SIZE],
+	Option<&[u8; ROAMING_SIZE]>,
+	KdfParams,
+) -> Result<crate::storage::SecretMemory, String>;
+
+/// Changes the vault's strength (ADR 0042): the roaming secret from any
+/// enrolled key when the vault has slots, the password checked with it,
+/// then a new master key under a fresh salt at `cost`.
+pub fn change_strength(
+	derive_at: DeriveAt<'_>,
+	verify: Verify<'_>,
+	slots: &[KeySlot],
+	pin: Option<Zeroizing<String>>,
+	cost: KdfParams,
+) -> Result<KeysOutcome, String> {
+	let roaming = if slots.is_empty() {
+		None
+	} else {
+		let cancel = AtomicBool::new(false);
+		Some(roaming_from_keys(slots, pin, &cancel).map_err(|f| f.to_string())?)
+	};
+	verify(roaming.as_deref())?;
+	let (_, salt) = fresh_secret();
+	let key = derive_at(&salt, roaming.as_deref(), cost)?;
+	Ok(KeysOutcome::Restrengthened {
+		key: std::sync::Arc::new(key),
+		salt,
+		cost,
+	})
+}
 
 /// What removing the last key says when no enrolled key answered, so the
 /// password cannot be checked: the one case where it is typed twice.
@@ -477,6 +520,50 @@ mod tests {
 		assert!(remove_key(&test_derive, &accept, &slots, 5, &[], None, true).is_err());
 		// Nothing to enroll with.
 		assert!(with_keys(vec![], || protect(&test_derive, &accept, None, false)).is_err());
+	}
+
+	#[test]
+	fn a_strength_change_keeps_the_slots_and_checks_the_password() {
+		let derive_at = |salt: &[u8; SALT_SIZE],
+		                 roaming: Option<&[u8; ROAMING_SIZE]>,
+		                 _: KdfParams| test_derive(salt, roaming);
+		// Without slots: no key is asked; the password is checked alone.
+		let seen = std::cell::Cell::new(None);
+		let noting = |roaming: Option<&[u8; ROAMING_SIZE]>| {
+			seen.set(Some(roaming.is_some()));
+			Ok(())
+		};
+		let KeysOutcome::Restrengthened { cost, .. } = with_keys(vec![], || {
+			change_strength(&derive_at, &noting, &[], None, KdfParams::STRONG)
+		})
+		.unwrap() else {
+			panic!("a strength change");
+		};
+		assert_eq!(cost, KdfParams::STRONG);
+		assert_eq!(seen.get(), Some(false));
+		assert_eq!(
+			change_strength(&derive_at, &refuse, &[], None, KdfParams::STRONG).err(),
+			Some("wrong password".to_string())
+		);
+		// With slots: a key releases the secret the check uses.
+		let KeysOutcome::Rekeyed { slots, .. } = with_keys(vec![key(2, None)], || {
+			protect(&test_derive, &accept, None, true)
+		})
+		.unwrap() else {
+			panic!("protect rekeys");
+		};
+		let changed = with_keys(vec![key(2, None)], || {
+			change_strength(&derive_at, &noting, &slots, None, KdfParams::RELEASE)
+		});
+		assert!(matches!(changed, Ok(KeysOutcome::Restrengthened { .. })));
+		assert_eq!(seen.get(), Some(true));
+		// No key in hand: nothing changes.
+		assert!(
+			with_keys(vec![], || {
+				change_strength(&derive_at, &accept, &slots, None, KdfParams::RELEASE)
+			})
+			.is_err()
+		);
 	}
 
 	#[test]

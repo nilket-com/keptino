@@ -119,6 +119,12 @@ mod tests {
 				db.rekey(key, &salt);
 				keys::set_slots(db, &slots);
 			}
+			KeysOutcome::Restrengthened { key, salt, cost } => {
+				let key = std::sync::Arc::try_unwrap(key)
+					.unwrap_or_else(|_| unreachable!("the ceremony owns its key"));
+				db.rekey(key, &salt);
+				db.set_kdf(cost);
+			}
 		}
 	}
 

@@ -284,10 +284,72 @@ impl KdfParams {
 	} else {
 		Self::RELEASE
 	};
-	/// 4 MiB to 16 GiB; outside this the file is not one Keptino wrote.
-	pub const M_COST: std::ops::RangeInclusive<u32> = (1 << 12)..=(1 << 24);
+	/// One GiB, three passes, one lane: the Strong preset (ADR 0042).
+	pub const STRONG: Self = Self {
+		m_cost: 1 << 20,
+		t_cost: 3,
+		p_cost: 1,
+	};
+	/// The presets a head offers when a vault is created or its strength
+	/// changed (ADR 0042), by name. Desktop is the 4 GiB cost of vaults
+	/// that record none.
+	pub const PRESETS: [(&'static str, Self); 3] = [
+		("Standard", Self::CREATE),
+		("Strong", Self::STRONG),
+		("Desktop", Self::RELEASE),
+	];
+	/// The memory a user may set, in MiB: 64 MiB to 64 GiB.
+	pub const SETTABLE_MIB: std::ops::RangeInclusive<u32> = 64..=(64 << 10);
+	/// The passes a user may set.
+	pub const SETTABLE_PASSES: std::ops::RangeInclusive<u32> = 1..=10;
+	/// Below this memory a single pass is too cheap: RFC 9106's first
+	/// recommendation is one pass at 2 GiB (ADR 0042).
+	pub const ONE_PASS_FLOOR_MIB: u32 = 2 << 10;
+	/// 4 MiB to 64 GiB; outside this the file is not one Keptino wrote.
+	pub const M_COST: std::ops::RangeInclusive<u32> = (1 << 12)..=(1 << 26);
 	pub const T_COST: std::ops::RangeInclusive<u32> = 1..=64;
 	pub const P_COST: std::ops::RangeInclusive<u32> = 1..=16;
+
+	/// The cost a user set as memory in MiB and passes, one lane, checked
+	/// against the release floor: at least 64 MiB, at most 64 GiB, 1 to 10
+	/// passes, and two or more passes below 2 GiB.
+	pub fn from_setting(mib: u32, passes: u32) -> Result<Self, CostError> {
+		if !Self::SETTABLE_MIB.contains(&mib) {
+			return Err(CostError::Memory);
+		}
+		if !Self::SETTABLE_PASSES.contains(&passes) {
+			return Err(CostError::Passes);
+		}
+		if passes < 2 && mib < Self::ONE_PASS_FLOOR_MIB {
+			return Err(CostError::OnePass);
+		}
+		Ok(Self {
+			m_cost: mib << 10,
+			t_cost: passes,
+			p_cost: 1,
+		})
+	}
+
+	/// The memory, in MiB, a user sees for this cost.
+	pub const fn mib(self) -> u32 {
+		self.m_cost >> 10
+	}
+
+	/// The bytes the derivation's arena takes.
+	pub const fn arena_bytes(self) -> u64 {
+		self.m_cost as u64 * 1024
+	}
+
+	/// The cost a new vault or a strength change is derived at in this
+	/// build: what the user chose, or the 4 MiB test cost in a debug build
+	/// (ADR 0024).
+	pub const fn for_build(self) -> Self {
+		if cfg!(debug_assertions) {
+			Self::DEBUG
+		} else {
+			self
+		}
+	}
 
 	pub const fn memory_only(m_cost: u32) -> Self {
 		Self {
@@ -323,6 +385,26 @@ impl KdfParams {
 			("kdf_t".into(), self.t_cost.to_string()),
 			("kdf_p".into(), self.p_cost.to_string()),
 		]
+	}
+}
+
+/// Why a cost a user set is refused, named for the field at fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostError {
+	Memory,
+	Passes,
+	OnePass,
+}
+
+impl fmt::Display for CostError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::Memory => "Memory must be 64 to 65,536 MiB (64 GiB).",
+			Self::Passes => "Passes must be 1 to 10.",
+			Self::OnePass => {
+				"One pass needs at least 2,048 MiB; use two or more passes below that."
+			}
+		})
 	}
 }
 
@@ -777,6 +859,43 @@ mod tests {
 			expected.extend_from_slice(part.as_bytes());
 		}
 		assert_eq!(envelope_aad(&a), expected);
+	}
+
+	#[test]
+	fn a_set_cost_meets_the_floor_and_the_presets_all_do() {
+		for (_, preset) in KdfParams::PRESETS {
+			assert_eq!(
+				KdfParams::from_setting(preset.mib(), preset.t_cost),
+				Ok(preset)
+			);
+		}
+		assert_eq!(
+			KdfParams::from_setting(65_536, 1).map(KdfParams::arena_bytes),
+			Ok(64 << 30)
+		);
+		assert_eq!(KdfParams::from_setting(63, 3), Err(CostError::Memory));
+		assert_eq!(KdfParams::from_setting(65_537, 3), Err(CostError::Memory));
+		assert_eq!(KdfParams::from_setting(256, 0), Err(CostError::Passes));
+		assert_eq!(KdfParams::from_setting(256, 11), Err(CostError::Passes));
+		// One pass only from 2 GiB.
+		assert_eq!(KdfParams::from_setting(2047, 1), Err(CostError::OnePass));
+		assert!(KdfParams::from_setting(2048, 1).is_ok());
+		assert!(KdfParams::from_setting(64, 2).is_ok());
+		// Readers take a recorded 64 GiB and nothing above.
+		let meta = |m: &str| {
+			[("kdf_m", m), ("kdf_t", "1"), ("kdf_p", "1")]
+				.iter()
+				.map(|(k, v)| (k.to_string(), v.to_string()))
+				.collect::<HashMap<_, _>>()
+		};
+		assert_eq!(
+			KdfParams::from_meta(&meta("67108864"), KdfParams::DEBUG).map(KdfParams::mib),
+			Some(65_536)
+		);
+		assert_eq!(
+			KdfParams::from_meta(&meta("67108865"), KdfParams::DEBUG),
+			None
+		);
 	}
 
 	#[test]

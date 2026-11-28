@@ -823,6 +823,15 @@ impl<K: KeyStore> Database<K> {
 		})
 	}
 
+	/// Records `cost` as the vault's Argon2id cost: what a strength change
+	/// does after rekeying under a key derived at that cost (ADR 0042).
+	/// Saves keep whatever cost is recorded.
+	pub fn set_kdf(&self, cost: KdfParams) {
+		for (name, value) in cost.meta_pairs() {
+			self.set_meta_entry(MetaEntry::new(&name, &value));
+		}
+	}
+
 	/// Puts the database under a new master key derived with `salt`: the old
 	/// key is wiped, the salt meta entry is replaced, and the next save
 	/// writes a file only the new key opens. The records are untouched;
@@ -1622,6 +1631,25 @@ pub(crate) mod tests {
 			Some(FormatError::TooLarge)
 		);
 		db.write().entries.entries.remove(&(id + 1));
+	}
+
+	#[test]
+	fn a_set_cost_is_recorded_and_kept_through_saves() {
+		let salt = [1u8; crypto::SALT_SIZE];
+		let db = Database::new(test_key(&salt, KdfParams::DEBUG), "example", &salt);
+		let first = db.encode(false, KdfParams::DEBUG).unwrap();
+		assert_eq!(
+			Envelope::parse(&first, KdfParams::RELEASE).unwrap().kdf,
+			KdfParams::DEBUG
+		);
+		db.set_kdf(KdfParams::STRONG);
+		for _ in 0..2 {
+			let file = db.encode(false, KdfParams::DEBUG).unwrap();
+			assert_eq!(
+				Envelope::parse(&file, KdfParams::DEBUG).unwrap().kdf,
+				KdfParams::STRONG
+			);
+		}
 	}
 
 	#[test]

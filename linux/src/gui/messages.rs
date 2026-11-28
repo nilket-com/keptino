@@ -74,6 +74,13 @@ pub enum Message {
 	ShowKeys,
 	KeysPasswordInput(Zeroizing<String>),
 	KeysConfirmInput(Zeroizing<String>),
+	/// Protection strength (ADR 0042): a preset by index, the two fields,
+	/// the speed measured here, and the change itself.
+	StrengthPreset(usize),
+	StrengthMemory(String),
+	StrengthPasses(String),
+	StrengthRate(Option<f64>),
+	ChangeStrength,
 	KeysPinInput(Zeroizing<String>),
 	KeysToggleTouchOnly,
 	ProtectVault,

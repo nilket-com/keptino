@@ -70,6 +70,7 @@ fn main() {
 		runtime.block_on(persistence::create(
 			db_name,
 			Zeroizing::new(password.clone()),
+			keptino::storage::KdfParams::CREATE,
 		))
 	} else {
 		runtime.block_on(persistence::load(
