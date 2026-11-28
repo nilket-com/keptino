@@ -40,10 +40,15 @@ Both heads read and write the same `.keptino` format through `libkeptino`:
 - **Key derivation**: Argon2id with SHA-3 pre- and post-hashing, a per-vault
   salt, a 32-byte pepper, and an optional 32-byte roaming secret from enrolled
   security keys.
-  - **New vaults** created on Linux or Android derive and record **256 MiB,
-    3 passes, 1 lane**.
-  - **Existing vaults** keep their recorded cost on ordinary saves and rekeys.
-    When a vault records no cost, release builds use **4 GiB, 1 pass, 1 lane**.
+  - **New vaults** created on Linux or Android default to **Standard**
+    (**256 MiB, 3 passes, 1 lane**) and let you pick **Strong** (**1 GiB,
+    3 passes**) or **Desktop** (**4 GiB, 1 pass**), or enter a custom cost
+    from **64 MiB to 64 GiB** and **1 to 10 passes** (at least 2 passes below
+    2 GiB), with device-fit warnings and unlock-time estimates.
+  - **Existing vaults** keep their recorded cost on ordinary saves and can
+    change cost through a verified **rekey** on either head (preserving
+    enrolled security keys and the roaming secret). When a vault records no
+    cost, release builds use **4 GiB, 1 pass, 1 lane**.
   - **Pepper derivation** from the recovery seed uses **4 GiB, 4 passes,
     1 lane** (`keptino --derive-pepper` on Linux, native `libkeptino` on
     Android).
@@ -52,9 +57,9 @@ Both heads read and write the same `.keptino` format through `libkeptino`:
   opens older compressed vaults, and TLV serialization under shared
   input budgets (64 MiB file, 30 MiB decompressed vault, 100,000 records,
   16 MiB field).
-- **Corruption repair**: Reed-Solomon 8+4 erasure coding with per-shard BLAKE3
-  checksums, implemented in-tree (`libkeptino/src/erasure.rs`, no
-  dependencies).
+- **Corruption repair**: Reed-Solomon 8+4 erasure coding with per-shard pure-Rust
+  BLAKE3 checksums, implemented in-tree (`libkeptino/src/erasure.rs`, zero C or
+  assembly in `libkeptino`).
 - **Mirror check and rollback floor**: every vault file carries its envelope
   metadata both outside and inside the ciphertext; opening fails unless both
   copies match exactly. Each save advances a monotonic `revision` checked
@@ -211,10 +216,13 @@ provisioning (`--debug --r2`).
 
 ## Verification and security review
 
+- **Audit guide**: [doc/audit-guide.md](doc/audit-guide.md) maps every
+  pre-auth pure-Rust parser, key composition invariant, memory/process
+  isolation boundary, and local verification command for independent reviewers.
 - **Security review and honest assessment**:
   [doc/security-review-vs-keepassxc-2026-11-26.md](doc/security-review-vs-keepassxc-2026-11-26.md)
   compares Keptino against KeePassXC on both design and assurance, with an
-  explicit self-assessment caveat and up-to-date status through ADR 0034.
+  explicit self-assessment caveat and status through ADR 0034.
 - **Supply-chain controls**: `Cargo.lock` pins dependencies under a seven-day
   cooldown (`.cargo/config.toml`, Cargo 1.100+). `cargo audit` checks
   advisories against accepted entries in `.cargo/audit.toml`.
