@@ -138,6 +138,9 @@ try:
                   run_id = Path(directory).name
                   local_name = run_id + '-local'
                   remote_name = run_id + '-remote'
+                  instrument('strength-create', 'com.keptino.app.CreateVaultTest#createRecordsSelectedStrengthAndRefusesOversizedArena', {})
+                  instrument('strength-form', 'com.keptino.app.CreateVaultDialogTest', {})
+                  instrument('strength-change', 'com.keptino.app.VaultUiTest#changeStrengthAuthenticatesAndSaves', {})
                   instrument('generate-and-delete', 'com.keptino.app.VaultUiTest#generateRevertAndConfirmDelete', common)
                   instrument('screen-off', 'com.keptino.app.VaultUiTest#screenOffLocksVaultUnlessDisabled', {})
                   instrument('health-report', 'com.keptino.app.VaultUiTest#healthReportUsesSetEntriesAndClosesOnLock', {})

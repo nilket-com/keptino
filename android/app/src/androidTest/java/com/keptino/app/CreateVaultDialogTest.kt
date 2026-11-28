@@ -22,7 +22,8 @@ class CreateVaultDialogTest {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         compose.setContent {
-            if (visible.value) CreateVaultDialog({ visible.value = false }) { name, password, confirmation ->
+            if (visible.value) CreateVaultDialog({ visible.value = false }) { name, password, confirmation, strength ->
+                assertEquals(Strength(65, 2), strength)
                 assertEquals(password, confirmation)
                 submitted = name
                 visible.value = false
@@ -38,6 +39,12 @@ class CreateVaultDialogTest {
         compose.onNodeWithText("Confirm master password").performTextReplacement("different")
         submit.assertIsNotEnabled()
         compose.onNodeWithText("Confirm master password").performTextReplacement("phone test")
+        compose.onNodeWithText("Memory (MiB)").performScrollTo().performTextReplacement("63")
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("Memory (MiB)").performTextReplacement("65")
+        compose.onNodeWithText("Passes").performScrollTo().performTextReplacement("1")
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("Passes").performTextReplacement("2")
         submit.performClick()
         compose.runOnIdle { assertEquals("Café on phone", submitted) }
     }

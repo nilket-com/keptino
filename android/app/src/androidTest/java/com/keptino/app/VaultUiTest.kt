@@ -26,6 +26,56 @@ class VaultUiTest {
     }
     private fun shown(text: String) = compose.onAllNodesWithText(text, substring = false).fetchSemanticsNodes().isNotEmpty()
 
+    @Test fun changeStrengthAuthenticatesAndSaves() {
+        val credential = DeviceCredential.fromArguments()
+        val name = "strength-" + java.util.UUID.randomUUID()
+        val storage = VaultStorage(context)
+        val master = "strength-test-master"
+        val pepper = pepper()
+        val h = Core.open(name, master.toByteArray(), pepper, null, null, 4096)
+        val original = try {
+            Core.setField(h, 1, "kept entry".toByteArray())
+            Core.commit(h)
+            Core.save(h)
+        } finally { Core.close(h) }
+        LegacySettings.write(context, Settings(pepper))
+        storage.write(name, original)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.onNodeWithText("Vault name").performTextReplacement(name)
+                compose.onNodeWithText("Master password").performTextReplacement(master)
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                credential.enterPin()
+                compose.waitUntil(30_000) { shown("kept entry") }
+                compose.onNodeWithContentDescription("Vault actions").performClick()
+                compose.onNodeWithText("Protection strength").performClick()
+                compose.onNodeWithText("Memory (MiB)").performScrollTo().performTextReplacement("65")
+                compose.onNodeWithText("Passes").performScrollTo().performTextReplacement("2")
+                fun submit(password: String) {
+                    compose.onNodeWithText("Master password").performScrollTo().performTextReplacement(password)
+                    androidx.test.espresso.Espresso.closeSoftKeyboard()
+                    compose.onNodeWithText("Save strength").performClick()
+                    credential.enterPin()
+                }
+                submit("wrong password")
+                compose.waitUntil(30_000) { shown("Decryption failure.") }
+                org.junit.Assert.assertArrayEquals(original, storage.read(name))
+                submit(master)
+                compose.waitUntil(30_000) { !shown("Change protection strength") && shown("Saved locally") }
+                val saved = storage.read(name)!!
+                val opened = Core.open(name, master.toByteArray(), pepper, saved, null, PRODUCTION_MEMORY_KIB)
+                try {
+                    assertTrue(Core.query(opened, "kept entry"))
+                    org.junit.Assert.assertArrayEquals(intArrayOf(65 * 1024, 2, 1), Core.currentStrength(opened))
+                } finally { Core.close(opened) }
+            }
+        } finally {
+            pepper.fill(0)
+            LegacySettings.clear(context)
+        }
+    }
+
     @Test fun healthReportUsesSetEntriesAndClosesOnLock() {
         val credential = DeviceCredential.fromArguments()
         val name = "health-" + java.util.UUID.randomUUID()

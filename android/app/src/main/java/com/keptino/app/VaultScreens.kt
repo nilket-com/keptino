@@ -85,7 +85,7 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             Box {
                 ActionIcon(R.drawable.action_more, "Vault actions", !vm.busy) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    listOf("Health" to vm::showHealth, "Keys" to vm::showKeys, "Export" to export, "Settings" to settings).forEach { (name, action) ->
+                    listOf("Health" to vm::showHealth, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Settings" to settings).forEach { (name, action) ->
                         DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; action() })
                     }
                 }

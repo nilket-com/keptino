@@ -5,7 +5,8 @@ internal data class CreatedVault(val handle: Long, val file: ByteArray)
 
 internal fun createVault(storage: VaultStorage, name: String, password: ByteArray, pepper: ByteArray,
                          r2: R2?, key: AndroidSecurityKey?,
-                         newHandle: () -> Long = { Core.create(name, password, pepper) },
+                         strength: Strength = Strength.standard,
+                         newHandle: () -> Long = { Core.create(name, password, pepper, strength.mib, strength.passes) },
                          checkActive: () -> Unit): CreatedVault {
     require(password.isNotEmpty()) { "Enter a master password." }
     storage.requireUnusedName(name)

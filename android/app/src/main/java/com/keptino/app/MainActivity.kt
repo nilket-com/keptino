@@ -316,6 +316,9 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
         }
     }
     Surface(Modifier.fillMaxSize()) {
+        vm.recordedStrength?.let { current ->
+            ChangeStrengthDialog(vm, current, authenticate, securityKey)
+        }
         vm.slots?.let { slots ->
             KeysScreen(vm, slots, authenticate, securityKey, requestLock)
             return@Surface
@@ -407,9 +410,9 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
                     Switch(offline, { offline = it }, enabled = !vm.busy)
                     Text("Open local copy only")
                 }
-                if (creating) CreateVaultDialog(onDismiss = { creating = false }) { name, master, confirmation ->
+                if (creating) CreateVaultDialog(onDismiss = { creating = false }) { name, master, confirmation, strength ->
                     creating = false
-                    vm.create(name, master, confirmation, offline, authenticate, securityKey())
+                    vm.create(name, master, confirmation, offline, authenticate, securityKey(), strength)
                 }
                 if (vm.adoptName == vm.dbName && !offline) {
                     var confirm by remember(vm.dbName) { mutableStateOf(false) }
@@ -447,10 +450,11 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
 }
 
 @Composable
-internal fun CreateVaultDialog(onDismiss: () -> Unit, onCreate: (String, String, String) -> Unit) {
+internal fun CreateVaultDialog(onDismiss: () -> Unit, onCreate: (String, String, String, Strength) -> Unit) {
     var name by remember { mutableStateOf("") }
     var master by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
+    val strength = rememberStrengthFields(Strength.standard)
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Create a vault") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -458,18 +462,19 @@ internal fun CreateVaultDialog(onDismiss: () -> Unit, onCreate: (String, String,
                 Input("New master password", master, { master = it }, secret = true)
                 Input("Confirm master password", confirmation, { confirmation = it }, secret = true)
                 if (confirmation.isNotEmpty() && master != confirmation) Text("The passwords do not match.")
+                StrengthPicker(strength)
                 Text("If you lose the master password, you cannot recover this vault.")
             }
         },
         confirmButton = {
-            TextButton(enabled = validVaultName(name) && master.isNotEmpty() && master == confirmation,
-                onClick = { onCreate(name, master, confirmation) }) { Text("Create") }
+            TextButton(enabled = validVaultName(name) && master.isNotEmpty() && master == confirmation && strength.problem == null,
+                onClick = { onCreate(name, master, confirmation, strength.selection) }) { Text("Create") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 
 @Composable
-private fun Input(label: String, value: String, change: (String) -> Unit, secret: Boolean = false,
+internal fun Input(label: String, value: String, change: (String) -> Unit, secret: Boolean = false,
                   enabled: Boolean = true, visible: Boolean = false, toggle: (() -> Unit)? = null) {
     OutlinedTextField(value, change, label = { Text(label) }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth().semantics { isSensitiveData = secret },
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
@@ -526,7 +531,7 @@ private fun KeysScreen(vm: VaultViewModel, slots: Array<String>, authenticate: s
             }) },
             confirmButton = { TextButton(onClick = {
                 confirming = false
-                vm.changeKeys(password, remove, touchOnly, authenticate, securityKey())
+                vm.changeProtection(password, authenticate, securityKey(), remove = remove, touchOnly = touchOnly)
                 password = ""
             }) { Text("Save key change") } },
             dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } })

@@ -147,10 +147,40 @@ fn guard<'local, T>(
 	fallback
 }
 
+#[cfg(target_os = "android")]
+static VM: std::sync::OnceLock<jni::JavaVM> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub(crate) fn available_arena_bytes() -> Result<u64> {
+	let mut env = VM
+		.get()
+		.ok_or(Error::Memory("Android runtime unavailable"))?
+		.get_env()
+		.map_err(jni_error)?;
+	let budget = env
+		.call_static_method(
+			"com/keptino/app/KeptinoApplication",
+			"availableArenaBytes",
+			"()J",
+			&[],
+		)
+		.and_then(|v| v.j())
+		.map_err(jni_error)?;
+	u64::try_from(budget).map_err(|_| Error::Memory("cannot read available memory"))
+}
+
 /// Hardens the process as soon as the library loads, before Kotlin asks
 /// for anything; `preflight` repeats it and adds the checks that can fail.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(_vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+	#[cfg(target_os = "android")]
+	{
+		// Android supplies its live process-wide JavaVM for the lifetime of this library.
+		let Ok(vm) = (unsafe { jni::JavaVM::from_raw(_vm) }) else {
+			return jni::sys::JNI_ERR;
+		};
+		let _ = VM.set(vm);
+	}
 	security::harden_process();
 	JNI_VERSION_1_6
 }
@@ -383,6 +413,107 @@ impl AndroidKey<'_, '_> {
 	}
 }
 
+fn selected_cost(mib: jint, passes: jint) -> Result<KdfParams> {
+	KdfParams::from_setting(mib.try_into().unwrap_or(0), passes.try_into().unwrap_or(0))
+		.map_err(|e| Error::Kdf(e.to_string()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_strengthPresets(
+	mut env: JNIEnv,
+	_: JObject,
+) -> jobjectArray {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let rows = KdfParams::PRESETS
+			.into_iter()
+			.flat_map(|(name, c)| [name.to_owned(), c.mib().to_string(), c.t_cost.to_string()])
+			.collect();
+		string_array(env, rows)
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_strengthProblem(
+	mut env: JNIEnv,
+	_: JObject,
+	mib: jint,
+	passes: jint,
+) -> jni::sys::jstring {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		match selected_cost(mib, passes) {
+			Ok(_) => Ok(std::ptr::null_mut()),
+			Err(e) => Ok(env.new_string(e.to_string()).map_err(jni_error)?.into_raw()),
+		}
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_strengthProbeSeconds(
+	mut env: JNIEnv,
+	_: JObject,
+) -> jni::sys::jdouble {
+	guard(&mut env, 0.0, |_| {
+		let start = std::time::Instant::now();
+		security::derive_master_key(
+			b"calibration",
+			&[0; 32],
+			&[0; 32],
+			None,
+			KdfParams::memory_only(64 << 10),
+		)?;
+		Ok(start.elapsed().as_secs_f64())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_currentStrength(
+	mut env: JNIEnv,
+	_: JObject,
+	handle: jlong,
+) -> jni::sys::jintArray {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let cost = with(handle, |v| Ok(v.cost()))?;
+		let array = env.new_int_array(3).map_err(jni_error)?;
+		env.set_int_array_region(
+			&array,
+			0,
+			&[cost.m_cost as i32, cost.t_cost as i32, cost.p_cost as i32],
+		)
+		.map_err(jni_error)?;
+		Ok(array.into_raw())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_prepareStrength<'a>(
+	mut env: JNIEnv<'a>,
+	_: JObject<'a>,
+	handle: jlong,
+	file: JByteArray<'a>,
+	password: JByteArray<'a>,
+	pepper: JByteArray<'a>,
+	mib: jint,
+	passes: jint,
+	io: JObject<'a>,
+) -> jlong {
+	guard(&mut env, 0, |env| {
+		let cost = selected_cost(mib, passes)?.for_build();
+		let context = with(handle, |v| v.key_context())?;
+		let pepper = bytes(env, &pepper)?;
+		let next = context.change_strength(
+			&bytes(env, &file)?,
+			&bytes(env, &password)?,
+			pepper
+				.as_slice()
+				.try_into()
+				.map_err(|_| Error::Invalid("pepper must be 32 bytes"))?,
+			cost,
+			|c| crate::fido::resolve(&mut AndroidKey { env, io: &io }, c.slots),
+		)?;
+		Ok(register(next))
+	})
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_keptino_app_Core_create(
 	mut env: JNIEnv,
@@ -390,6 +521,8 @@ pub extern "system" fn Java_com_keptino_app_Core_create(
 	db_name: JString,
 	password: JByteArray,
 	pepper: JByteArray,
+	mib: jint,
+	passes: jint,
 ) -> jlong {
 	guard(&mut env, 0, |env| {
 		let name = string(env, &db_name)?;
@@ -403,7 +536,7 @@ pub extern "system" fn Java_com_keptino_app_Core_create(
 			&name,
 			&password,
 			pepper,
-			KdfParams::CREATE,
+			selected_cost(mib, passes)?.for_build(),
 		)?))
 	})
 }

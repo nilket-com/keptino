@@ -111,6 +111,9 @@ impl Vault {
 		};
 		let mut opened_roaming = None;
 		let derive = |candidate: &Candidate<'_>| {
+			if let Err(err) = crate::security::check_fit(candidate.cost) {
+				return Derived::Failed(err);
+			}
 			let roaming = if candidate.slots.is_empty() {
 				None
 			} else {
@@ -183,6 +186,10 @@ impl Vault {
 			roaming: self.roaming.clone(),
 			cost: self.cost,
 		})
+	}
+
+	pub(crate) fn cost(&self) -> KdfParams {
+		self.cost
 	}
 
 	pub fn source(&self) -> Source {
@@ -375,6 +382,58 @@ pub(crate) struct KeyContext {
 }
 
 impl KeyContext {
+	fn reopen(
+		&self,
+		file: &[u8],
+		password: &[u8],
+		pepper: &[u8; 32],
+		resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
+	) -> Result<Vault> {
+		let next = Vault::open_with_security_key(
+			&self.name,
+			password,
+			pepper,
+			Some(file),
+			None,
+			self.cost,
+			resolve,
+		)?;
+		if next.database.salt() != Some(self.salt)
+			|| next.revision() != self.revision
+			|| next.cost != self.cost
+		{
+			return Err(Error::Invalid("vault changed before the operation"));
+		}
+		Ok(next)
+	}
+
+	pub(crate) fn change_strength(
+		&self,
+		file: &[u8],
+		password: &[u8],
+		pepper: &[u8; 32],
+		cost: KdfParams,
+		resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
+	) -> Result<Vault> {
+		if cost == self.cost {
+			return Err(Error::Invalid("this vault already uses that strength"));
+		}
+		crate::security::check_fit(cost)?;
+		let mut next = self.reopen(file, password, pepper, resolve)?;
+		let mut salt = [0; 32];
+		getrandom::fill(&mut salt).map_err(|_| Error::Memory("no system randomness"))?;
+		let derive =
+			|secret: Option<&[u8; 32]>| derive_master_key(password, pepper, &salt, secret, cost);
+		let key = match &next.roaming {
+			Some(secret) => secret.with_key(|r| derive(Some(r))),
+			None => derive(None),
+		}?;
+		next.database.rekey(key, &salt);
+		next.database.set_kdf(cost);
+		next.cost = cost;
+		Ok(next)
+	}
+
 	pub(crate) fn prepare(
 		&self,
 		file: &[u8],
@@ -384,21 +443,10 @@ impl KeyContext {
 		mode: UvMode,
 		device: &mut impl crate::fido::Device,
 	) -> Result<Vault> {
-		let mut next = Vault::open_with_security_key(
-			&self.name,
-			password,
-			pepper,
-			Some(file),
-			None,
-			self.cost,
-			|_| match self.roaming.as_ref() {
-				Some(key) => Derived::Key(key.with_key(|r| Zeroizing::new(*r))),
-				None => Derived::Unavailable,
-			},
-		)?;
-		if next.database.salt() != Some(self.salt) || next.revision() != self.revision {
-			return Err(Error::Invalid("vault changed before enrollment"));
-		}
+		let mut next = self.reopen(file, password, pepper, |_| match self.roaming.as_ref() {
+			Some(key) => Derived::Key(key.with_key(|r| Zeroizing::new(*r))),
+			None => Derived::Unavailable,
+		})?;
 		let original = next.slots()?;
 		let (slots, secret) = crate::fido::change_slots(device, &original, remove, mode)?;
 		if original.is_empty() || remove != 0 {
@@ -462,6 +510,61 @@ mod tests {
 		)
 		.unwrap();
 		pepper
+	}
+
+	#[test]
+	fn changing_strength_requires_password_and_key_and_preserves_both_slots() {
+		use super::fixture_key::{FILE, assert_slots, backup_key};
+		use libkeptino::fido::sim::{Device, HidDevice};
+		let password = b"correct horse battery staple";
+		let pepper = fixture_pepper();
+		let assert_key = |candidate: &Candidate<'_>| {
+			let mut device = Device::Hid(HidDevice::new(backup_key()));
+			assert_slots(&mut device, candidate.slots, None, 1)
+		};
+		let open = |file: &[u8]| {
+			Vault::open_with_security_key(
+				"vaultfido",
+				password,
+				&pepper,
+				Some(file),
+				None,
+				KdfParams::RELEASE,
+				assert_key,
+			)
+		};
+		let original = open(FILE).unwrap();
+		let context = original.key_context().unwrap();
+		let cost = KdfParams {
+			t_cost: 2,
+			..KdfParams::DEBUG
+		};
+		assert!(matches!(
+			context.change_strength(FILE, b"typo", &pepper, cost, assert_key),
+			Err(Error::Decryption)
+		));
+		assert!(matches!(
+			context.change_strength(FILE, password, &pepper, cost, |_| Derived::Canceled),
+			Err(Error::SecurityKey(
+				libkeptino::fido::ceremony::Failure::Canceled
+			)) | Err(Error::Invalid("unlock canceled"))
+		));
+		assert!(matches!(
+			context.change_strength(FILE, password, &pepper, cost, |_| Derived::Unavailable),
+			Err(Error::SecurityKeyUnavailable)
+		));
+		let mut next = context
+			.change_strength(FILE, password, &pepper, cost, assert_key)
+			.unwrap();
+		let saved = next.save().unwrap();
+		let mut reopened = open(&saved).unwrap();
+		assert!(reopened.query("bank"));
+		assert_eq!(reopened.cost(), cost);
+		assert_ne!(context.salt, reopened.database.salt().unwrap());
+		assert_eq!(context.revision + 1, reopened.revision());
+		assert_eq!(original.slots().unwrap(), reopened.slots().unwrap());
+		assert_eq!(original.cost(), KdfParams::DEBUG);
+		assert_eq!(original.database.salt(), Some(context.salt));
 	}
 
 	#[test]

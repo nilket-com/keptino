@@ -20,7 +20,13 @@ object Core {
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>
     @JvmStatic external fun preflight(): Array<String>
     @JvmStatic external fun derivePepper(seed: ByteArray, memKib: Int): ByteArray
-    @JvmStatic external fun create(dbName: String, password: ByteArray, pepper: ByteArray): Long
+    @JvmStatic external fun create(dbName: String, password: ByteArray, pepper: ByteArray, mib: Int, passes: Int): Long
+    @JvmStatic external fun strengthPresets(): Array<String>
+    @JvmStatic external fun strengthProblem(mib: Int, passes: Int): String?
+    @JvmStatic external fun strengthProbeSeconds(): Double
+    @JvmStatic external fun currentStrength(h: Long): IntArray
+    @JvmStatic external fun prepareStrength(h: Long, file: ByteArray, password: ByteArray, pepper: ByteArray,
+        mib: Int, passes: Int, io: SecurityKeyIo): Long
     fun open(dbName: String, password: ByteArray, pepper: ByteArray, local: ByteArray?, remote: ByteArray?, kdfMemKib: Int, io: SecurityKeyIo? = null): Long =
         openWithKey(dbName, password, pepper, local, remote, kdfMemKib, io)
     @JvmStatic private external fun openWithKey(dbName: String, password: ByteArray, pepper: ByteArray, local: ByteArray?, remote: ByteArray?, kdfMemKib: Int, io: SecurityKeyIo?): Long

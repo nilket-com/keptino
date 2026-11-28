@@ -84,6 +84,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var keyProtection by mutableStateOf<String?>(null); private set
     private var sessionSync: CloudSession? = null
     private var heldFile: ByteArray? = null
+    internal var recordedStrength by mutableStateOf<IntArray?>(null); private set
     var slots by mutableStateOf<Array<String>?>(null); private set
     var adoptName by mutableStateOf<String?>(null); private set
     var confirmEmptyBucket by mutableStateOf(false); private set
@@ -261,7 +262,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     internal fun create(name: String, password: String, confirmation: String, offline: Boolean,
-                        authenticate: suspend (Cipher) -> Cipher, key: AndroidSecurityKey) = task { started ->
+                        authenticate: suspend (Cipher) -> Cipher, key: AndroidSecurityKey, strength: Strength = Strength.standard) = task { started ->
         check(configured && !unlocked)
         require(validVaultName(name)) { "Enter a vault name without a slash or NUL." }
         require(password.isNotEmpty() && password == confirmation) { "Enter the same master password twice." }
@@ -281,7 +282,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO + NonCancellable) {
                 val active = { check(started == generation) { "Creation canceled." } }
                 active()
-                pending = createVault(storage, name, secret, authorized.pepper, remote, key, checkActive = active)
+                pending = createVault(storage, name, secret, authorized.pepper, remote, key, strength, checkActive = active)
             }
             if (started != generation) return@task
             val result = checkNotNull(pending)
@@ -400,16 +401,30 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeKeys() { if (!busy) slots = null }
 
-    internal fun changeKeys(password: String, remove: Int, touchOnly: Boolean, authenticate: suspend (Cipher) -> Cipher,
-                            key: AndroidSecurityKey) = task { started ->
-        val rows = checkNotNull(slots)
-        check(!dirty && !editing && (remove != 0 || rows.size < 4))
+    fun showStrength() = action {
+        check(!inEntry && !dirty && !editing) { "Save or discard entry changes before changing protection strength." }
+        recordedStrength = Core.currentStrength(handle)
+    }
+
+    fun closeStrength() { if (!busy) recordedStrength = null }
+
+    internal fun changeProtection(password: String, authenticate: suspend (Cipher) -> Cipher, key: AndroidSecurityKey,
+                                  strength: Strength? = null, remove: Int = 0, touchOnly: Boolean = false) = task { started ->
+        require(password.isNotEmpty()) { "Enter the master password." }
+        check(!dirty && !editing && !inEntry) { "Save or discard entry changes first." }
+        val rekey = if (strength != null) {
+            checkNotNull(recordedStrength)
+            true
+        } else {
+            val rows = checkNotNull(slots)
+            check(remove != 0 || rows.size < 4)
+            rows.isEmpty() || remove != 0
+        }
         val original = checkNotNull(heldFile)
         val name = dbName
         val old = handle
         val previous = heldRevision
         val sync = sessionSync
-        val rekey = rows.isEmpty() || remove != 0
         activeKey = key
         val secret = password.toByteArray()
         var prepared = 0L
@@ -422,7 +437,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             settings = authorized
             check(started == generation) { "Key change canceled" }
             val encoded = withContext(Dispatchers.IO + NonCancellable) {
-                prepared = Core.prepareKeys(old, original, secret, authorized.pepper, remove, touchOnly, key)
+                prepared = if (strength == null) Core.prepareKeys(old, original, secret, authorized.pepper, remove, touchOnly, key)
+                    else Core.prepareStrength(old, original, secret, authorized.pepper, strength.mib, strength.passes, key)
                 val bytes = Core.save(prepared)
                 storage.acceptRevision(name, Core.revision(prepared).toULong(), previous) {
                     check(started == generation) { "Key change canceled" }
@@ -439,7 +455,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             Core.close(old)
             heldRevision = Core.revision(handle).toULong()
             heldFile = encoded
-            slots = Core.keySlots(handle)
+            if (strength == null) slots = Core.keySlots(handle) else recordedStrength = null
             refresh()
             if (rekey) sync?.rekeyCommitted()
             uploadSaved(name, encoded, started)
@@ -520,7 +536,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         generator = GeneratorOptions()
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
-        heldFile = null; slots = null; confirmEmptyBucket = false; adoptName = null
+        heldFile = null; slots = null; recordedStrength = null; confirmEmptyBucket = false; adoptName = null
         handle = 0; unlocked = false; fields = List(9) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"
     }

@@ -297,26 +297,29 @@ std::thread_local! {
 	pub(crate) static ARENA_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Calibration, unlock, seed derivation and rekey share one arena budget.
+static DERIVATION: Mutex<()> = Mutex::new(());
+
+pub(crate) fn check_fit(cost: KdfParams) -> Result<()> {
+	#[cfg(target_os = "android")]
+	let available = crate::bridge::available_arena_bytes()?;
+	#[cfg(not(target_os = "android"))]
+	let available = u64::MAX;
+	if cost.arena_bytes() > available {
+		return Err(Error::Kdf(format!(
+			"This needs {} MiB of available memory. This phone can provide {} MiB.",
+			cost.arena_bytes().div_ceil(1 << 20),
+			available >> 20
+		)));
+	}
+	Ok(())
+}
+
 /// Allocate the core's Argon2 arena and exclude its pages from process dumps.
 fn derivation_arena(mem_kib: u32) -> Result<Vec<Block>> {
 	#[cfg(test)]
 	ARENA_ENTRIES.set(ARENA_ENTRIES.get() + 1);
-	#[cfg(target_os = "android")]
-	if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
-		&& let Some(available) = info.lines().find_map(|line| {
-			line.strip_prefix("MemAvailable:")?
-				.split_whitespace()
-				.next()?
-				.parse::<u64>()
-				.ok()
-		})
-		&& u64::from(mem_kib) > available
-	{
-		return Err(Error::Kdf(format!(
-			"requires {} MiB of available memory",
-			mem_kib / 1024
-		)));
-	}
+	check_fit(KdfParams::memory_only(mem_kib))?;
 	let blocks = crypto::arena(KdfParams::memory_only(mem_kib))?;
 	exclude_from_dumps(
 		blocks.as_ptr().cast(),
@@ -330,6 +333,7 @@ pub fn derive_pepper(seed: &[u8], mem_kib: u32) -> Result<LockedKey> {
 		return Err(Error::Invalid("empty pepper seed"));
 	}
 	let mut key = LockedKey::new()?;
+	let _arena = DERIVATION.lock().unwrap_or_else(|e| e.into_inner());
 	let mut blocks = derivation_arena(mem_kib)?;
 	crypto::derive_pepper_in(seed, mem_kib, &mut blocks, key.bytes_mut())?;
 	Ok(key)
@@ -343,6 +347,7 @@ pub(crate) fn derive_master_key(
 	cost: KdfParams,
 ) -> Result<LockedKey> {
 	let mut key = LockedKey::new()?;
+	let _arena = DERIVATION.lock().unwrap_or_else(|e| e.into_inner());
 	let mut blocks = derivation_arena(cost.m_cost)?;
 	crypto::derive_master_key_in(
 		password,

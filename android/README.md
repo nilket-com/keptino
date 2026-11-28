@@ -194,7 +194,17 @@ checks the downloaded vault and preserves the previous local bytes as
 `<name>.keptino.1`. After an offline rekey, uploads stay paused until the
 bucket copy is reconciled.
 
-Create derives a new vault key with Argon2id at **256 MiB, three passes, one lane**.
+Create defaults to **Standard** (256 MiB, three passes). Strong uses 1 GiB
+and three passes. Desktop uses 4 GiB and one pass. Choose a preset or edit
+memory and passes directly. All settings use one Argon2id lane. The form
+shows the native memory budget and an estimated time for this phone.
+
+To change an existing vault, save any entry edits, return to the list, and
+choose **Vault actions → Protection strength**. Enter the master password
+and confirm with the device credential. A vault with key slots also needs
+an enrolled security key. Keptino saves the new cost under a fresh salt and
+applies its usual upload checks. Backups keep their old cost. Other devices
+need enough memory to open the new save.
 Unlock and Save honor the cost in the vault. When the vault records no cost,
 Android uses 4 GiB, one pass, and one lane. Deriving the pepper from its seed
 also needs 4 GiB, at four passes. Importing the original pepper skips that step.

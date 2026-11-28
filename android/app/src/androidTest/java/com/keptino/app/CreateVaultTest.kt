@@ -76,6 +76,31 @@ class CreateVaultTest {
         } finally { Core.close(result.handle) }
     }
 
+    @Test fun createRecordsSelectedStrengthAndRefusesOversizedArena() {
+        val name = name()
+        val chosen = Strength(65, 2)
+        val result = createVault(storage, name, password, pepper, null, null, chosen) {}
+        try {
+            val opened = Core.open(name, password, pepper, result.file, null, PRODUCTION_MEMORY_KIB)
+            try { assertArrayEquals(intArrayOf(65 * 1024, 2, 1), Core.currentStrength(opened)) }
+            finally { Core.close(opened) }
+        } finally { Core.close(result.handle) }
+        val unavailable = name()
+        if (KeptinoApplication.availableArenaBytes() < (64L shl 30)) {
+            val error = assertThrows(RuntimeException::class.java) {
+                createVault(storage, unavailable, password, pepper, null, null, Strength(65536, 1)) {}
+            }
+            assertTrue(error.message.orEmpty().contains("65536 MiB"))
+            storage.requireUnusedName(unavailable)
+            val fixture = InstrumentationRegistry.getInstrumentation().context.assets.open("linux-debug.keptino").use { it.readBytes() }
+            // This fixture records no cost, so unlock takes its supplied memory default.
+            val refused = assertThrows(RuntimeException::class.java) {
+                Core.open("vaultdebug", password, pepper, fixture, null, 64 shl 20)
+            }
+            assertTrue(refused.message.orEmpty().contains("This phone can provide"))
+        }
+    }
+
     @Test fun insufficientMemoryLeavesNameFree() {
         val unused = name()
         val error = assertThrows(RuntimeException::class.java) {
