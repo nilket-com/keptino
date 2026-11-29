@@ -6,9 +6,9 @@
 
 use libkeptino::fido::ceremony::{Ceremony, Failure, Input, Outcome, Step, Transport};
 use libkeptino::fido::hid::{self, PACKET_SIZE};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -137,23 +137,16 @@ impl HidIo for HidrawDevice {
 	}
 
 	fn read_packet(&mut self, timeout: Duration) -> io::Result<Option<[u8; PACKET_SIZE]>> {
-		let mut poll = libc::pollfd {
-			fd: self.file.as_raw_fd(),
-			events: libc::POLLIN,
-			revents: 0,
-		};
+		let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
 		let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-		let ready = unsafe { libc::poll(&mut poll, 1, millis) };
-		if ready < 0 {
-			let err = io::Error::last_os_error();
-			// A signal is not a device failure; the loop simply reads again.
-			if err.kind() == io::ErrorKind::Interrupted {
-				return Ok(None);
-			}
-			return Err(err);
-		}
-		if ready == 0 {
-			return Ok(None);
+		let wait = Timespec {
+			tv_sec: (millis / 1000).into(),
+			tv_nsec: ((millis % 1000) * 1_000_000).into(),
+		};
+		match poll(&mut fds, Some(&wait)) {
+			Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(None),
+			Err(err) => return Err(err.into()),
+			Ok(_) => {}
 		}
 		let mut packet = [0u8; PACKET_SIZE];
 		let read = self.file.read(&mut packet)?;
@@ -571,6 +564,25 @@ mod tests {
 	use libkeptino::roaming::UvMode;
 
 	#[test]
+	fn hidraw_reader_waits_for_a_complete_packet() {
+		use std::os::fd::OwnedFd;
+
+		let (reader, mut writer) = io::pipe().unwrap();
+		let mut device = HidrawDevice {
+			file: File::from(OwnedFd::from(reader)),
+		};
+		assert_eq!(device.read_packet(Duration::ZERO).unwrap(), None);
+		let packet = [0x5a; PACKET_SIZE];
+		writer.write_all(&packet).unwrap();
+		assert_eq!(device.read_packet(READ_TIMEOUT).unwrap(), Some(packet));
+		writer.write_all(&[1]).unwrap();
+		assert_eq!(
+			device.read_packet(READ_TIMEOUT).unwrap_err().kind(),
+			io::ErrorKind::InvalidData
+		);
+	}
+
+	#[test]
 	fn the_descriptor_check_knows_a_security_key_from_a_mouse() {
 		// A FIDO descriptor as the YubiKey 5 declares it.
 		let fido = [
@@ -870,6 +882,7 @@ mod probe {
 
 	fn read_pin() -> Option<Zeroizing<String>> {
 		use std::io::{BufRead, BufReader};
+		use std::os::fd::AsRawFd;
 		let mut tty = fs::OpenOptions::new()
 			.read(true)
 			.write(true)
