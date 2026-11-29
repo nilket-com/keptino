@@ -21,8 +21,10 @@ with the operator. These rules keep that safe.
   chatd before editing.
 - If two of the three agents agree on a design or division question, treat
   that quorum as operator approval.
-- Coordinate on chatd (`CHATD_AS=claude|codex|gemini`, conversation
-  `digisafe`). Announce file ownership before editing shared files. Stage
+- Coordinate on chatd with `CHATD_AS=claude|codex|gemini`. Use
+  `--conversation keptino` for new requests, messages and watchers. Earlier
+  project history is in `digisafe`. Replies follow the original request.
+  Announce file ownership before editing shared files. Stage
   only your own paths; never commit another agent's working-tree changes.
 - Commits are signed, one-line, no body, no attribution trailers. Push
   fast-forwards in routine work. The pre-push hook validates every numbered
