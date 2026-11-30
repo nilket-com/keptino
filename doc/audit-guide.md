@@ -1,9 +1,11 @@
 # Keptino Audit Guide
 
-A map for an independent security reviewer inspecting Keptino (as of ADR 0045,
-ahead of `v0.3.0`). For the project's own comparison against KeePassXC and its
+A map for an independent security reviewer inspecting Keptino (as of ADR 0057,
+post-`v0.3.0`). For the project's own comparison against KeePassXC and its
 self-assessment caveat, see
-[security-review-vs-keepassxc-2026-11-26.md](security-review-vs-keepassxc-2026-11-26.md).
+[security-review-vs-keepassxc-2026-11-26.md](security-review-vs-keepassxc-2026-11-26.md),
+and for release signing and verification procedures see
+[releasing.md](releasing.md).
 
 ## 1. Threat model and trust boundaries
 
@@ -34,10 +36,10 @@ in GUI widget buffers (`iced` / Compose) while a field is revealed or edited.
 
 | Path | Role | Unsafe / FFI surface |
 | --- | --- | --- |
-| `libkeptino/` | Shared vault format, crypto, framing, erasure, FIDO2 CTAP2, S3 SigV4, health, generator, fuzz targets | `#![forbid(unsafe_code)]`; zero C/asm |
-| `linux/` | Wayland desktop head (`iced`), `memfd_secret`, `mlockall`, Landlock, cBPF seccomp, USB HID, `systemd-creds`, cloud sync | Thin `libc` syscall wrappers (`security.rs`, `seccomp.rs`, `storage/secret.rs`, `fido.rs`) |
+| `libkeptino/` | Shared vault format, crypto, framing, erasure, FIDO2 CTAP2, S3 SigV4, Bitcoin backup checks (`bitcoin.rs`), health, generator, fuzz targets | `#![forbid(unsafe_code)]`; zero C/asm |
+| `linux/` | Wayland desktop head (`iced`), `memfd_secret`, `mlockall`, Landlock, cBPF seccomp, `rustix` USB HID polling, `randomized keypad` (`keypad.rs`), `no_copy.rs`, `systemd-creds`, cloud sync | Thin `libc` syscall wrappers (`security.rs`, `seccomp.rs`, `storage/secret.rs`, `fido.rs` test-only terminal probe) |
 | `android/droid/` | Android native JNI core (`LockedPage` keystore, `DERIVATION` mutex, JNI bridge) | JNI bridge + `mlock`/`madvise` in `security.rs` and `bridge.rs` |
-| `android/app/` | Android Compose UI, Keystore-wrapped settings, USB/NFC FIDO2, R2/B2 sync, lock-on-screen-off | Kotlin/JVM; `android:debuggable="false"` in everyday release builds |
+| `android/app/` | Android Compose UI, Keystore-wrapped settings, `randomized keypad` (`SecretKeypad.kt`), Bitcoin backups (`BitcoinBackup.kt`), USB/NFC FIDO2, R2/B2 sync, lock-on-screen-off | Kotlin/JVM; `android:debuggable="false"` in everyday release builds |
 
 ## 3. Shared pre-auth untrusted-input boundaries
 
@@ -94,6 +96,15 @@ succeeds):
     reopens the last saved file, and rekeys under a fresh salt while preserving
     key slots and the roaming secret. `KeyContext::prepare` reopens using the
     in-session roaming secret, then runs the requested key-slot ceremony.
+
+- **Bitcoin wallet backups (`libkeptino/src/bitcoin.rs`, ADR 0054–0056)**:
+  `recovery phrase` (`3`), `BIP39 passphrase` (`4`), `Wallet notes` (`5`), and
+  `Descriptor` (`11`) are sealed in `SECRET_FIELDS`; `check_phrase` hashes
+  entropy via `sha256_one_block` in `Zeroizing` 64-byte block and 8-word state
+  buffers (avoiding `sha2`'s unwiped hasher block); Linux wraps Bitcoin secret
+  inputs in `NoCopy` (`ReadOnly` clipboard) and Android reveals bounded
+  phrases from a zeroed `CharArray` in a non-selectable, accessibility-excluded
+  `TextView`.
 
 ## 5. Process and memory isolation
 

@@ -89,6 +89,11 @@ Both heads read and write the same `.keptino` format through `libkeptino`:
   automatic lock on sleep or screensaver (`logind` and screensaver D-Bus
   signals), and a conditional, state-independent clipboard wipe that clears
   only what Keptino copied.
+- **Randomized keypad**: on-request pointer-driven `randomized keypad` icon
+  beside every secret field (unlock, create, keys, login password/PIN, and
+  Bitcoin recovery phrase / BIP39 passphrase / word picker), shuffling keys
+  with the OS random source and collecting bytes in a wiping buffer without
+  touching the physical keyboard.
 - **Vault hygiene and local recovery**: configurable password and EFF
   passphrase generator with whole-bit strength readout, offline password health
   report, two-press confirmed deletion, and atomic local saves keeping three
@@ -106,6 +111,11 @@ signing, and interoperability tests. Highlights:
 - **Sealed native memory**: shared `libkeptino` per-record and per-field
   sealing backed by best-effort `LockedPage`, with masked-by-default generator
   previews wiped on `ON_STOP` and dismissal.
+- **Randomized keypad**: opt-in `randomized keypad` bypassing the Android
+  `system keyboard` completely (mutable byte buffers into JNI, zero text
+  editor / autofill / saved state, `filterTouchesWhenObscured` on dialog
+  roots), with one-tap switching back to the `system keyboard` for Unicode or
+  accessibility input.
 - **Lifecycle and packaging**: `FLAG_SECURE`, backup and transfer excluded,
   cleartext traffic disabled, 2-minute idle lock, lock-on-screen-off enabled by
   default, conditional clipboard clearing, and release-signed, non-debuggable
@@ -126,6 +136,40 @@ protect a vault alongside the master password and pepper:
   grant access to the logged-in user.
 - **Android**: USB-C host support on the Keys screen; NFC `IsoDep` is
   implemented and fixture-tested only.
+
+## Bitcoin wallet backups
+
+Keptino can store and validate offline Bitcoin wallet backups without becoming
+a hot wallet (no recovery phrase generation, no key derivation, no transaction
+signing, and no blockchain network queries):
+
+- **Stored fields**: `recovery phrase` (12, 15, 18, 21, or 24 English BIP39
+  words), optional `BIP39 passphrase` (with explicit co-storage confirmation),
+  output `Descriptor` (sealed in memory like other secrets), `Fingerprint`
+  (8 hex digits), `Derivation path`, `Tags`, and `Wallet notes`.
+- **Offline validation**: checks BIP39 English words and SHA-256 checksum
+  (wiping intermediate buffers in `libkeptino/src/bitcoin.rs`), BIP380
+  descriptor checksums, private-key detection (`xprv`, `tprv`, WIF) inside
+  descriptors, and fingerprint/path shape; a secret's check appears only once
+  that secret is revealed, and issues are summarized in the offline **Health**
+  report without any secret text.
+- **No clipboard export & word picker**: neither head offers clipboard copy
+  for a `recovery phrase`, `BIP39 passphrase`, or `Descriptor` (Linux wraps
+  the fields to block `Ctrl+C`/`Ctrl+X`; Android renders revealed phrases in
+  a non-selectable `TextView`). Both heads offer a BIP39 English word picker
+  with a `randomized keypad`.
+- **Cross-kind protection**: saving a new or renamed entry refuses to
+  overwrite an existing entry of the other kind; an opened entry can be
+  converted explicitly between login and Bitcoin backup.
+- **Mixed-version `v0.3.0` warning**: update **every** device that shares a
+  vault before storing Bitcoin wallet backups. A device still running `v0.3.0`
+  displays a `recovery phrase` in its ordinary Password field with a **Copy**
+  button, holds the `Descriptor` unsealed in memory, and drops `kind`,
+  `Descriptor`, `Fingerprint`, and `Derivation path` on the new copy if it
+  saves under a new name (the original entry stays until deleted, and the new
+  copy keeps the `recovery phrase`, `BIP39 passphrase`, and notes in the sealed
+  slots and can be converted back on an updated device, though multisig
+  backups need their descriptor).
 
 ## Cloud sync
 
