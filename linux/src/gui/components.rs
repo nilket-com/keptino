@@ -99,7 +99,7 @@ pub fn title_bar<'a>(vault: Option<&str>) -> Element<'a, Message> {
 	if vault.is_some() {
 		bar = bar
 			.push(bar_icon(HEALTH, "Password health", Message::ShowHealth))
-			.push(bar_icon(KEY, "Security keys", Message::ShowKeys))
+			.push(bar_icon(KEY, "Password and keys", Message::ShowKeys))
 			.push(bar_icon(LOCK, "Lock (Ctrl+L)", Message::Lock))
 			.push(
 				container(space::horizontal())
@@ -1502,13 +1502,84 @@ fn pill<'a>(label: &'a str, on: bool, msg: Message) -> Element<'a, Message> {
 /// The keys screen in place of the editor: the enrolled security keys,
 /// the actions on them, and the way back.
 pub fn keys_screen<'a>(keys: &'a KeysScreen, status: &'a str) -> Element<'a, Message> {
+	// One screen for everything that rekeys the vault (ADR 0061): the master
+	// password first, because every change here checks it, then the
+	// strength, then the security keys.
 	let mut body = column![
-		text("Security keys")
+		text("Password and keys")
 			.size(22)
 			.font(BOLD)
 			.color(colors::TEXT)
 	]
 	.spacing(10);
+	body = body.push(section_heading("Master password"));
+	body = body.push(
+		text("Every change on this screen checks the current master password first, then saves the vault. Other devices need a new password at their next unlock; copies saved before keep the old one.")
+			.size(14)
+			.color(colors::MUTED),
+	);
+	body = body.push(secret_row(
+		Target::KeysPassword,
+		styled_text_input("current master password", &keys.password)
+			.secure(true)
+			.font(Font::MONOSPACE)
+			.on_input(|value| Message::KeysPasswordInput(Zeroizing::new(value))),
+	));
+	if keys.needs_confirm {
+		body = body.push(secret_row(
+			Target::KeysConfirm,
+			styled_text_input("current master password again", &keys.confirm)
+				.secure(true)
+				.font(Font::MONOSPACE)
+				.on_input(|value| Message::KeysConfirmInput(Zeroizing::new(value))),
+		));
+	}
+	// With keys enrolled, every change asks one of them, so its PIN goes
+	// with the password; without, it is only for enrolling the first key.
+	if !keys.slots.is_empty() {
+		body = body.push(pin_row(keys));
+	}
+	body = body.push(secret_row(
+		Target::KeysNewPassword,
+		styled_text_input("new master password", &keys.new_password)
+			.secure(true)
+			.font(Font::MONOSPACE)
+			.on_input(|value| Message::KeysNewPasswordInput(Zeroizing::new(value))),
+	));
+	body = body.push(secret_row(
+		Target::KeysNewConfirm,
+		styled_text_input("the new password again", &keys.new_confirm)
+			.secure(true)
+			.font(Font::MONOSPACE)
+			.on_input(|value| Message::KeysNewConfirmInput(Zeroizing::new(value))),
+	));
+	body = body.push(row![outline_button(
+		"Change password",
+		Message::ChangePassword,
+		colors::COBALT,
+		colors::TEXT
+	)]);
+
+	body = body.push(section_heading("Protection strength"));
+	body = body.push(
+		text(format!(
+			"Now {} MiB and {} {}. Changing it rekeys the vault with the current password; copies saved before keep the old strength.",
+			keys.current.mib(),
+			keys.current.t_cost,
+			if keys.current.t_cost == 1 { "pass" } else { "passes" }
+		))
+		.size(14)
+		.color(colors::MUTED),
+	);
+	body = body.push(strength_fields(&keys.strength));
+	body = body.push(row![outline_button(
+		"Change strength",
+		Message::ChangeStrength,
+		colors::COBALT,
+		colors::TEXT
+	)]);
+
+	body = body.push(section_heading("Security keys"));
 	if keys.slots.is_empty() {
 		body = body.push(
 			text("This vault is protected by its master password and this machine's pepper alone.")
@@ -1592,79 +1663,50 @@ pub fn keys_screen<'a>(keys: &'a KeysScreen, status: &'a str) -> Element<'a, Mes
 			}),
 		);
 	}
-	// Every rekey and a strength change need the password; only adding a
-	// key does not, and the field costs nothing there.
-	body = body.push(secret_row(
-		Target::KeysPassword,
-		styled_text_input("master password, to rekey", &keys.password)
-			.secure(true)
-			.font(Font::MONOSPACE)
-			.on_input(|value| Message::KeysPasswordInput(Zeroizing::new(value))),
-	));
-	if keys.needs_confirm {
-		body = body.push(secret_row(
-			Target::KeysConfirm,
-			styled_text_input("confirm password", &keys.confirm)
-				.secure(true)
-				.font(Font::MONOSPACE)
-				.on_input(|value| Message::KeysConfirmInput(Zeroizing::new(value))),
-		));
+	if keys.slots.is_empty() {
+		body = body.push(pin_row(keys));
 	}
-	body = body.push(secret_row(
-		Target::KeysPin,
-		styled_text_input("security key PIN, if the key has one", &keys.pin)
-			.secure(true)
-			.font(Font::MONOSPACE)
-			.on_input(|value| Message::KeysPinInput(Zeroizing::new(value))),
-	));
 	body = body.push(
 		checkbox(keys.touch_only)
 			.label("Enroll touch-only (no PIN asked at unlock)")
 			.text_size(14)
 			.on_toggle(|_| Message::KeysToggleTouchOnly),
 	);
-	body = body.push(space::vertical().height(8));
-	body = body.push(
-		text("Protection strength")
-			.size(18)
-			.font(BOLD)
-			.color(colors::TEXT),
-	);
-	body = body.push(
-		text(format!(
-			"Now {} MiB and {} {}. Changing it rekeys the vault with the password above; copies saved before keep the old strength.",
-			keys.current.mib(),
-			keys.current.t_cost,
-			if keys.current.t_cost == 1 { "pass" } else { "passes" }
-		))
-		.size(14)
-		.color(colors::MUTED),
-	);
-	body = body.push(strength_fields(&keys.strength));
-	body = body.push(row![outline_button(
-		"Change strength",
-		Message::ChangeStrength,
-		colors::COBALT,
-		colors::TEXT
-	)]);
-	let action = if keys.slots.is_empty() {
+	body = body.push(row![if keys.slots.is_empty() {
 		filled_button("Protect with a security key", Message::ProtectVault)
 	} else {
 		filled_button("Add a key", Message::AddKey)
-	};
+	}]);
 	let button_bar = row![
 		outline_button("Back", Message::HideKeys, colors::COBALT, colors::TEXT),
 		space::horizontal(),
-		action,
 	]
 	.spacing(10)
 	.padding([12, 16])
 	.align_y(Center);
-	let body = container(scrollable(body).height(Fill))
+	let body = container(scrollable(body.padding(Padding::ZERO.right(12))).height(Fill))
 		.padding([16, 16])
 		.width(Fill)
 		.height(Fill);
 	column![title_bar(None), body, button_bar, status_line(status, &[])].into()
+}
+
+/// A section's heading on the keys screen, with room above it.
+fn section_heading<'a>(title: &'a str) -> Element<'a, Message> {
+	container(text(title).size(18).font(BOLD).color(colors::TEXT))
+		.padding(Padding::ZERO.top(8))
+		.into()
+}
+
+/// The security key PIN: what any key ceremony on this screen asks for.
+fn pin_row(keys: &KeysScreen) -> Element<'_, Message> {
+	secret_row(
+		Target::KeysPin,
+		styled_text_input("security key PIN, if the key has one", &keys.pin)
+			.secure(true)
+			.font(Font::MONOSPACE)
+			.on_input(|value| Message::KeysPinInput(Zeroizing::new(value))),
+	)
 }
 
 /// The health report in place of the editor: four lists, names and figures

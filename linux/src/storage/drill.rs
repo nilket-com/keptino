@@ -125,6 +125,11 @@ mod tests {
 				db.rekey(key, &salt);
 				db.set_kdf(cost);
 			}
+			KeysOutcome::Repassworded { key, salt } => {
+				let key = std::sync::Arc::try_unwrap(key)
+					.unwrap_or_else(|_| unreachable!("the ceremony owns its key"));
+				db.rekey(key, &salt);
+			}
 		}
 	}
 

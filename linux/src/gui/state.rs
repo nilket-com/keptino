@@ -153,6 +153,9 @@ pub struct KeysScreen {
 	/// release the secret that checks it (ADR 0041).
 	pub confirm: Zeroizing<String>,
 	pub needs_confirm: bool,
+	/// A new master password, typed twice (ADR 0061).
+	pub new_password: Zeroizing<String>,
+	pub new_confirm: Zeroizing<String>,
 	pub pin: Zeroizing<String>,
 	pub touch_only: bool,
 	/// Remove was pressed on this slot; the next press rekeys without it.
@@ -172,6 +175,8 @@ impl KeysScreen {
 			password: Zeroizing::new(String::new()),
 			confirm: Zeroizing::new(String::new()),
 			needs_confirm: false,
+			new_password: Zeroizing::new(String::new()),
+			new_confirm: Zeroizing::new(String::new()),
 			pin: Zeroizing::new(String::new()),
 			touch_only: false,
 			confirm_remove: None,
@@ -1526,7 +1531,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				return Task::none();
 			}
 			// A rekey saves the whole vault: no draft is folded into it.
-			if *draft || *unsaved {
+			if *draft || *unsaved || *saving {
 				*status = "Set or revert the open entry and Save first; a strength change saves the whole vault.".to_string();
 				return Task::none();
 			}
@@ -1588,6 +1593,71 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			if let Some(keys) = keys {
 				keys.confirm = text;
 			}
+		}
+		Message::KeysNewPasswordInput(text) => {
+			if let Some(keys) = keys {
+				keys.new_password = text;
+			}
+		}
+		Message::KeysNewConfirmInput(text) => {
+			if let Some(keys) = keys {
+				keys.new_confirm = text;
+			}
+		}
+		Message::ChangePassword => {
+			let Some(screen) = keys else {
+				return Task::none();
+			};
+			if screen.busy {
+				return Task::none();
+			}
+			// A rekey saves the whole vault: no draft is folded into it.
+			if *draft || *unsaved || *saving {
+				*status = "Set or revert the open entry and Save first; a password change saves the whole vault.".to_string();
+				return Task::none();
+			}
+			if screen.password.is_empty() {
+				*status = "Enter the current master password to change it.".to_string();
+				return Task::none();
+			}
+			if screen.new_password.is_empty() {
+				*status = "Enter the new master password twice.".to_string();
+				return Task::none();
+			}
+			if screen.new_password != screen.new_confirm {
+				*status =
+					"The new password and its repetition differ; nothing changed.".to_string();
+				return Task::none();
+			}
+			if screen.new_password == screen.password {
+				*status = "The new password is the current one; nothing changed.".to_string();
+				return Task::none();
+			}
+			screen.busy = true;
+			*status = if screen.slots.is_empty() {
+				"Checking the password, then deriving the new key.".to_string()
+			} else {
+				"Touch your security key when it blinks.".to_string()
+			};
+			let slots = screen.slots.clone();
+			let pin = screen.pin();
+			let checked = (db.clone(), screen.password.clone());
+			let new_password = screen.new_password.clone();
+			let derived = db.clone();
+			let cost = persistence::vault_cost(db);
+			return Task::perform(
+				async move {
+					// The vault's own cost, as unlock derives it.
+					let derive_new = |salt: &[u8; 32], roaming: Option<&[u8; 32]>, _: KdfParams| {
+						persistence::derive_master(&derived, &new_password, salt, roaming)
+					};
+					let verify = |roaming: Option<&[u8; 32]>| {
+						persistence::verify_password(&checked.0, &checked.1, roaming)
+					};
+					crate::storage::keys::change_password(&derive_new, &verify, &slots, pin, cost)
+				},
+				Message::KeysResult,
+			);
 		}
 		Message::KeysPinInput(text) => {
 			if let Some(keys) = keys {
@@ -1718,7 +1788,22 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 					*unsaved = true;
 					screen.current = cost;
 					screen.password = Zeroizing::new(String::new());
-					*status = "Strength changed and the vault rekeyed. Save to keep it; copies saved before keep the old strength.".to_string();
+					*status = "Strength changed; saving the vault.".to_string();
+					// A rekey saves at once (ADR 0061): the change needed a
+					// clean vault, so the save holds nothing else.
+					return Task::done(Message::Save);
+				}
+				Ok(crate::storage::keys::KeysOutcome::Repassworded { key, salt }) => {
+					let key = std::sync::Arc::try_unwrap(key)
+						.unwrap_or_else(|_| unreachable!("the ceremony owns its key"));
+					db.rekey(key, &salt);
+					vault.note_rekey();
+					*unsaved = true;
+					screen.password = Zeroizing::new(String::new());
+					screen.new_password = Zeroizing::new(String::new());
+					screen.new_confirm = Zeroizing::new(String::new());
+					*status = "Master password changed; saving the vault.".to_string();
+					return Task::done(Message::Save);
 				}
 				Err(err) => {
 					// A key that did not answer during a removal may be dropped
@@ -2866,7 +2951,7 @@ mod tests {
 		// The result is applied: new salt, the new cost recorded, unsaved.
 		let new_salt = [5u8; 32];
 		let key = crate::storage::SecretMemory::from_bytes(&[6; 32]).unwrap();
-		let _ = update(
+		let save = update(
 			&mut app,
 			Message::KeysResult(Ok(KeysOutcome::Restrengthened {
 				key: std::sync::Arc::new(key),
@@ -2885,6 +2970,8 @@ mod tests {
 		assert_eq!(screen(&app).1, KdfParams::STRONG);
 		assert!(screen(&app).3);
 		assert!(screen(&app).2.starts_with("Strength changed"));
+		// It saves at once (ADR 0061): the result hands back the save.
+		assert!(save.units() > 0, "the save is started");
 	}
 
 	#[test]
@@ -3554,5 +3641,122 @@ mod tests {
 		let _ = update(&mut app, Message::PasswordEntrySet);
 		assert_eq!(stored(&app, "cold").get_pin().as_str(), "second");
 		assert!(!state(&app).confirm_replace && !state(&app).confirm_passphrase);
+	}
+
+	#[test]
+	fn a_password_change_needs_the_new_one_twice_and_is_applied() {
+		use crate::storage::keys::KeysOutcome;
+		use libkeptino::vault::KeyStore;
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::ShowKeys);
+		let _ = view(&app);
+		let screen = |app: &AppState| match app {
+			AppState::Unlocked(state) => (
+				state.keys.as_deref().unwrap().busy,
+				state.status.clone(),
+				state.unsaved,
+			),
+			AppState::Locked(_) => panic!("locked"),
+		};
+		let input = |app: &mut AppState, current: &str, new: &str, again: &str| {
+			let _ = update(
+				app,
+				Message::KeysPasswordInput(Zeroizing::new(current.into())),
+			);
+			let _ = update(
+				app,
+				Message::KeysNewPasswordInput(Zeroizing::new(new.into())),
+			);
+			let _ = update(
+				app,
+				Message::KeysNewConfirmInput(Zeroizing::new(again.into())),
+			);
+		};
+		for (current, new, again, said) in [
+			("", "next", "next", "Enter the current master password"),
+			("pw", "", "", "Enter the new master password twice"),
+			(
+				"pw",
+				"next",
+				"nxet",
+				"The new password and its repetition differ",
+			),
+			("pw", "pw", "pw", "The new password is the current one"),
+		] {
+			input(&mut app, current, new, again);
+			let _ = update(&mut app, Message::ChangePassword);
+			assert!(screen(&app).1.starts_with(said), "{}", screen(&app).1);
+			assert!(!screen(&app).0, "nothing runs");
+		}
+		// A save in flight stops it, so the rekey's own save is never skipped.
+		input(&mut app, "pw", "next", "next");
+		if let AppState::Unlocked(state) = &mut app {
+			state.saving = true;
+		}
+		let _ = update(&mut app, Message::ChangePassword);
+		assert!(
+			screen(&app)
+				.1
+				.starts_with("Set or revert the open entry and Save first")
+		);
+		assert!(!screen(&app).0);
+		if let AppState::Unlocked(state) = &mut app {
+			state.saving = false;
+		}
+		// Unsaved changes stop it too.
+		if let AppState::Unlocked(state) = &mut app {
+			state.unsaved = true;
+		}
+		let _ = update(&mut app, Message::ChangePassword);
+		assert!(
+			screen(&app)
+				.1
+				.starts_with("Set or revert the open entry and Save first")
+		);
+		if let AppState::Unlocked(state) = &mut app {
+			state.unsaved = false;
+		}
+		let _ = update(&mut app, Message::ChangePassword);
+		assert!(screen(&app).0, "the check and derivation run");
+		// The result: a new salt, the cost unchanged, every field wiped.
+		let before = persistence::vault_cost(&state(&app).vault.database);
+		let new_salt = [7u8; 32];
+		let key = crate::storage::SecretMemory::from_bytes(&[8; 32]).unwrap();
+		let save = update(
+			&mut app,
+			Message::KeysResult(Ok(KeysOutcome::Repassworded {
+				key: std::sync::Arc::new(key),
+				salt: new_salt,
+			})),
+		);
+		let database = &state(&app).vault.database;
+		assert_eq!(database.salt(), Some(new_salt));
+		assert!(database.is_master_key(&[8; 32]));
+		assert_eq!(persistence::vault_cost(database), before);
+		let keys = state(&app).keys.as_deref().unwrap();
+		assert!(
+			keys.password.is_empty() && keys.new_password.is_empty() && keys.new_confirm.is_empty()
+		);
+		assert!(screen(&app).2);
+		assert!(screen(&app).1.starts_with("Master password changed"));
+		assert!(save.units() > 0, "the save is started at once");
+	}
+
+	#[test]
+	fn the_keypad_fills_the_new_master_password_fields() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::ShowKeys);
+		for (target, typed) in [
+			(keypad::Target::KeysNewPassword, "N3w pass!"),
+			(keypad::Target::KeysNewConfirm, "N3w pass!"),
+		] {
+			let _ = update(&mut app, Message::KeypadOpen(target));
+			let _ = view(&app);
+			type_on_keypad(&mut app, typed);
+			let _ = update(&mut app, Message::KeypadDone);
+		}
+		let keys = state(&app).keys.as_deref().unwrap();
+		assert_eq!(keys.new_password.as_str(), "N3w pass!");
+		assert_eq!(keys.new_confirm.as_str(), "N3w pass!");
 	}
 }

@@ -110,6 +110,13 @@ pub enum KeysOutcome {
 		salt: [u8; SALT_SIZE],
 		cost: KdfParams,
 	},
+	/// The master password changed (ADR 0061): a new master key and salt
+	/// derived from the new password at the vault's cost. The slots and the
+	/// roaming secret they wrap carry over.
+	Repassworded {
+		key: std::sync::Arc<crate::storage::SecretMemory>,
+		salt: [u8; SALT_SIZE],
+	},
 }
 
 /// The security key side of the keys screen: enroll into an existing
@@ -168,6 +175,42 @@ pub fn change_strength(
 	pin: Option<Zeroizing<String>>,
 	cost: KdfParams,
 ) -> Result<KeysOutcome, String> {
+	let (key, salt) = rederive_keeping_slots(derive_at, verify, slots, pin, cost)?;
+	Ok(KeysOutcome::Restrengthened {
+		key: std::sync::Arc::new(key),
+		salt,
+		cost,
+	})
+}
+
+/// Changes the master password (ADR 0061): the roaming secret from any
+/// enrolled key when the vault has slots, the current password checked with
+/// it, then a new master key under a fresh salt at the vault's `cost`.
+/// `derive_new` derives from the new password.
+pub fn change_password(
+	derive_new: DeriveAt<'_>,
+	verify: Verify<'_>,
+	slots: &[KeySlot],
+	pin: Option<Zeroizing<String>>,
+	cost: KdfParams,
+) -> Result<KeysOutcome, String> {
+	let (key, salt) = rederive_keeping_slots(derive_new, verify, slots, pin, cost)?;
+	Ok(KeysOutcome::Repassworded {
+		key: std::sync::Arc::new(key),
+		salt,
+	})
+}
+
+/// What a strength or password change shares: a fresh assertion from any
+/// enrolled key for the roaming secret, the current password checked with
+/// it, and a new key under a fresh salt. The slots are not touched.
+fn rederive_keeping_slots(
+	derive_at: DeriveAt<'_>,
+	verify: Verify<'_>,
+	slots: &[KeySlot],
+	pin: Option<Zeroizing<String>>,
+	cost: KdfParams,
+) -> Result<(crate::storage::SecretMemory, [u8; SALT_SIZE]), String> {
 	let roaming = if slots.is_empty() {
 		None
 	} else {
@@ -177,11 +220,7 @@ pub fn change_strength(
 	verify(roaming.as_deref())?;
 	let (_, salt) = fresh_secret();
 	let key = derive_at(&salt, roaming.as_deref(), cost)?;
-	Ok(KeysOutcome::Restrengthened {
-		key: std::sync::Arc::new(key),
-		salt,
-		cost,
-	})
+	Ok((key, salt))
 }
 
 /// What removing the last key says when no enrolled key answered, so the
@@ -561,6 +600,60 @@ mod tests {
 		assert!(
 			with_keys(vec![], || {
 				change_strength(&derive_at, &accept, &slots, None, KdfParams::RELEASE)
+			})
+			.is_err()
+		);
+	}
+
+	#[test]
+	fn a_password_change_checks_the_old_one_and_keeps_the_slots() {
+		// The new key comes from the new password at the vault's cost.
+		let derived = std::cell::RefCell::new(Vec::new());
+		let derive_new =
+			|salt: &[u8; SALT_SIZE], roaming: Option<&[u8; ROAMING_SIZE]>, cost: KdfParams| {
+				derived.borrow_mut().push((*salt, roaming.is_some(), cost));
+				test_derive(salt, roaming)
+			};
+		let KeysOutcome::Repassworded { salt, .. } = with_keys(vec![], || {
+			change_password(&derive_new, &accept, &[], None, KdfParams::DEBUG)
+		})
+		.unwrap() else {
+			panic!("a password change");
+		};
+		assert_eq!(*derived.borrow(), vec![(salt, false, KdfParams::DEBUG)]);
+		// A wrong current password changes nothing and derives nothing.
+		derived.borrow_mut().clear();
+		assert_eq!(
+			change_password(&derive_new, &refuse, &[], None, KdfParams::DEBUG).err(),
+			Some("wrong password".to_string())
+		);
+		assert!(derived.borrow().is_empty());
+		// With slots: a key must answer, and its secret goes into the check
+		// and the new key; the slots stay.
+		let KeysOutcome::Rekeyed { slots, .. } = with_keys(vec![key(2, None)], || {
+			protect(&test_derive, &accept, None, true)
+		})
+		.unwrap() else {
+			panic!("protect rekeys");
+		};
+		let seen = std::cell::Cell::new(None);
+		let noting = |roaming: Option<&[u8; ROAMING_SIZE]>| {
+			seen.set(Some(roaming.is_some()));
+			Ok(())
+		};
+		let changed = with_keys(vec![key(2, None)], || {
+			change_password(&derive_new, &noting, &slots, None, KdfParams::DEBUG)
+		});
+		assert!(matches!(changed, Ok(KeysOutcome::Repassworded { .. })));
+		assert_eq!(seen.get(), Some(true));
+		assert!(
+			derived.borrow().last().unwrap().1,
+			"the roaming secret goes in"
+		);
+		// No key in hand: nothing changes.
+		assert!(
+			with_keys(vec![], || {
+				change_password(&derive_new, &accept, &slots, None, KdfParams::DEBUG)
 			})
 			.is_err()
 		);

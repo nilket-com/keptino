@@ -98,6 +98,11 @@ pub enum Message {
 	ShowKeys,
 	KeysPasswordInput(Zeroizing<String>),
 	KeysConfirmInput(Zeroizing<String>),
+	/// The new master password and its repetition, and the change itself
+	/// (ADR 0061).
+	KeysNewPasswordInput(Zeroizing<String>),
+	KeysNewConfirmInput(Zeroizing<String>),
+	ChangePassword,
 	/// Protection strength (ADR 0042): a preset by index, the two fields,
 	/// the speed measured here, and the change itself.
 	StrengthPreset(usize),
