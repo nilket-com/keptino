@@ -265,11 +265,25 @@ fn now_seconds() -> u64 {
 }
 
 /// Which fields of a password entry are secrets, sealed separately.
-const SECRET_FIELDS: [u8; 3] = [field::PASSWORD, field::PIN, field::NOTE];
+const SECRET_FIELDS: [u8; 4] = [field::PASSWORD, field::PIN, field::NOTE, field::DESCRIPTOR];
 
-/// One password entry. Name, username, URL, tags and timestamps are held in
-/// the clear for display and indexing; password, PIN and note are sealed
-/// under a key of this entry's own and opened only on request.
+/// Whether a kind field value marks a Bitcoin entry. Absent or unknown
+/// values read as a login.
+fn is_bitcoin_kind(kind: Option<&str>) -> bool {
+	kind == Some(crate::bitcoin::KIND)
+}
+
+/// The ids a head may set: the login fields and the Bitcoin fields, never
+/// the timestamps.
+fn is_editable(id: u8) -> bool {
+	(field::NAME..=field::TAGS).contains(&id)
+		|| (field::KIND..=field::DERIVATION_PATH).contains(&id)
+}
+
+/// One password entry. Name, username, URL, tags, timestamps, kind,
+/// fingerprint and derivation path are held in the clear for display and
+/// indexing; password, PIN, note and descriptor are sealed under a key of
+/// this entry's own and opened only on request.
 pub struct PasswordEntry<K: KeyStore> {
 	fields: FieldAtlas,
 	secrets: BTreeMap<u8, ProtectedBytes<K>>,
@@ -366,6 +380,25 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn set_note(&mut self, note: &str) {
 		self.set_secret(field::NOTE, note);
 	}
+	/// Marks the entry as a Bitcoin wallet backup, or as a login with `false`.
+	pub fn set_bitcoin(&mut self, bitcoin: bool) {
+		self.touch();
+		if bitcoin {
+			self.fields
+				.set(field::KIND, crate::bitcoin::KIND.as_bytes());
+		} else {
+			self.fields.take(field::KIND);
+		}
+	}
+	pub fn set_descriptor(&mut self, descriptor: &str) {
+		self.set_secret(field::DESCRIPTOR, descriptor);
+	}
+	pub fn set_fingerprint(&mut self, fingerprint: &str) {
+		self.set_plain(field::FINGERPRINT, fingerprint);
+	}
+	pub fn set_derivation_path(&mut self, path: &str) {
+		self.set_plain(field::DERIVATION_PATH, path);
+	}
 
 	fn plain(&self, id: u8) -> &str {
 		self.fields.get_str(id).unwrap_or_default()
@@ -392,6 +425,21 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn get_note(&self) -> Zeroizing<String> {
 		self.open_secret(field::NOTE)
 	}
+	/// Whether the entry is a Bitcoin wallet backup (ADR 0054). Its recovery
+	/// phrase is then the password, its BIP39 passphrase the PIN and its
+	/// wallet notes the note.
+	pub fn is_bitcoin(&self) -> bool {
+		is_bitcoin_kind(self.fields.get_str(field::KIND))
+	}
+	pub fn get_descriptor(&self) -> Zeroizing<String> {
+		self.open_secret(field::DESCRIPTOR)
+	}
+	pub fn get_fingerprint(&self) -> &str {
+		self.plain(field::FINGERPRINT)
+	}
+	pub fn get_derivation_path(&self) -> &str {
+		self.plain(field::DERIVATION_PATH)
+	}
 
 	/// Seconds since the epoch, as stored; `None` when absent or malformed.
 	pub fn created(&self) -> Option<i64> {
@@ -411,9 +459,10 @@ impl<K: KeyStore> PasswordEntry<K> {
 		}
 	}
 
-	/// Sets any editable field by id; timestamps are not editable.
+	/// Sets any editable field by id; timestamps are not editable. The kind
+	/// takes any text; only `bitcoin` means something to this build.
 	pub fn set_field(&mut self, id: u8, value: &str) -> bool {
-		if !(field::NAME..=field::TAGS).contains(&id) {
+		if !is_editable(id) {
 			return false;
 		}
 		if SECRET_FIELDS.contains(&id) {
@@ -464,11 +513,13 @@ pub struct ListRow {
 }
 
 impl ListRow {
-	fn new(username: &str, tags: &str, password: &str) -> Self {
+	/// A recovery phrase is not a password, so a Bitcoin entry is never weak.
+	fn new(username: &str, tags: &str, password: &str, bitcoin: bool) -> Self {
 		Self {
 			username: Zeroizing::new(username.to_owned()),
 			tags: Zeroizing::new(tags.to_owned()),
-			weak: !password.is_empty()
+			weak: !bitcoin
+				&& !password.is_empty()
 				&& crate::health::estimate_bits(password) < crate::health::WEAK_BITS,
 		}
 	}
@@ -516,7 +567,7 @@ impl<K: KeyStore> Store<K> {
 				TAG_PASSWORD => {
 					// Every known field is text; a record that is not would
 					// panic later in open_secret, so it is refused here.
-					for id in field::NAME..=field::MODIFIED_TS {
+					for id in field::NAME..=field::DERIVATION_PATH {
 						if fields.get(id).is_some() && fields.get_str(id).is_none() {
 							return Err(OpenError::Format(FormatError::Damaged));
 						}
@@ -530,6 +581,7 @@ impl<K: KeyStore> Store<K> {
 							fields.get_str(field::USERNAME).unwrap_or_default(),
 							&tags,
 							fields.get_str(field::PASSWORD).unwrap_or_default(),
+							is_bitcoin_kind(fields.get_str(field::KIND)),
 						)
 					});
 					store.store_password_record(&name, &tags, &fields.serialize(), row);
@@ -568,8 +620,14 @@ impl<K: KeyStore> Store<K> {
 	pub fn set_password_entry(&mut self, entry: PasswordEntry<K>) {
 		let name = entry.get_name().to_owned();
 		let tags = entry.get_tags().to_owned();
-		let row = K::INDEX_LIST_ROWS
-			.then(|| ListRow::new(entry.get_username(), &tags, &entry.get_password()));
+		let row = K::INDEX_LIST_ROWS.then(|| {
+			ListRow::new(
+				entry.get_username(),
+				&tags,
+				&entry.get_password(),
+				entry.is_bitcoin(),
+			)
+		});
 		self.store_password_record(&name, &tags, &entry.serialize(), row);
 	}
 
@@ -2091,5 +2149,109 @@ pub(crate) mod tests {
 			(Source::Remote, None),
 			"a legacy remote never pauses uploads"
 		);
+	}
+
+	/// A vault's plaintext records as v0.3.0 wrote them (ADR 0054); the
+	/// files were captured from the v0.3.0 code paths both heads use.
+	fn v030(name: &str) -> Store<HeapKey> {
+		let hex = match name {
+			"written" => include_str!("../tests/fixtures/v0.3.0-bitcoin-written.hex"),
+			"same_name" => include_str!("../tests/fixtures/v0.3.0-bitcoin-same_name.hex"),
+			"new_name" => include_str!("../tests/fixtures/v0.3.0-bitcoin-new_name.hex"),
+			"renamed" => include_str!("../tests/fixtures/v0.3.0-bitcoin-renamed.hex"),
+			_ => unreachable!(),
+		};
+		Store::deserialize(&hex::decode(hex.trim()).unwrap()).unwrap()
+	}
+
+	const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+	const DESCRIPTOR: &str = "wpkh([73c5da0a/84'/0'/0']xpub6CatWdiZiodmUeTDp8LT5or8nmbKNcuyvz7WyksVFkKB4RHwCD3XyuvPEbvqAQY3rAPshWcMLoP2fMFMKHPJ4ZeZXYVUhLv1VMrjPC7PW6V/0/*)#wc3n3van";
+
+	fn assert_whole_backup(entry: &Entry) {
+		assert!(entry.is_bitcoin());
+		assert_eq!(*entry.get_password(), PHRASE);
+		assert_eq!(*entry.get_pin(), "fixture passphrase");
+		assert_eq!(*entry.get_descriptor(), DESCRIPTOR);
+		assert_eq!(entry.get_fingerprint(), "73c5da0a");
+		assert_eq!(entry.get_derivation_path(), "m/84'/0'/0'");
+		for id in SECRET_FIELDS {
+			assert!(entry.fields.get(id).is_none(), "field {id} sealed");
+		}
+	}
+
+	#[test]
+	fn a_bitcoin_entry_written_or_edited_by_v030_keeps_every_field() {
+		let written = v030("written");
+		let entry = written.get_password_entry_by_name("cold storage").unwrap();
+		assert_whole_backup(&entry);
+		assert!(entry.get_note().starts_with("Coldcard"));
+		// This build writes the same records it reads.
+		let again = Store::<HeapKey>::deserialize(&written.serialize()).unwrap();
+		assert_eq!(*again.serialize(), *written.serialize());
+
+		let edited = v030("same_name");
+		let entry = edited.get_password_entry_by_name("cold storage").unwrap();
+		assert_whole_backup(&entry);
+		assert_eq!(*entry.get_note(), "moved to the bank box");
+	}
+
+	#[test]
+	fn a_v030_rename_keeps_the_secrets_and_leaves_a_login() {
+		let copied = v030("new_name");
+		assert_whole_backup(&copied.get_password_entry_by_name("cold storage").unwrap());
+		let renamed = v030("renamed");
+		assert!(renamed.get_password_entry_by_name("cold storage").is_none());
+		for store in [&copied, &renamed] {
+			let copy = store.get_password_entry_by_name("cold storage 2").unwrap();
+			assert!(!copy.is_bitcoin());
+			assert_eq!(*copy.get_password(), PHRASE);
+			assert_eq!(*copy.get_pin(), "fixture passphrase");
+			assert!(copy.get_note().starts_with("Coldcard"));
+			assert!(copy.get_descriptor().is_empty());
+			assert_eq!(copy.get_fingerprint(), "");
+		}
+	}
+
+	#[test]
+	fn a_bitcoin_entry_built_here_seals_its_secrets_and_round_trips() {
+		let mut entry = Entry::new();
+		entry.set_name("cold storage");
+		entry.set_bitcoin(true);
+		entry.set_password(PHRASE);
+		entry.set_pin("fixture passphrase");
+		entry.set_descriptor(DESCRIPTOR);
+		entry.set_fingerprint("73c5da0a");
+		entry.set_derivation_path("m/84'/0'/0'");
+		assert_whole_backup(&entry);
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		store.set_password_entry(entry);
+		let reopened = Store::<HeapKey>::deserialize(&store.serialize()).unwrap();
+		let mut entry = reopened.get_password_entry_by_name("cold storage").unwrap();
+		assert_whole_backup(&entry);
+		entry.set_bitcoin(false);
+		assert!(!entry.is_bitcoin());
+		assert!(entry.set_field(field::KIND, "a later kind"));
+		assert!(!entry.is_bitcoin(), "an unknown kind reads as a login");
+		assert!(entry.set_field(field::DESCRIPTOR, "raw(deadbeef)#89f8spxm"));
+		assert_eq!(
+			*entry.get_field(field::DESCRIPTOR),
+			"raw(deadbeef)#89f8spxm"
+		);
+		assert!(!entry.set_field(field::CREATED_TS, "0"));
+		assert!(!entry.set_field(field::MODIFIED_TS, "0"));
+		assert!(!entry.set_field(field::DERIVATION_PATH + 1, "x"));
+	}
+
+	#[test]
+	fn a_bitcoin_field_that_is_not_text_is_refused() {
+		let mut fields = FieldAtlas::default();
+		fields.set(field::NAME, b"cold storage");
+		fields.set(field::FINGERPRINT, &[0xff, 0xfe]);
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		store.store_password_record("cold storage", "", &fields.serialize(), None);
+		assert!(matches!(
+			Store::<HeapKey>::deserialize(&store.serialize()),
+			Err(OpenError::Format(FormatError::Damaged))
+		));
 	}
 }

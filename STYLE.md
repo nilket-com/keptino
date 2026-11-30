@@ -56,6 +56,8 @@ Pick the established term and keep it; a new word reads as a new concept.
 | security key | a FIDO2 hardware authenticator enrolled with `hmac-secret` | token, dongle, YubiKey (except when naming a specific device) |
 | key slot | one enrolled security key's wrapped copy of a vault's roaming secret | credential blob, wrapper |
 | passphrase | hyphen-joined random words drawn from the EFF large wordlist | word password, mnemonic |
+| recovery phrase | the 12 to 24 BIP39 English words that back up a Bitcoin wallet | seed, seed phrase, mnemonic |
+| BIP39 passphrase | the optional extra word or phrase a Bitcoin wallet derives its keys with, beside the recovery phrase | 25th word, seed password |
 | character class | one of the four switchable character sets: uppercase, lowercase, digits, symbols | charset, pool |
 | randomized keypad | Keptino’s on-screen keys for tapping a secret in shuffled positions | secure keyboard, virtual keyboard |
 | system keyboard | the Android input method selected by the user | ordinary keyboard, default keypad |

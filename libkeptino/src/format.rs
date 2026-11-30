@@ -37,6 +37,12 @@ pub mod field {
 	pub const TAGS: u8 = 7;
 	pub const CREATED_TS: u8 = 8;
 	pub const MODIFIED_TS: u8 = 9;
+	/// What the entry holds: absent for a login, `bitcoin` for a wallet
+	/// backup (ADR 0054). A value this build does not know reads as a login.
+	pub const KIND: u8 = 10;
+	pub const DESCRIPTOR: u8 = 11;
+	pub const FINGERPRINT: u8 = 12;
+	pub const DERIVATION_PATH: u8 = 13;
 }
 
 /// The marker of the short-lived AAD form; nothing newer exists.

@@ -1,11 +1,14 @@
 //! An offline report on the passwords in a vault: reused, weak, stale and
-//! empty. The report names entries and gives figures; nothing from a secret
+//! empty, and Bitcoin wallet backups that are not well formed (ADR 0054).
+//! The report names entries and gives figures; nothing from a secret
 //! field is in it. Reuse is decided on keyed hashes under a key drawn for the
 //! one report, and each password is opened, hashed and wiped before the next
 //! is read, so no two plaintexts are in memory together.
 
-use crate::vault::{Database, KeyStore};
+use crate::bitcoin::{self, DescriptorError, PhraseError};
+use crate::vault::{Database, KeyStore, PasswordEntry};
 use std::collections::BTreeMap;
+use std::fmt;
 use zeroize::Zeroizing;
 
 /// A password estimated below this many bits is weak.
@@ -29,6 +32,53 @@ pub struct Stale {
 	pub last_edited: i64,
 }
 
+/// What is wrong with a Bitcoin entry. A word is named by position only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitcoinProblem {
+	Phrase(PhraseError),
+	Descriptor(DescriptorError),
+	/// The descriptor carries a private key; the recovery phrase field is
+	/// the place for the secret, and the descriptor is copied into wallets.
+	PrivateKey,
+	Fingerprint,
+	DerivationPath,
+}
+
+impl fmt::Display for BitcoinProblem {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Phrase(PhraseError::Length(n)) => {
+				write!(f, "recovery phrase has {n} words, not 12, 15, 18, 21 or 24")
+			}
+			Self::Phrase(PhraseError::UnknownWord(n)) => {
+				write!(f, "recovery phrase word {n} is not a BIP39 English word")
+			}
+			Self::Phrase(PhraseError::Checksum) => {
+				f.write_str("recovery phrase fails its BIP39 checksum")
+			}
+			Self::Descriptor(DescriptorError::MissingChecksum) => {
+				f.write_str("descriptor has no checksum")
+			}
+			Self::Descriptor(DescriptorError::Character) => {
+				f.write_str("descriptor has a character no descriptor uses")
+			}
+			Self::Descriptor(DescriptorError::Checksum) => {
+				f.write_str("descriptor fails its checksum")
+			}
+			Self::PrivateKey => f.write_str("descriptor carries a private key"),
+			Self::Fingerprint => f.write_str("fingerprint is not eight hex digits"),
+			Self::DerivationPath => f.write_str("derivation path is malformed"),
+		}
+	}
+}
+
+/// A Bitcoin entry with a problem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinIssue {
+	pub name: String,
+	pub problem: BitcoinProblem,
+}
+
 /// The health of one vault at one moment. Names and numbers only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -37,8 +87,11 @@ pub struct Report {
 	pub reused: Vec<Vec<String>>,
 	pub weak: Vec<Weak>,
 	pub stale: Vec<Stale>,
-	/// Entries with no password.
+	/// Entries with no password; Bitcoin entries with neither a recovery
+	/// phrase nor a descriptor.
 	pub empty: Vec<String>,
+	/// Bitcoin entries that are not well formed, by name, then problem.
+	pub bitcoin: Vec<BitcoinIssue>,
 }
 
 impl Report {
@@ -48,6 +101,7 @@ impl Report {
 			&& self.weak.is_empty()
 			&& self.stale.is_empty()
 			&& self.empty.is_empty()
+			&& self.bitcoin.is_empty()
 	}
 }
 
@@ -78,6 +132,40 @@ pub fn estimate_bits(password: &str) -> u32 {
 	(password.chars().count() as f64 * f64::from(alphabet).log2()).floor() as u32
 }
 
+/// The problems of one Bitcoin entry, each secret opened and wiped in turn.
+/// Empty fields are not problems: a backup may hold only some of them.
+fn bitcoin_problems<K: KeyStore>(entry: &PasswordEntry<K>) -> Vec<BitcoinProblem> {
+	let mut problems = Vec::new();
+	{
+		let phrase = entry.get_password();
+		if !phrase.trim().is_empty()
+			&& let Err(err) = bitcoin::check_phrase(&phrase)
+		{
+			problems.push(BitcoinProblem::Phrase(err));
+		}
+	}
+	{
+		let descriptor = entry.get_descriptor();
+		if !descriptor.trim().is_empty() {
+			if let Err(err) = bitcoin::check_descriptor(&descriptor) {
+				problems.push(BitcoinProblem::Descriptor(err));
+			}
+			if bitcoin::descriptor_has_private_key(&descriptor) {
+				problems.push(BitcoinProblem::PrivateKey);
+			}
+		}
+	}
+	let fingerprint = entry.get_fingerprint();
+	if !fingerprint.is_empty() && !bitcoin::check_fingerprint(fingerprint) {
+		problems.push(BitcoinProblem::Fingerprint);
+	}
+	let path = entry.get_derivation_path();
+	if !path.is_empty() && !bitcoin::check_derivation_path(path) {
+		problems.push(BitcoinProblem::DerivationPath);
+	}
+	problems
+}
+
 /// Builds the report for `db` as of `now`, seconds since the Unix epoch.
 pub fn report<K: KeyStore>(db: &Database<K>, now: u64) -> Report {
 	let mut key = Zeroizing::new([0u8; 32]);
@@ -89,6 +177,30 @@ pub fn report<K: KeyStore>(db: &Database<K>, now: u64) -> Report {
 			continue;
 		};
 		out.entries += 1;
+		if entry.is_bitcoin() {
+			// Neither weak nor stale applies to a recovery phrase.
+			let has_phrase = {
+				let phrase = entry.get_password();
+				if !phrase.is_empty() {
+					let digest = blake3::keyed_hash(&key, phrase.as_bytes());
+					by_hash
+						.entry(*digest.as_bytes())
+						.or_default()
+						.push(name.clone());
+				}
+				!phrase.is_empty()
+			};
+			if !has_phrase && entry.get_descriptor().is_empty() {
+				out.empty.push(name.clone());
+			}
+			for problem in bitcoin_problems(&entry) {
+				out.bitcoin.push(BitcoinIssue {
+					name: name.clone(),
+					problem,
+				});
+			}
+			continue;
+		}
 		let has_password = {
 			let password = entry.get_password();
 			if password.is_empty() {
@@ -265,5 +377,97 @@ mod tests {
 		let stale: Vec<&str> = got.stale.iter().map(|s| s.name.as_str()).collect();
 		assert_eq!(stale, vec!["c", "b", "a"]);
 		assert_eq!(got.reused, vec![vec!["a".to_string(), "b".to_string()]]);
+	}
+
+	#[test]
+	fn bitcoin_entries_are_checked_as_backups_not_as_passwords() {
+		let db = Database::new(
+			HeapKey::from_bytes(&[9; 32]).unwrap(),
+			"example",
+			&[5; crate::crypto::SALT_SIZE],
+		);
+		let phrase = format!("{}about", "abandon ".repeat(11));
+		let mut good = PasswordEntry::<HeapKey>::new();
+		good.set_name("good");
+		good.set_bitcoin(true);
+		good.set_password(&phrase);
+		good.set_descriptor("raw(deadbeef)#89f8spxm");
+		good.set_fingerprint("73c5da0a");
+		good.set_derivation_path("m/84h/0h/0h");
+		db.set_password_entry(good);
+
+		let mut broken = PasswordEntry::<HeapKey>::new();
+		broken.set_name("broken");
+		broken.set_bitcoin(true);
+		broken.set_password(&phrase.replace("about", "zebrass"));
+		broken.set_descriptor("wpkh(KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn)");
+		broken.set_fingerprint("73c5da0");
+		broken.set_derivation_path("m/84'/0'/0'/");
+		db.set_password_entry(broken);
+
+		let mut watch_only = PasswordEntry::<HeapKey>::new();
+		watch_only.set_name("watch only");
+		watch_only.set_bitcoin(true);
+		watch_only.set_descriptor("raw(deadbeef)#89f8spxm");
+		db.set_password_entry(watch_only);
+
+		let mut blank = PasswordEntry::<HeapKey>::new();
+		blank.set_name("blank backup");
+		blank.set_bitcoin(true);
+		db.set_password_entry(blank);
+
+		// An old entry with a 12-word phrase would be stale and, as a login, weak.
+		let mut fields = FieldAtlas::default();
+		fields.set(field::NAME, b"old");
+		fields.set(field::PASSWORD, b"zoo zoo zoo");
+		fields.set(field::KIND, b"bitcoin");
+		fields.set(field::MODIFIED_TS, (NOW - 800 * DAY).to_string().as_bytes());
+		db.set_password_entry(PasswordEntry::from(fields));
+
+		let got = report(&db, NOW);
+		assert_eq!(got.entries, 5);
+		assert!(got.weak.is_empty() && got.stale.is_empty() && got.reused.is_empty());
+		assert_eq!(got.empty, vec!["blank backup".to_string()]);
+		let issues: Vec<(&str, BitcoinProblem)> = got
+			.bitcoin
+			.iter()
+			.map(|i| (i.name.as_str(), i.problem))
+			.collect();
+		assert_eq!(
+			issues,
+			vec![
+				(
+					"broken",
+					BitcoinProblem::Phrase(PhraseError::UnknownWord(12))
+				),
+				(
+					"broken",
+					BitcoinProblem::Descriptor(DescriptorError::MissingChecksum)
+				),
+				("broken", BitcoinProblem::PrivateKey),
+				("broken", BitcoinProblem::Fingerprint),
+				("broken", BitcoinProblem::DerivationPath),
+				("old", BitcoinProblem::Phrase(PhraseError::Length(3))),
+			]
+		);
+		assert!(!got.is_clean());
+		let rendered = format!("{got:?}");
+		let lines: Vec<String> = got.bitcoin.iter().map(|i| i.problem.to_string()).collect();
+		for text in [rendered, lines.join("\n")] {
+			for secret in ["abandon", "zebrass", "zoo", "KwDiBf89", "deadbeef"] {
+				assert!(!text.contains(secret), "{secret}");
+			}
+		}
+
+		// The same recovery phrase twice is reuse, as for any password.
+		let mut twin = PasswordEntry::<HeapKey>::new();
+		twin.set_name("twin");
+		twin.set_bitcoin(true);
+		twin.set_password(&phrase);
+		db.set_password_entry(twin);
+		assert_eq!(
+			report(&db, NOW).reused,
+			vec![vec!["good".to_string(), "twin".to_string()]]
+		);
 	}
 }
