@@ -1,3 +1,4 @@
+use crate::gui::keypad::{Layer, Target};
 use crate::storage::keys::KeysOutcome;
 use crate::storage::persistence::OpenedVault;
 use iced::widget::text_editor;
@@ -66,6 +67,17 @@ pub enum Message {
 	PasswordEntryTagsInput(String),
 	PasswordEntryUrlInput(String),
 	PasswordEntryUsernameInput(String),
+	/// The randomized keypad (ADR 0053): opening it on a field from the icon
+	/// beside it, a key by its position in the shuffled layout, and its
+	/// controls.
+	KeypadOpen(Target),
+	KeypadPress(u8),
+	KeypadLayer(Layer),
+	KeypadBackspace,
+	KeypadClear,
+	KeypadShuffle,
+	KeypadCancel,
+	KeypadDone,
 	QueryInput(String),
 	QuerySubmit,
 	Save,

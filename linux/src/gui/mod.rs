@@ -1,6 +1,7 @@
 mod clipboard;
 mod colors;
 mod components;
+mod keypad;
 mod messages;
 mod session_lock;
 mod state;

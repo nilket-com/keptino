@@ -1,3 +1,4 @@
+use crate::gui::keypad::{self, Keypad};
 use crate::gui::{
 	clipboard, components,
 	messages::{ListFilter, Message},
@@ -40,6 +41,8 @@ struct LockedState {
 	db_password_confirm: Zeroizing<String>,
 	/// The new vault's strength (ADR 0042).
 	strength: StrengthForm,
+	/// The randomized keypad, while open (ADR 0053).
+	keypad: Option<Box<Keypad>>,
 }
 
 impl LockedState {
@@ -55,6 +58,7 @@ impl LockedState {
 			creating: false,
 			db_password_confirm: Zeroizing::new(String::new()),
 			strength: StrengthForm::new(KdfParams::CREATE),
+			keypad: None,
 		}
 	}
 }
@@ -269,6 +273,7 @@ struct UnlockedState {
 	is_password_visible: bool,
 	is_pin_visible: bool,
 	is_note_visible: bool,
+	keypad: Option<Box<Keypad>>,
 	last_copy_time: Option<Instant>,
 	last_interaction_time: Option<Instant>,
 	note: text_editor::Content,
@@ -319,6 +324,7 @@ impl UnlockedState {
 			is_password_visible: false,
 			is_pin_visible: false,
 			is_note_visible: false,
+			keypad: None,
 			last_copy_time: None,
 			last_interaction_time: Some(Instant::now()),
 			note: text_editor::Content::new(),
@@ -411,6 +417,7 @@ impl UnlockedState {
 		self.is_password_visible = false;
 		self.is_pin_visible = false;
 		self.is_note_visible = false;
+		self.keypad = None;
 		self.note = text_editor::Content::new();
 		self.opened = entry.as_ref().map(|entry| entry.get_name().to_owned());
 		self.password_entry = entry.unwrap_or_default();
@@ -852,7 +859,73 @@ fn new() -> AppState {
 	AppState::Locked(LockedState::fresh())
 }
 
+/// Runs a keypad message: `None` when `message` is not the keypad's,
+/// otherwise what Done hands over, if anything (ADR 0053).
+fn keypad_step(
+	keypad: &mut Option<Box<Keypad>>,
+	message: &Message,
+) -> Option<Option<(keypad::Target, Zeroizing<String>)>> {
+	match message {
+		Message::KeypadOpen(target) => *keypad = Some(Box::new(Keypad::open(*target))),
+		Message::KeypadCancel => *keypad = None,
+		Message::Escape if keypad.is_some() => *keypad = None,
+		Message::KeypadDone => {
+			return Some(
+				keypad
+					.take()
+					.map(|keypad| (keypad.target, (*keypad).finish())),
+			);
+		}
+		Message::KeypadPress(position) => {
+			if let Some(keypad) = keypad {
+				keypad.press(*position);
+			}
+		}
+		Message::KeypadLayer(layer) => {
+			if let Some(keypad) = keypad {
+				keypad.set_layer(*layer);
+			}
+		}
+		Message::KeypadBackspace => keypad.as_mut().map_or((), |keypad| keypad.backspace()),
+		Message::KeypadClear => keypad.as_mut().map_or((), |keypad| keypad.clear()),
+		Message::KeypadShuffle => keypad.as_mut().map_or((), |keypad| keypad.shuffle()),
+		_ => return None,
+	}
+	Some(None)
+}
+
 fn update(app_state: &mut AppState, message: Message) -> Task<Message> {
+	let keypad = match app_state {
+		AppState::Locked(state) => &mut state.keypad,
+		AppState::Unlocked(state) => &mut state.keypad,
+	};
+	if let Some(done) = keypad_step(keypad, &message) {
+		let Some((target, value)) = done else {
+			if let AppState::Unlocked(state) = app_state {
+				state.last_interaction_time = Some(Instant::now());
+			}
+			return Task::none();
+		};
+		// An entry secret is set whether or not it is revealed: the keypad
+		// is the input there.
+		if let AppState::Unlocked(state) = app_state {
+			state.last_interaction_time = Some(Instant::now());
+			match target {
+				keypad::Target::EntryPassword => {
+					state.password_entry.set_password(&value);
+					state.draft = true;
+					return Task::none();
+				}
+				keypad::Target::EntryPin => {
+					state.password_entry.set_pin(&value);
+					state.draft = true;
+					return Task::none();
+				}
+				_ => {}
+			}
+		}
+		return update(app_state, target.message(value));
+	}
 	match app_state {
 		AppState::Locked(_) => update_locked(message, app_state),
 		AppState::Unlocked(_) => update_unlocked(message, app_state),
@@ -944,8 +1017,9 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 			creating,
 			db_password_confirm,
 			strength,
+			keypad,
 		}) => {
-			if *creating {
+			let screen = if *creating {
 				components::create_screen(
 					db_name,
 					db_password,
@@ -966,13 +1040,17 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 					is_processing,
 					status,
 				)
-			}
+			};
+			components::with_keypad(screen, keypad.as_deref())
 		}
-		AppState::Unlocked(state) => match (&state.health, &state.keys) {
-			(Some(report), _) => components::health_screen(report, &state.status),
-			(None, Some(keys)) => components::keys_screen(keys, &state.status),
-			(None, None) => components::editor_screen(state.editor_view()),
-		},
+		AppState::Unlocked(state) => {
+			let screen = match (&state.health, &state.keys) {
+				(Some(report), _) => components::health_screen(report, &state.status),
+				(None, Some(keys)) => components::keys_screen(keys, &state.status),
+				(None, None) => components::editor_screen(state.editor_view()),
+			};
+			components::with_keypad(screen, state.keypad.as_deref())
+		}
 	}
 }
 
@@ -988,6 +1066,7 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 		creating,
 		db_password_confirm,
 		strength,
+		..
 	}) = app_state
 	else {
 		unreachable!("update_locked called with non-Locked state")
@@ -2666,5 +2745,254 @@ mod tests {
 		let _ = update(&mut app, Message::AttemptUnlock);
 		// Dropping the unexecuted task also drops its wiping password buffer.
 		drop(task);
+	}
+	fn state(app: &AppState) -> &UnlockedState {
+		let AppState::Unlocked(state) = app else {
+			panic!("locked")
+		};
+		state
+	}
+
+	fn stored(app: &AppState, name: &str) -> PasswordEntry {
+		state(app)
+			.vault
+			.database
+			.get_password_entry_by_name(name)
+			.unwrap()
+	}
+
+	/// Types `text` on the open keypad as a user would: switching layers and
+	/// pressing the key wherever the shuffle put it.
+	fn type_on_keypad(app: &mut AppState, text: &str) {
+		for byte in text.bytes() {
+			let layer = keypad::Layer::ALL
+				.into_iter()
+				.find(|layer| layer.keys().contains(&byte))
+				.unwrap();
+			let _ = update(app, Message::KeypadLayer(layer));
+			let pad = match app {
+				AppState::Locked(state) => state.keypad.as_ref(),
+				AppState::Unlocked(state) => state.keypad.as_ref(),
+			}
+			.unwrap();
+			let position = pad.layout().iter().position(|&b| b == byte).unwrap();
+			let _ = update(app, Message::KeypadPress(position as u8));
+		}
+	}
+
+	fn locked_state(app: &AppState) -> &LockedState {
+		let AppState::Locked(state) = app else {
+			panic!("unlocked")
+		};
+		state
+	}
+
+	#[test]
+	fn the_keypad_fills_each_locked_field_and_cancel_fills_nothing() {
+		let mut app = new();
+		let _ = view(&app);
+		for (target, typed) in [
+			(keypad::Target::UnlockPassword, "Pa55 w0rd!"),
+			(keypad::Target::UnlockPin, "1234"),
+			(keypad::Target::CreateConfirm, "again~"),
+		] {
+			let _ = update(&mut app, Message::KeypadOpen(target));
+			let _ = view(&app);
+			type_on_keypad(&mut app, typed);
+			let _ = update(&mut app, Message::KeypadDone);
+			assert!(locked_state(&app).keypad.is_none());
+		}
+		let state = locked_state(&app);
+		assert_eq!(state.db_password.as_str(), "Pa55 w0rd!");
+		assert_eq!(state.db_pin.as_str(), "1234");
+		assert_eq!(state.db_password_confirm.as_str(), "again~");
+
+		// Back, Clear, Cancel and Escape.
+		let _ = update(
+			&mut app,
+			Message::KeypadOpen(keypad::Target::UnlockPassword),
+		);
+		type_on_keypad(&mut app, "abc");
+		let _ = update(&mut app, Message::KeypadBackspace);
+		assert_eq!(locked_state(&app).keypad.as_ref().unwrap().len(), 2);
+		let _ = update(&mut app, Message::KeypadClear);
+		assert_eq!(locked_state(&app).keypad.as_ref().unwrap().len(), 0);
+		type_on_keypad(&mut app, "xyz");
+		let _ = update(&mut app, Message::KeypadCancel);
+		let _ = update(
+			&mut app,
+			Message::KeypadOpen(keypad::Target::UnlockPassword),
+		);
+		type_on_keypad(&mut app, "xyz");
+		let _ = update(&mut app, Message::Escape);
+		assert!(locked_state(&app).keypad.is_none());
+		assert_eq!(locked_state(&app).db_password.as_str(), "Pa55 w0rd!");
+		// Done with no keypad open delivers nothing.
+		let _ = update(&mut app, Message::KeypadDone);
+		assert_eq!(locked_state(&app).db_password.as_str(), "Pa55 w0rd!");
+
+		let _ = update(&mut app, Message::ToggleCreate);
+		let _ = update(
+			&mut app,
+			Message::KeypadOpen(keypad::Target::CreatePassword),
+		);
+		let _ = view(&app);
+		type_on_keypad(&mut app, "new-one");
+		let _ = update(&mut app, Message::KeypadDone);
+		assert_eq!(locked_state(&app).db_password.as_str(), "new-one");
+	}
+
+	#[test]
+	fn the_keypad_sets_entry_secrets_without_a_reveal_and_keys_fields() {
+		let mut app = unlocked();
+		let _ = view(&app);
+		let _ = update(&mut app, Message::KeypadOpen(keypad::Target::EntryPassword));
+		let _ = view(&app);
+		type_on_keypad(&mut app, "from the keypad");
+		let _ = update(&mut app, Message::KeypadDone);
+		assert!(!state(&app).is_password_visible);
+		assert_eq!(
+			state(&app).password_entry.get_password().as_str(),
+			"from the keypad"
+		);
+		assert!(state(&app).draft);
+		let _ = update(&mut app, Message::KeypadOpen(keypad::Target::EntryPin));
+		type_on_keypad(&mut app, "9876");
+		let _ = update(&mut app, Message::KeypadDone);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let saved = stored(&app, "example");
+		assert_eq!(saved.get_password().as_str(), "from the keypad");
+		assert_eq!(saved.get_pin().as_str(), "9876");
+
+		// Revealed and hidden, the entry renders with the keypad on.
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = view(&app);
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+
+		// Opening another entry closes the keypad unfilled.
+		let _ = update(&mut app, Message::KeypadOpen(keypad::Target::EntryPassword));
+		type_on_keypad(&mut app, "lost");
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		assert!(state(&app).keypad.is_none());
+
+		let _ = update(&mut app, Message::ShowKeys);
+		let _ = view(&app);
+		for (target, typed) in [
+			(keypad::Target::KeysPassword, "master"),
+			(keypad::Target::KeysPin, "4321"),
+		] {
+			let _ = update(&mut app, Message::KeypadOpen(target));
+			type_on_keypad(&mut app, typed);
+			let _ = update(&mut app, Message::KeypadDone);
+		}
+		let keys = state(&app).keys.as_ref().unwrap();
+		assert_eq!(keys.password.as_str(), "master");
+		assert_eq!(keys.pin.as_str(), "4321");
+
+		// Lock drops an open keypad with the rest of the session.
+		let _ = update(&mut app, Message::KeypadOpen(keypad::Target::KeysPin));
+		type_on_keypad(&mut app, "1");
+		let _ = update(&mut app, Message::Lock);
+		assert!(locked_state(&app).keypad.is_none());
+	}
+
+	/// The text inputs of `app`'s screen, top to bottom, each with whether it
+	/// has focus after pressing Tab `tabs` times. Tab runs iced's own
+	/// focus_next over the real widget tree, as the keyboard subscription
+	/// does.
+	fn focus_after_tabs(app: &AppState, tabs: usize) -> Vec<(f32, bool)> {
+		use iced::advanced::widget::operation::{Focusable, Operation, Outcome, focusable};
+		use iced::advanced::widget::{Id as WidgetId, Tree};
+		use iced::advanced::{Layout, layout};
+
+		/// Each focusable that is also a text input: its top edge, and focus.
+		#[derive(Default)]
+		struct Inputs {
+			pending: Option<f32>,
+			found: Vec<(f32, bool)>,
+		}
+		impl Operation for Inputs {
+			fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+				operate(self);
+			}
+			fn text_input(
+				&mut self,
+				_id: Option<&WidgetId>,
+				bounds: iced::Rectangle,
+				_state: &mut dyn iced::advanced::widget::operation::TextInput,
+			) {
+				self.pending = Some(bounds.y);
+			}
+			fn focusable(
+				&mut self,
+				_id: Option<&WidgetId>,
+				_bounds: iced::Rectangle,
+				state: &mut dyn Focusable,
+			) {
+				if let Some(top) = self.pending.take() {
+					self.found.push((top, state.is_focused()));
+				}
+			}
+		}
+
+		let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+		let mut element = view(app);
+		let mut tree = Tree::new(element.as_widget());
+		let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 800.0));
+		let node = element
+			.as_widget_mut()
+			.layout(&mut tree, &renderer, &limits);
+		let mut run = |operation: &mut dyn Operation| {
+			element
+				.as_widget_mut()
+				.operate(&mut tree, Layout::new(&node), &renderer, operation);
+		};
+		for _ in 0..tabs {
+			let mut tab: Box<dyn Operation> = Box::new(focusable::focus_next::<()>());
+			loop {
+				run(tab.as_mut());
+				match tab.finish() {
+					Outcome::Chain(next) => tab = next,
+					_ => break,
+				}
+			}
+		}
+		let mut inputs = Inputs::default();
+		run(&mut inputs);
+		inputs.found
+	}
+
+	#[test]
+	fn tab_goes_from_the_vault_name_to_the_master_password() {
+		let app = new();
+		assert!(
+			locked_state(&app).keypad.is_none(),
+			"the keypad opens only on request"
+		);
+		let inputs = focus_after_tabs(&app, 0);
+		assert!(
+			inputs.len() >= 2,
+			"the vault name and the password are text inputs: {inputs:?}"
+		);
+		let (vault, password) = (inputs[0].0, inputs[1].0);
+		assert!(vault < password);
+		// Tab once: the vault name. Tab again: the master password.
+		let once = focus_after_tabs(&app, 1);
+		assert_eq!(
+			once.iter()
+				.filter(|(_, focused)| *focused)
+				.map(|(top, _)| *top)
+				.collect::<Vec<_>>(),
+			vec![vault]
+		);
+		let twice = focus_after_tabs(&app, 2);
+		assert_eq!(
+			twice
+				.iter()
+				.filter(|(_, focused)| *focused)
+				.map(|(top, _)| *top)
+				.collect::<Vec<_>>(),
+			vec![password]
+		);
 	}
 }

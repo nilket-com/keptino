@@ -3,6 +3,7 @@
 //! commits, everything else outlined or an icon, secrets and figures in a
 //! monospace face, and a status line whose parts are separated by pipes.
 
+use crate::gui::keypad::{self, Keypad, Layer, Target};
 use crate::gui::{
 	messages::{ListFilter, Message},
 	state::{GeneratorChoice, KeysScreen, StrengthForm},
@@ -15,8 +16,9 @@ use iced::{
 	border, font,
 	theme::{Palette, Theme},
 	widget::{
-		TextEditor, TextInput, button, center, checkbox, column, container, mouse_area, opaque,
-		progress_bar, row, scrollable, space, stack, svg, text, text_editor, text_input, tooltip,
+		TextEditor, TextInput, button, canvas, center, checkbox, column, container, mouse_area,
+		opaque, progress_bar, row, scrollable, space, stack, svg, text, text_editor, text_input,
+		tooltip,
 	},
 };
 use libkeptino::roaming::UvMode;
@@ -44,6 +46,7 @@ const EYE_OPEN: &[u8] = include_bytes!("icons/show.svg");
 const EYE_CROSSED: &[u8] = include_bytes!("icons/hide.svg");
 const HEALTH: &[u8] = include_bytes!("icons/health.svg");
 const KEY: &[u8] = include_bytes!("icons/key.svg");
+const KEYPAD: &[u8] = include_bytes!("icons/keypad.svg");
 const LOCK: &[u8] = include_bytes!("icons/lock.svg");
 const REFRESH: &[u8] = include_bytes!("icons/refresh.svg");
 
@@ -240,8 +243,9 @@ pub fn unlock_screen<'a>(
 				.on_input(Message::DbNameChanged)
 				.on_submit(Message::FocusNext)
 		),
-		labeled(
+		secret_field(
 			"Password",
+			Target::UnlockPassword,
 			styled_text_input("master password", db_password)
 				.secure(true)
 				.font(Font::MONOSPACE)
@@ -250,14 +254,15 @@ pub fn unlock_screen<'a>(
 					Message::FocusNext
 				} else {
 					Message::AttemptUnlock
-				})
+				}),
 		),
 	]
 	.spacing(12)
 	.width(560);
 	if extras.has_slots {
-		fields = fields.push(labeled(
+		fields = fields.push(secret_field(
 			"Key PIN",
+			Target::UnlockPin,
 			styled_text_input("security key PIN, if the key has one", db_pin)
 				.secure(true)
 				.font(Font::MONOSPACE)
@@ -335,21 +340,23 @@ pub fn create_screen<'a>(
 				.on_input(Message::DbNameChanged)
 				.on_submit(Message::FocusNext)
 		),
-		labeled(
+		secret_field(
 			"Password",
+			Target::CreatePassword,
 			styled_text_input("new master password", db_password)
 				.secure(true)
 				.font(Font::MONOSPACE)
 				.on_input(|value| Message::DbPasswordChanged(Zeroizing::new(value)))
-				.on_submit(Message::FocusNext)
+				.on_submit(Message::FocusNext),
 		),
-		labeled(
+		secret_field(
 			"Again",
+			Target::CreateConfirm,
 			styled_text_input("the same password again", db_password_confirm)
 				.secure(true)
 				.font(Font::MONOSPACE)
 				.on_input(|value| Message::DbPasswordConfirmChanged(Zeroizing::new(value)))
-				.on_submit(Message::AttemptCreate)
+				.on_submit(Message::AttemptCreate),
 		),
 		labeled_row("Strength", row![strength_fields(strength)]),
 		space::vertical().height(4),
@@ -844,12 +851,15 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			"Password",
 			row![
 				password_input,
-				icon_button(CLIPBOARD, Message::CopyPassword),
-				visibility_button(revealed.password, Message::TogglePasswordVisibility),
+				// One column per kind of icon, right-aligned across the rows:
+				// generator, keypad, visibility, clipboard.
 				hint(
 					toggle_icon_button(DIE, view.generator.is_some(), Message::ToggleGenerator),
 					"Generate a password"
 				),
+				keypad_button(Target::EntryPassword),
+				visibility_button(revealed.password, Message::TogglePasswordVisibility),
+				icon_button(CLIPBOARD, Message::CopyPassword),
 			]
 			.spacing(6)
 		),
@@ -857,8 +867,9 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			"PIN",
 			row![
 				pin_input,
-				icon_button(CLIPBOARD, Message::CopyPin),
+				keypad_button(Target::EntryPin),
 				visibility_button(revealed.pin, Message::TogglePinVisibility),
+				icon_button(CLIPBOARD, Message::CopyPin),
 			]
 			.spacing(6)
 		),
@@ -1275,28 +1286,29 @@ pub fn keys_screen<'a>(keys: &'a KeysScreen, status: &'a str) -> Element<'a, Mes
 	}
 	// Every rekey and a strength change need the password; only adding a
 	// key does not, and the field costs nothing there.
-	{
-		body = body.push(
-			styled_text_input("master password, to rekey", &keys.password)
+	body = body.push(secret_row(
+		Target::KeysPassword,
+		styled_text_input("master password, to rekey", &keys.password)
+			.secure(true)
+			.font(Font::MONOSPACE)
+			.on_input(|value| Message::KeysPasswordInput(Zeroizing::new(value))),
+	));
+	if keys.needs_confirm {
+		body = body.push(secret_row(
+			Target::KeysConfirm,
+			styled_text_input("confirm password", &keys.confirm)
 				.secure(true)
 				.font(Font::MONOSPACE)
-				.on_input(|value| Message::KeysPasswordInput(Zeroizing::new(value))),
-		);
-		if keys.needs_confirm {
-			body = body.push(
-				styled_text_input("confirm password", &keys.confirm)
-					.secure(true)
-					.font(Font::MONOSPACE)
-					.on_input(|value| Message::KeysConfirmInput(Zeroizing::new(value))),
-			);
-		}
+				.on_input(|value| Message::KeysConfirmInput(Zeroizing::new(value))),
+		));
 	}
-	body = body.push(
+	body = body.push(secret_row(
+		Target::KeysPin,
 		styled_text_input("security key PIN, if the key has one", &keys.pin)
 			.secure(true)
 			.font(Font::MONOSPACE)
 			.on_input(|value| Message::KeysPinInput(Zeroizing::new(value))),
-	);
+	));
 	body = body.push(
 		checkbox(keys.touch_only)
 			.label("Enroll touch-only (no PIN asked at unlock)")
@@ -1423,6 +1435,133 @@ pub fn health_lines(report: &health::Report) -> Vec<String> {
 		}
 	}
 	lines
+}
+
+/// The keypad icon beside a secret field (ADR 0053): it opens the
+/// randomized keypad on that field. The field itself stays an ordinary input.
+fn keypad_button<'a>(target: Target) -> Element<'a, Message> {
+	hint(
+		icon_button(KEYPAD, Message::KeypadOpen(target)),
+		"Enter on the randomized keypad",
+	)
+}
+
+/// A secret field with the keypad icon beside it.
+fn secret_row<'a>(target: Target, input: TextInput<'a, Message>) -> Element<'a, Message> {
+	row![input, keypad_button(target)]
+		.spacing(6)
+		.align_y(Center)
+		.into()
+}
+
+fn secret_field<'a>(
+	label: &'a str,
+	target: Target,
+	input: TextInput<'a, Message>,
+) -> Element<'a, Message> {
+	labeled_row(label, row![secret_row(target, input)])
+}
+
+/// `screen` with the keypad over it while one is open.
+pub fn with_keypad<'a>(
+	screen: Element<'a, Message>,
+	keypad: Option<&'a Keypad>,
+) -> Element<'a, Message> {
+	let Some(keypad) = keypad else {
+		return screen;
+	};
+	stack![
+		screen,
+		opaque(
+			container(center(keypad_panel(keypad)))
+				.width(Fill)
+				.height(Fill)
+				.style(|_: &Theme| container::Style {
+					background: Some(Background::Color(Color {
+						a: 0.85,
+						..colors::GROUND
+					})),
+					..Default::default()
+				})
+		),
+	]
+	.into()
+}
+
+/// The keypad: what it fills, the masked count, the shuffled keys and the
+/// control row, which is never shuffled.
+fn keypad_panel(keypad: &Keypad) -> Element<'_, Message> {
+	// The area of the largest layer for every layer, so the panel does not
+	// move between them; a smaller layer is centered in it.
+	let size = keypad::grid_size(36, 9);
+	let columns = keypad.layer.columns();
+	let grid = keypad::grid_size(keypad.layout().len(), columns);
+	let mut layers = row![].spacing(6);
+	for layer in Layer::ALL {
+		layers = layers.push(pill(
+			layer.label(),
+			keypad.layer == layer,
+			Message::KeypadLayer(layer),
+		));
+	}
+	let count = if keypad.len() == 0 {
+		"nothing entered".to_owned()
+	} else {
+		"\u{2022}".repeat(keypad.len().min(48))
+	};
+	let control = |label, message| outline_button(label, message, colors::COBALT, colors::TEXT);
+	container(
+		column![
+			text(keypad.target.label())
+				.size(18)
+				.font(BOLD)
+				.color(colors::TEXT),
+			text(count)
+				.size(16)
+				.font(Font::MONOSPACE)
+				.color(colors::SKY),
+			container(
+				canvas(keypad::Grid {
+					layout: keypad.layout(),
+					columns,
+				})
+				.width(grid.width)
+				.height(grid.height)
+			)
+			.width(size.width)
+			.height(size.height)
+			.align_x(Center)
+			.align_y(Center),
+			row![
+				layers,
+				space::horizontal(),
+				control("Shuffle", Message::KeypadShuffle),
+				control("Delete", Message::KeypadBackspace),
+				control("Clear", Message::KeypadClear),
+			]
+			.spacing(6)
+			.align_y(Center),
+			row![
+				space::horizontal(),
+				control("Cancel", Message::KeypadCancel),
+				filled_button("Done", Message::KeypadDone),
+			]
+			.spacing(10),
+		]
+		.spacing(12)
+		.width(size.width),
+	)
+	.padding(16)
+	.style(|_: &Theme| container::Style {
+		background: Some(Background::Color(colors::RAISED)),
+		border: border::Border {
+			color: colors::DIVIDER,
+			width: 1.0,
+			radius: RADIUS.into(),
+		},
+		..Default::default()
+	})
+	.into()
 }
 
 fn visibility_button(visible: bool, msg: Message) -> Element<'static, Message> {
