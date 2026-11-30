@@ -3,6 +3,7 @@ mod colors;
 mod components;
 mod keypad;
 mod messages;
+mod no_copy;
 mod session_lock;
 mod state;
 

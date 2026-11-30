@@ -21,6 +21,8 @@ pub enum Target {
 	KeysPin,
 	EntryPassword,
 	EntryPin,
+	/// The first letters of the next recovery word (ADR 0055).
+	WordPrefix,
 }
 
 impl Target {
@@ -31,6 +33,7 @@ impl Target {
 			Self::UnlockPin | Self::KeysPin => "Security key PIN",
 			Self::EntryPassword => "Entry password",
 			Self::EntryPin => "Entry PIN",
+			Self::WordPrefix => "Next word",
 		}
 	}
 
@@ -45,6 +48,7 @@ impl Target {
 			Self::KeysPin => Message::KeysPinInput(value),
 			Self::EntryPassword => Message::PasswordEntryPasswordInput(value),
 			Self::EntryPin => Message::PasswordEntryPinInput(value),
+			Self::WordPrefix => Message::WordPickerInput(value),
 		}
 	}
 }
@@ -55,6 +59,8 @@ pub enum Layer {
 	Upper,
 	Symbols,
 	Digits,
+	/// `a-z` alone, for recovery words; no other layer is offered with it.
+	Letters,
 }
 
 const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -62,6 +68,7 @@ const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 /// The 32 ASCII symbols and space, which is a shuffled key like the rest.
 const SYMBOLS: &[u8] = b" !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const DIGITS: &[u8] = b"0123456789";
+const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 
 impl Layer {
 	/// The layers as ADR 0052 has them on Android, in its order.
@@ -73,6 +80,7 @@ impl Layer {
 			Self::Upper => UPPER,
 			Self::Symbols => SYMBOLS,
 			Self::Digits => DIGITS,
+			Self::Letters => LETTERS,
 		}
 	}
 
@@ -90,6 +98,7 @@ impl Layer {
 			Self::Upper => "ABC",
 			Self::Symbols => "#+=",
 			Self::Digits => "123",
+			Self::Letters => "a-z",
 		}
 	}
 }
@@ -105,10 +114,12 @@ pub struct Keypad {
 }
 
 impl Keypad {
-	/// A PIN opens on the digits, anything else on the lowercase letters.
+	/// A PIN opens on the digits, a recovery word on the letters alone,
+	/// anything else on the lowercase letters.
 	pub fn open(target: Target) -> Self {
 		let layer = match target {
 			Target::UnlockPin | Target::KeysPin | Target::EntryPin => Layer::Digits,
+			Target::WordPrefix => Layer::Letters,
 			_ => Layer::Lower,
 		};
 		let mut keypad = Self {
@@ -131,6 +142,12 @@ impl Keypad {
 	}
 
 	pub fn set_layer(&mut self, layer: Layer) {
+		// A recovery word is letters only; no other layer is offered.
+		let layer = if self.target == Target::WordPrefix {
+			Layer::Letters
+		} else {
+			layer
+		};
 		self.layer = layer;
 		self.layout = layer.keys().to_vec();
 		self.shuffle();
@@ -424,6 +441,21 @@ mod tests {
 			grid_size(10, 5),
 			Size::new(5.0 * 52.0 + 4.0 * 6.0, 2.0 * 44.0 + 6.0)
 		);
+	}
+
+	#[test]
+	fn a_recovery_word_keypad_offers_the_letters_alone() {
+		let mut keypad = Keypad::open(Target::WordPrefix);
+		assert_eq!(keypad.layer, Layer::Letters);
+		let mut keys = keypad.layout().to_vec();
+		keys.sort();
+		assert_eq!(keys, LETTERS);
+		keypad.set_layer(Layer::Symbols);
+		assert_eq!(keypad.layer, Layer::Letters, "no other layer");
+		assert!(matches!(
+			Target::WordPrefix.message(Zeroizing::new("acti".into())),
+			Message::WordPickerInput(_)
+		));
 	}
 
 	#[test]

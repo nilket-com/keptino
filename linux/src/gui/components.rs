@@ -4,6 +4,7 @@
 //! monospace face, and a status line whose parts are separated by pipes.
 
 use crate::gui::keypad::{self, Keypad, Layer, Target};
+use crate::gui::no_copy::no_copy;
 use crate::gui::{
 	messages::{ListFilter, Message},
 	state::{GeneratorChoice, KeysScreen, StrengthForm},
@@ -22,7 +23,7 @@ use iced::{
 	},
 };
 use libkeptino::roaming::UvMode;
-use libkeptino::{generator, health};
+use libkeptino::{bitcoin, generator, health};
 use zeroize::Zeroizing;
 
 const BUTTON_HEIGHT: u32 = 38;
@@ -40,6 +41,7 @@ const PILL_RADIUS: f32 = 14.0;
 /// length lands near it.
 const METER_FULL_BITS: f32 = 160.0;
 
+const BACKSPACE: &[u8] = include_bytes!("icons/backspace.svg");
 const CLIPBOARD: &[u8] = include_bytes!("icons/clipboard.svg");
 const DIE: &[u8] = include_bytes!("icons/die.svg");
 const EYE_OPEN: &[u8] = include_bytes!("icons/show.svg");
@@ -424,6 +426,7 @@ pub struct Revealed {
 	pub password: bool,
 	pub pin: bool,
 	pub note: bool,
+	pub descriptor: bool,
 }
 
 /// A chip under find: All, a tag, or the weak passwords.
@@ -472,6 +475,8 @@ pub struct EditorView<'a> {
 	/// The editor shows a stored entry rather than a new one.
 	pub is_stored: bool,
 	pub revealed: Revealed,
+	/// The word picker's letters under a revealed recovery phrase.
+	pub word_prefix: &'a str,
 	pub note: &'a text_editor::Content,
 	/// The entry on screen has edits that are not set.
 	pub draft: bool,
@@ -774,7 +779,315 @@ fn list_row<'a>(row_view: &RowView<'a>, cursor: bool, open: bool) -> Element<'a,
 		.into()
 }
 
+/// The name field with the Login | Bitcoin choice beside it (ADR 0055), on
+/// one row so the rows under it keep their height.
+fn name_row<'a>(entry: &'a PasswordEntry) -> Element<'a, Message> {
+	let bitcoin = entry.is_bitcoin();
+	labeled_row(
+		"Name",
+		row![
+			styled_text_input("name", entry.get_name())
+				.on_input(Message::PasswordEntryNameInput)
+				.on_submit(Message::FocusNext),
+			pill("Login", !bitcoin, Message::EntryKindChosen(false)),
+			pill("Bitcoin", bitcoin, Message::EntryKindChosen(true)),
+		]
+		.spacing(6),
+	)
+}
+
+/// A line under a field: what the core's check found.
+fn check_line<'a>(line: String, ok: bool) -> Element<'a, Message> {
+	container(
+		text(line)
+			.size(13)
+			.color(if ok { colors::MUTED } else { colors::AMBER }),
+	)
+	.padding(Padding::ZERO.left(LABEL_WIDTH as f32 + 12.0))
+	.into()
+}
+
+/// What the recovery phrase check says, for a revealed phrase.
+fn phrase_check(phrase: &str) -> Option<(String, bool)> {
+	if phrase.trim().is_empty() {
+		return None;
+	}
+	let words = phrase.split_whitespace().count();
+	Some(match bitcoin::check_phrase(phrase) {
+		Ok(()) => (format!("{words} words, checksum correct"), true),
+		Err(err) => (health::BitcoinProblem::Phrase(err).to_string(), false),
+	})
+}
+
+/// What the descriptor checks say, for a revealed descriptor.
+fn descriptor_check(descriptor: &str) -> Option<(String, bool)> {
+	if descriptor.trim().is_empty() {
+		return None;
+	}
+	let mut problems = Vec::new();
+	if let Err(err) = bitcoin::check_descriptor(descriptor) {
+		problems.push(health::BitcoinProblem::Descriptor(err).to_string());
+	}
+	if bitcoin::descriptor_has_private_key(descriptor) {
+		problems.push(health::BitcoinProblem::PrivateKey.to_string());
+	}
+	Some(if problems.is_empty() {
+		("checksum correct".into(), true)
+	} else {
+		(problems.join("; "), false)
+	})
+}
+
+/// The revealed recovery phrase as a numbered grid, four words a row, for
+/// writing down.
+fn phrase_grid<'a>(phrase: &str) -> Element<'a, Message> {
+	let (shown, hidden) = grid_words(phrase);
+	let mut grid = column![].spacing(2);
+	for (r, chunk) in shown.chunks(4).enumerate() {
+		let mut line = row![].spacing(12);
+		for (c, word) in chunk.iter().enumerate() {
+			line = line.push(
+				text(format!("{:>2}. {word}", r * 4 + c + 1))
+					.size(14)
+					.font(Font::MONOSPACE)
+					.color(colors::TEXT)
+					.width(150),
+			);
+		}
+		grid = grid.push(line);
+	}
+	if hidden > 0 {
+		grid = grid.push(
+			text(format!("{hidden} more words not shown"))
+				.size(13)
+				.color(colors::AMBER),
+		);
+	}
+	container(grid)
+		.padding(Padding::ZERO.left(LABEL_WIDTH as f32 + 12.0))
+		.into()
+}
+
+/// The most words the numbered grid shows: a 24-word recovery phrase.
+const GRID_WORDS: usize = 24;
+
+/// The words the grid shows and how many more there are. No more than the
+/// longest recovery phrase: Set entry keeps whatever was typed, and a long
+/// field must not build a widget per word.
+fn grid_words(phrase: &str) -> (Vec<&str>, usize) {
+	let mut words = phrase.split_whitespace();
+	let shown = words.by_ref().take(GRID_WORDS).collect();
+	(shown, words.count())
+}
+
+/// The word picker: letters in, matching BIP39 words out as buttons.
+fn word_picker<'a>(prefix: &'a str) -> Element<'a, Message> {
+	let mut suggestions = row![].spacing(6);
+	if !prefix.is_empty() {
+		let words = bitcoin::words_with_prefix(prefix);
+		for word in words.iter().take(8) {
+			suggestions = suggestions.push(pill(word, false, Message::WordPicked(word)));
+		}
+		if words.is_empty() {
+			suggestions = suggestions.push(text("no BIP39 word").size(13).color(colors::AMBER));
+		} else if words.len() > 8 {
+			suggestions = suggestions.push(
+				text(format!("+{}", words.len() - 8))
+					.size(13)
+					.color(colors::MUTED),
+			);
+		}
+	}
+	column![
+		labeled_row(
+			"Next word",
+			row![
+				styled_text_input("first letters, Enter to add", prefix)
+					.font(Font::MONOSPACE)
+					.on_input(|value| Message::WordPickerInput(Zeroizing::new(value)))
+					.on_submit(Message::WordPickerSubmit),
+				keypad_button(Target::WordPrefix),
+				hint(
+					icon_button(BACKSPACE, Message::RemoveLastWord),
+					"Remove last word"
+				),
+			]
+			.spacing(6)
+		),
+		container(suggestions).padding(Padding::ZERO.left(LABEL_WIDTH as f32 + 12.0)),
+	]
+	.spacing(6)
+	.into()
+}
+
+/// A hidden secret's input: editable only while revealed.
+fn secret_input<'a>(
+	placeholder: &'a str,
+	value: &str,
+	revealed: bool,
+	on_input: fn(Zeroizing<String>) -> Message,
+) -> TextInput<'a, Message> {
+	styled_text_input(
+		if revealed {
+			placeholder
+		} else {
+			"hidden, reveal to edit"
+		},
+		value,
+	)
+	.font(Font::MONOSPACE)
+	.on_input_maybe(revealed.then_some(move |value| on_input(Zeroizing::new(value))))
+	.on_submit(Message::FocusNext)
+}
+
+/// The fields of a Bitcoin entry (ADR 0055). No secret here has a Copy
+/// button; the revealed recovery phrase is shown as a numbered grid.
+fn bitcoin_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	let entry = view.entry;
+	let revealed = view.revealed;
+	let empty = || Zeroizing::new(String::new());
+	let phrase = if revealed.password {
+		entry.get_password()
+	} else {
+		empty()
+	};
+	let passphrase = if revealed.pin {
+		entry.get_pin()
+	} else {
+		empty()
+	};
+	let descriptor = if revealed.descriptor {
+		entry.get_descriptor()
+	} else {
+		empty()
+	};
+
+	let mut fields = column![
+		name_row(entry),
+		labeled_row(
+			"Recovery phrase",
+			row![
+				no_copy(secret_input(
+					"12 to 24 words",
+					&phrase,
+					revealed.password,
+					Message::PasswordEntryPasswordInput
+				)),
+				keypad_button(Target::EntryPassword),
+				visibility_button(revealed.password, Message::TogglePasswordVisibility),
+			]
+			.spacing(6)
+		),
+	]
+	.spacing(FIELD_SPACING);
+	if revealed.password {
+		if let Some((line, ok)) = phrase_check(&phrase) {
+			fields = fields.push(check_line(line, ok));
+		}
+		if !phrase.trim().is_empty() {
+			fields = fields.push(phrase_grid(&phrase));
+		}
+		fields = fields.push(word_picker(view.word_prefix));
+	}
+	fields = fields.push(labeled_row(
+		"BIP39 passphrase",
+		row![
+			no_copy(secret_input(
+				"optional",
+				&passphrase,
+				revealed.pin,
+				Message::PasswordEntryPinInput
+			)),
+			keypad_button(Target::EntryPin),
+			visibility_button(revealed.pin, Message::TogglePinVisibility),
+		]
+		.spacing(6),
+	));
+	fields = fields.push(labeled_row(
+		"Descriptor",
+		row![
+			no_copy(secret_input(
+				"wpkh(...)#checksum",
+				&descriptor,
+				revealed.descriptor,
+				Message::BitcoinDescriptorInput
+			)),
+			visibility_button(revealed.descriptor, Message::ToggleDescriptorVisibility),
+		]
+		.spacing(6),
+	));
+	if revealed.descriptor
+		&& let Some((line, ok)) = descriptor_check(&descriptor)
+	{
+		fields = fields.push(check_line(line, ok));
+	}
+	let fingerprint = entry.get_fingerprint();
+	fields = fields.push(labeled(
+		"Fingerprint",
+		styled_text_input("8 hex digits", fingerprint)
+			.font(Font::MONOSPACE)
+			.on_input(Message::BitcoinFingerprintInput)
+			.on_submit(Message::FocusNext),
+	));
+	if !fingerprint.is_empty() && !bitcoin::check_fingerprint(fingerprint) {
+		fields = fields.push(check_line(
+			health::BitcoinProblem::Fingerprint.to_string(),
+			false,
+		));
+	}
+	let path = entry.get_derivation_path();
+	fields = fields.push(labeled(
+		"Derivation path",
+		styled_text_input("m/84'/0'/0'", path)
+			.font(Font::MONOSPACE)
+			.on_input(Message::BitcoinPathInput)
+			.on_submit(Message::FocusNext),
+	));
+	if !path.is_empty() && !bitcoin::check_derivation_path(path) {
+		fields = fields.push(check_line(
+			health::BitcoinProblem::DerivationPath.to_string(),
+			false,
+		));
+	}
+	fields = fields.push(labeled(
+		"Tags",
+		styled_text_input("tags, comma separated", entry.get_tags())
+			.on_input(Message::PasswordEntryTagsInput)
+			.on_submit(Message::FocusNext),
+	));
+	let notes = styled_text_editor("note".into(), view.note)
+		.height(140)
+		.placeholder(if revealed.note {
+			"wallet notes"
+		} else {
+			"hidden, reveal to edit"
+		});
+	let notes = if revealed.note {
+		notes.on_action(Message::PasswordEntryNoteAction)
+	} else {
+		notes
+	};
+	fields = fields.push(
+		row![
+			container(text("Wallet notes").size(13).color(colors::MUTED))
+				.width(LABEL_WIDTH)
+				.align_x(Alignment::End)
+				.padding(Padding::ZERO.top(10)),
+			notes,
+			visibility_button(revealed.note, Message::ToggleNoteVisibility),
+		]
+		.spacing(12),
+	);
+	// The scrollbar gets a lane of its own, clear of the icons.
+	scrollable(fields.padding(Padding::ZERO.right(12)))
+		.height(Fill)
+		.into()
+}
+
 fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	if view.entry.is_bitcoin() {
+		return bitcoin_fields(view);
+	}
 	let entry = view.entry;
 	let revealed = view.revealed;
 	let password = if revealed.password {
@@ -831,12 +1144,7 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	};
 
 	column![
-		labeled(
-			"Name",
-			styled_text_input("name", entry.get_name())
-				.on_input(Message::PasswordEntryNameInput)
-				.on_submit(Message::FocusNext)
-		),
+		name_row(entry),
 		labeled_row(
 			"Username",
 			row![
@@ -1434,6 +1742,12 @@ pub fn health_lines(report: &health::Report) -> Vec<String> {
 			lines.push(format!("  {name}"));
 		}
 	}
+	if !report.bitcoin.is_empty() {
+		lines.push("Bitcoin backups".to_string());
+		for issue in &report.bitcoin {
+			lines.push(format!("  {}: {}", issue.name, issue.problem));
+		}
+	}
 	lines
 }
 
@@ -1497,7 +1811,13 @@ fn keypad_panel(keypad: &Keypad) -> Element<'_, Message> {
 	let columns = keypad.layer.columns();
 	let grid = keypad::grid_size(keypad.layout().len(), columns);
 	let mut layers = row![].spacing(6);
-	for layer in Layer::ALL {
+	// A recovery word's keypad has the letters alone, so no layer choice.
+	let offered: &[Layer] = if keypad.target == Target::WordPrefix {
+		&[]
+	} else {
+		&Layer::ALL
+	};
+	for &layer in offered {
 		layers = layers.push(pill(
 			layer.label(),
 			keypad.layer == layer,
@@ -1856,4 +2176,31 @@ fn local_date(seconds: Option<i64>) -> String {
 				.to_string()
 		})
 		.unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_grid_shows_at_most_24_words_and_counts_the_rest() {
+		let words: Vec<String> = (0..1000).map(|i| format!("w{i}")).collect();
+		let long = words.join(" ");
+		let (shown, hidden) = grid_words(&long);
+		assert_eq!(shown.len(), 24);
+		assert_eq!(shown[23], "w23");
+		assert_eq!(hidden, 976);
+		let (shown, hidden) = grid_words("  abandon   ability\nable ");
+		assert_eq!(shown, vec!["abandon", "ability", "able"]);
+		assert_eq!(hidden, 0);
+		assert_eq!(grid_words("").0.len(), 0);
+	}
+
+	#[test]
+	fn a_good_descriptor_claims_only_its_checksum() {
+		assert_eq!(
+			descriptor_check("raw(deadbeef)#89f8spxm"),
+			Some(("checksum correct".to_string(), true))
+		);
+	}
 }

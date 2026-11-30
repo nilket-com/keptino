@@ -78,6 +78,18 @@ pub enum Message {
 	KeypadShuffle,
 	KeypadCancel,
 	KeypadDone,
+	/// Login (false) or Bitcoin (true) for the entry on screen (ADR 0055).
+	EntryKindChosen(bool),
+	BitcoinDescriptorInput(Zeroizing<String>),
+	BitcoinFingerprintInput(String),
+	BitcoinPathInput(String),
+	ToggleDescriptorVisibility,
+	/// The word picker under the recovery phrase: its letters, a word
+	/// clicked, Enter, and taking the last word off.
+	WordPickerInput(Zeroizing<String>),
+	WordPicked(&'static str),
+	WordPickerSubmit,
+	RemoveLastWord,
 	QueryInput(String),
 	QuerySubmit,
 	Save,

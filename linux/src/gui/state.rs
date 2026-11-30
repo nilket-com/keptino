@@ -20,10 +20,10 @@ use iced::{
 	window,
 };
 use libkeptino::generator::{self, Classes, Kind};
-use libkeptino::health;
+use libkeptino::{bitcoin, health};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 struct LockedState {
 	db_name: String,
@@ -274,6 +274,12 @@ struct UnlockedState {
 	is_pin_visible: bool,
 	is_note_visible: bool,
 	keypad: Option<Box<Keypad>>,
+	is_descriptor_visible: bool,
+	/// The word picker's letters, for the next word of a recovery phrase.
+	word_prefix: Zeroizing<String>,
+	/// Set entry was pressed once on a Bitcoin entry with a new BIP39
+	/// passphrase; the next press stores it beside the recovery phrase.
+	confirm_passphrase: bool,
 	last_copy_time: Option<Instant>,
 	last_interaction_time: Option<Instant>,
 	note: text_editor::Content,
@@ -325,6 +331,9 @@ impl UnlockedState {
 			is_pin_visible: false,
 			is_note_visible: false,
 			keypad: None,
+			is_descriptor_visible: false,
+			word_prefix: Zeroizing::new(String::new()),
+			confirm_passphrase: false,
 			last_copy_time: None,
 			last_interaction_time: Some(Instant::now()),
 			note: text_editor::Content::new(),
@@ -418,6 +427,8 @@ impl UnlockedState {
 		self.is_pin_visible = false;
 		self.is_note_visible = false;
 		self.keypad = None;
+		self.is_descriptor_visible = false;
+		self.word_prefix.zeroize();
 		self.note = text_editor::Content::new();
 		self.opened = entry.as_ref().map(|entry| entry.get_name().to_owned());
 		self.password_entry = entry.unwrap_or_default();
@@ -427,6 +438,23 @@ impl UnlockedState {
 		} else {
 			""
 		}
+	}
+
+	/// Adds a word to the end of the revealed recovery phrase.
+	fn add_word(&mut self, word: &str) {
+		if !self.is_password_visible {
+			return;
+		}
+		let phrase = self.password_entry.get_password();
+		let mut joined = Zeroizing::new(String::with_capacity(phrase.len() + word.len() + 1));
+		joined.push_str(phrase.trim_end());
+		if !joined.is_empty() {
+			joined.push(' ');
+		}
+		joined.push_str(word);
+		self.password_entry.set_password(&joined);
+		self.word_prefix.zeroize();
+		self.draft = true;
 	}
 
 	fn close_generator(&mut self) {
@@ -483,7 +511,9 @@ impl UnlockedState {
 				password: self.is_password_visible,
 				pin: self.is_pin_visible,
 				note: self.is_note_visible,
+				descriptor: self.is_descriptor_visible,
 			},
+			word_prefix: &self.word_prefix,
 			note: &self.note,
 			draft: self.draft,
 			unsaved: match (set, self.unsaved) {
@@ -706,8 +736,36 @@ impl UnlockedState {
 					return Some(Task::none());
 				}
 				let entry = &self.password_entry;
+				let bitcoin = entry.is_bitcoin();
+				// A BIP39 passphrase beside its recovery phrase is asked once.
+				let old = db.get_password_entry_by_name(&name);
+				// A new or renamed entry never merges into a stored entry of
+				// the other kind: a login must not overwrite a recovery
+				// phrase. The opened entry converts on purpose with the pills.
+				if old.as_ref().is_some_and(|old| old.is_bitcoin() != bitcoin)
+					&& self.opened.as_deref() != Some(name.as_str())
+				{
+					self.status = format!(
+						"'{name}' is already a {} entry. Choose another name, or open it to convert it.",
+						if bitcoin { "login" } else { "Bitcoin" }
+					);
+					return Some(Task::none());
+				}
+				let had_passphrase = old
+					.as_ref()
+					.is_some_and(|old| old.is_bitcoin() && !old.get_pin().is_empty());
+				if bitcoin
+					&& !entry.get_pin().is_empty()
+					&& !had_passphrase
+					&& !self.confirm_passphrase
+				{
+					self.confirm_passphrase = true;
+					self.status = "Anyone who opens this vault will have both the recovery phrase and its BIP39 passphrase. Press Set entry again to store them together.".into();
+					return Some(Task::none());
+				}
+				self.confirm_passphrase = false;
 				let note = entry.get_note();
-				let (mut stored, is_new) = match db.get_password_entry_by_name(&name) {
+				let (mut stored, is_new) = match old {
 					Some(old) => (old, false),
 					None => {
 						let mut fresh = PasswordEntry::new();
@@ -721,6 +779,16 @@ impl UnlockedState {
 				stored.set_url(entry.get_url());
 				stored.set_tags(entry.get_tags());
 				stored.set_note(&note);
+				// A login stays free of Bitcoin fields; a kind this build does
+				// not know is left as stored.
+				if stored.is_bitcoin() != bitcoin {
+					stored.set_bitcoin(bitcoin);
+				}
+				if bitcoin {
+					stored.set_descriptor(&entry.get_descriptor());
+					stored.set_fingerprint(entry.get_fingerprint());
+					stored.set_derivation_path(entry.get_derivation_path());
+				}
 				db.set_password_entry(stored.clone());
 				if is_new {
 					self.password_entry = stored;
@@ -771,6 +839,51 @@ impl UnlockedState {
 			Message::PasswordEntryPinInput(text) => {
 				if self.is_pin_visible {
 					self.password_entry.set_pin(text);
+				}
+			}
+			Message::EntryKindChosen(bitcoin) => {
+				if self.password_entry.is_bitcoin() != *bitcoin {
+					self.password_entry.set_bitcoin(*bitcoin);
+					self.draft = true;
+				}
+			}
+			Message::BitcoinDescriptorInput(text) => {
+				if self.is_descriptor_visible {
+					self.password_entry.set_descriptor(text);
+				}
+			}
+			Message::BitcoinFingerprintInput(text) => self.password_entry.set_fingerprint(text),
+			Message::BitcoinPathInput(text) => self.password_entry.set_derivation_path(text),
+			Message::ToggleDescriptorVisibility => {
+				self.is_descriptor_visible = !self.is_descriptor_visible;
+			}
+			Message::WordPickerInput(text) => {
+				if self.is_password_visible {
+					// A new wrapper, so the old letters are wiped as it drops.
+					self.word_prefix = Zeroizing::new(text.trim().to_ascii_lowercase());
+				}
+			}
+			Message::WordPicked(word) => self.add_word(word),
+			Message::WordPickerSubmit => {
+				match bitcoin::identify_word(&self.word_prefix) {
+					Some(word) => self.add_word(word),
+					None if self.word_prefix.is_empty() => {}
+					None => {
+						self.status = "Those letters do not identify one BIP39 word: type more, or click a word.".into();
+					}
+				}
+			}
+			Message::RemoveLastWord => {
+				if self.is_password_visible {
+					let phrase = self.password_entry.get_password();
+					let kept = phrase
+						.trim_end()
+						.rsplit_once(char::is_whitespace)
+						.map_or("", |(rest, _)| rest);
+					if kept.len() != phrase.len() {
+						self.password_entry.set_password(kept.trim_end());
+						self.draft = true;
+					}
 				}
 			}
 			Message::PasswordEntryNoteAction(action) => {
@@ -842,7 +955,7 @@ pub fn run() -> Result {
 		.theme(components::theme())
 		.title(APP_NAME)
 		.window(window::Settings {
-			size: Size::new(1000.0, 800.0),
+			size: WINDOW_SIZE,
 			position: window::Position::Centered,
 			decorations: false,
 			transparent: false,
@@ -854,6 +967,10 @@ pub fn run() -> Result {
 		})
 		.run()
 }
+
+/// The window: room for a Bitcoin entry with its word picker and the
+/// grid of a 24-word recovery phrase before the editor has to scroll.
+const WINDOW_SIZE: Size = Size::new(1000.0, 900.0);
 
 fn new() -> AppState {
 	AppState::Locked(LockedState::fresh())
@@ -920,6 +1037,12 @@ fn update(app_state: &mut AppState, message: Message) -> Task<Message> {
 					state.password_entry.set_pin(&value);
 					state.draft = true;
 					return Task::none();
+				}
+				// The letters go to the picker, which adds the word when
+				// they identify one.
+				keypad::Target::WordPrefix => {
+					let _ = update(app_state, Message::WordPickerInput(value));
+					return update(app_state, Message::WordPickerSubmit);
 				}
 				_ => {}
 			}
@@ -1210,6 +1333,8 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		last_interaction_time,
 		status,
 		confirm_delete,
+		confirm_passphrase,
+		is_descriptor_visible,
 		draft,
 		..
 	} = &mut **state;
@@ -1225,6 +1350,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			if !matches!(message, Message::PasswordEntryDelete) {
 				*confirm_delete = false;
 			}
+			if !matches!(message, Message::PasswordEntrySet) {
+				*confirm_passphrase = false;
+			}
 		}
 	}
 	// Any edit to the entry on screen is a draft until it is set.
@@ -1234,7 +1362,10 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			| Message::PasswordEntryUsernameInput(_)
 			| Message::PasswordEntryUrlInput(_)
 			| Message::PasswordEntryTagsInput(_)
-	) || (*is_password_visible && matches!(message, Message::PasswordEntryPasswordInput(_)))
+			| Message::BitcoinFingerprintInput(_)
+			| Message::BitcoinPathInput(_)
+	) || (*is_descriptor_visible && matches!(message, Message::BitcoinDescriptorInput(_)))
+		|| (*is_password_visible && matches!(message, Message::PasswordEntryPasswordInput(_)))
 		|| (*is_pin_visible && matches!(message, Message::PasswordEntryPinInput(_)))
 		|| (*is_note_visible
 			&& matches!(&message, Message::PasswordEntryNoteAction(action) if action.is_edit()))
@@ -1271,6 +1402,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		saving_names,
 		generator_open,
 		preview,
+		word_prefix,
 		..
 	} = &mut **state;
 	let db = &vault.database;
@@ -1633,6 +1765,14 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		}
 		Message::TogglePasswordVisibility => {
 			*is_password_visible = !*is_password_visible;
+			// The word picker goes with the revealed phrase, and so do its
+			// letters.
+			if !*is_password_visible {
+				word_prefix.zeroize();
+			}
+		}
+		Message::CopyPassword | Message::CopyPin if password_entry.is_bitcoin() => {
+			*status = "Not copied: write a recovery phrase or BIP39 passphrase down, never through the clipboard.".to_string();
 		}
 		copy @ (Message::CopyUsername | Message::CopyPassword | Message::CopyPin) => {
 			*last_copy_time = Some(Instant::now());
@@ -2746,6 +2886,7 @@ mod tests {
 		// Dropping the unexecuted task also drops its wiping password buffer.
 		drop(task);
 	}
+
 	fn state(app: &AppState) -> &UnlockedState {
 		let AppState::Unlocked(state) = app else {
 			panic!("locked")
@@ -2938,7 +3079,7 @@ mod tests {
 		let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
 		let mut element = view(app);
 		let mut tree = Tree::new(element.as_widget());
-		let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 800.0));
+		let limits = layout::Limits::new(iced::Size::ZERO, WINDOW_SIZE);
 		let node = element
 			.as_widget_mut()
 			.layout(&mut tree, &renderer, &limits);
@@ -2994,5 +3135,308 @@ mod tests {
 				.collect::<Vec<_>>(),
 			vec![password]
 		);
+	}
+
+	const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+	/// A new entry named `name`, switched to Bitcoin, with every field filled.
+	fn new_bitcoin_entry(app: &mut AppState, name: &str) {
+		let _ = update(app, Message::PasswordEntryNew);
+		let _ = update(app, Message::PasswordEntryNameInput(name.into()));
+		let _ = update(app, Message::EntryKindChosen(true));
+		let _ = update(app, Message::TogglePasswordVisibility);
+		let _ = update(
+			app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new(PHRASE.into())),
+		);
+		let _ = update(app, Message::ToggleDescriptorVisibility);
+		let _ = update(
+			app,
+			Message::BitcoinDescriptorInput(Zeroizing::new("raw(deadbeef)#89f8spxm".into())),
+		);
+		let _ = update(app, Message::BitcoinFingerprintInput("73c5da0a".into()));
+		let _ = update(app, Message::BitcoinPathInput("m/84'/0'/0'".into()));
+	}
+
+	#[test]
+	fn a_bitcoin_entry_is_set_with_every_field_and_reopens() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = view(&app);
+		assert!(state(&app).draft);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let saved = stored(&app, "cold");
+		assert!(saved.is_bitcoin());
+		assert_eq!(saved.get_password().as_str(), PHRASE);
+		assert_eq!(saved.get_descriptor().as_str(), "raw(deadbeef)#89f8spxm");
+		assert_eq!(saved.get_fingerprint(), "73c5da0a");
+		assert_eq!(saved.get_derivation_path(), "m/84'/0'/0'");
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		assert!(!state(&app).password_entry.is_bitcoin());
+		let _ = update(&mut app, Message::QueryInput("cold".into()));
+		let _ = update(&mut app, Message::QuerySubmit);
+		let reopened = &state(&app).password_entry;
+		assert!(reopened.is_bitcoin());
+		assert!(!state(&app).is_descriptor_visible && !state(&app).is_password_visible);
+		assert_eq!(reopened.get_fingerprint(), "73c5da0a");
+		let _ = view(&app);
+
+		// Switching back to Login drops the kind and keeps the secrets.
+		let _ = update(&mut app, Message::EntryKindChosen(false));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let saved = stored(&app, "cold");
+		assert!(!saved.is_bitcoin());
+		assert_eq!(saved.get_password().as_str(), PHRASE);
+	}
+
+	#[test]
+	fn a_login_set_without_the_kind_writes_no_bitcoin_field() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryUsernameInput("me".into()));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let saved = stored(&app, "example");
+		assert!(!saved.is_bitcoin());
+		let record = saved.serialize();
+		let fields = libkeptino::format::FieldAtlas::deserialize(&record).unwrap();
+		for id in 10..=13 {
+			assert!(fields.get(id).is_none(), "field {id}");
+		}
+		// Kind clicked to what it already is changes nothing.
+		let _ = update(&mut app, Message::EntryKindChosen(false));
+		assert!(!state(&app).draft);
+	}
+
+	#[test]
+	fn nothing_of_a_bitcoin_entry_reaches_the_clipboard() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::TogglePinVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPinInput(Zeroizing::new("extra".into())),
+		);
+		for copy in [Message::CopyPassword, Message::CopyPin] {
+			let _ = update(&mut app, copy);
+			assert!(state(&app).last_copy_time.is_none());
+			assert!(state(&app).status.starts_with("Not copied"));
+		}
+	}
+
+	#[test]
+	fn the_word_picker_adds_identified_and_clicked_words() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("cold".into()));
+		let _ = update(&mut app, Message::EntryKindChosen(true));
+		// Hidden: the picker takes nothing.
+		let _ = update(&mut app, Message::WordPicked("act"));
+		assert!(state(&app).password_entry.get_password().is_empty());
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		for (letters, phrase) in [("act", "act"), ("ACTI", "act action"), ("ac", "act action")] {
+			let _ = update(
+				&mut app,
+				Message::WordPickerInput(Zeroizing::new(letters.into())),
+			);
+			let _ = update(&mut app, Message::WordPickerSubmit);
+			assert_eq!(
+				state(&app).password_entry.get_password().as_str(),
+				phrase,
+				"{letters}"
+			);
+		}
+		assert_eq!(
+			state(&app).word_prefix.as_str(),
+			"ac",
+			"an unidentified prefix stays"
+		);
+		let _ = view(&app);
+		let _ = update(&mut app, Message::WordPicked("zoo"));
+		assert_eq!(
+			state(&app).password_entry.get_password().as_str(),
+			"act action zoo"
+		);
+		assert!(state(&app).word_prefix.is_empty());
+		let _ = update(
+			&mut app,
+			Message::WordPickerInput(Zeroizing::new("aban".into())),
+		);
+		assert_eq!(state(&app).word_prefix.as_str(), "aban");
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		assert!(
+			state(&app).word_prefix.is_empty(),
+			"hiding the phrase drops the letters"
+		);
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(&mut app, Message::RemoveLastWord);
+		assert_eq!(
+			state(&app).password_entry.get_password().as_str(),
+			"act action"
+		);
+		let _ = update(&mut app, Message::RemoveLastWord);
+		let _ = update(&mut app, Message::RemoveLastWord);
+		let _ = update(&mut app, Message::RemoveLastWord);
+		assert!(state(&app).password_entry.get_password().is_empty());
+	}
+
+	#[test]
+	fn a_new_bip39_passphrase_is_stored_on_the_second_set() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::TogglePinVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPinInput(Zeroizing::new("extra".into())),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_passphrase);
+		assert!(
+			state(&app)
+				.vault
+				.database
+				.get_password_entry_by_name("cold")
+				.is_none()
+		);
+		// Any other action cancels the question.
+		let _ = update(&mut app, Message::BitcoinPathInput("m/84'/0'/1'".into()));
+		assert!(!state(&app).confirm_passphrase);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let saved = stored(&app, "cold");
+		assert_eq!(saved.get_pin().as_str(), "extra");
+		assert_eq!(saved.get_derivation_path(), "m/84'/0'/1'");
+		// Stored once, the same passphrase is not asked about again.
+		let _ = update(
+			&mut app,
+			Message::BitcoinFingerprintInput("00000000".into()),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(!state(&app).confirm_passphrase);
+		assert_eq!(stored(&app, "cold").get_fingerprint(), "00000000");
+	}
+
+	#[test]
+	fn the_health_screen_names_a_broken_backup_without_its_secrets() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new(PHRASE.replace("about", "zzzz"))),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let report = health::report(&state(&app).vault.database, 2_000_000_000);
+		let lines = components::health_lines(&report);
+		assert!(lines.contains(&"Bitcoin backups".to_string()));
+		assert!(
+			lines.contains(
+				&"  cold: recovery phrase word 12 is not a BIP39 English word".to_string()
+			)
+		);
+		let joined = lines.join("\n");
+		for secret in ["abandon", "zzzz", "deadbeef"] {
+			assert!(!joined.contains(secret), "{secret}");
+		}
+	}
+
+	#[test]
+	fn the_keypad_fills_a_bitcoin_entrys_phrase_and_passphrase() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		// Hidden: the keypad still fills the field.
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(&mut app, Message::KeypadOpen(keypad::Target::EntryPassword));
+		let _ = view(&app);
+		type_on_keypad(&mut app, "abandon ability");
+		let _ = update(&mut app, Message::KeypadDone);
+		assert!(!state(&app).is_password_visible);
+		assert_eq!(
+			state(&app).password_entry.get_password().as_str(),
+			"abandon ability"
+		);
+		// Revealed, with the word picker on screen, the keypad renders over it.
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(&mut app, Message::KeypadOpen(keypad::Target::EntryPin));
+		let _ = view(&app);
+		type_on_keypad(&mut app, "extra");
+		let _ = update(&mut app, Message::KeypadDone);
+		assert_eq!(state(&app).password_entry.get_pin().as_str(), "extra");
+		assert!(state(&app).password_entry.is_bitcoin());
+	}
+
+	#[test]
+	fn a_new_entry_never_merges_into_one_of_the_other_kind() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(stored(&app, "cold").is_bitcoin());
+		// A new login named like the backup is refused, and the phrase stays.
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("cold".into()));
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new("hunter2".into())),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(
+			state(&app).status.contains("already a Bitcoin entry"),
+			"{}",
+			state(&app).status
+		);
+		let kept = stored(&app, "cold");
+		assert!(kept.is_bitcoin());
+		assert_eq!(kept.get_password().as_str(), PHRASE);
+		// The same for a backup renamed onto a login.
+		new_bitcoin_entry(&mut app, "example");
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).status.contains("already a login entry"));
+		assert!(!stored(&app, "example").is_bitcoin());
+		assert_eq!(stored(&app, "example").get_password().as_str(), "secret");
+		// Opened, an entry converts on purpose.
+		let _ = update(&mut app, Message::QueryInput("example".into()));
+		let _ = update(&mut app, Message::QuerySubmit);
+		let _ = update(&mut app, Message::EntryKindChosen(true));
+		// Its PIN becomes a BIP39 passphrase, which is asked about once.
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_passphrase);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(stored(&app, "example").is_bitcoin());
+		assert_eq!(stored(&app, "example").get_password().as_str(), "secret");
+	}
+
+	#[test]
+	fn the_word_picker_takes_letters_from_the_keypad() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("cold".into()));
+		let _ = update(&mut app, Message::EntryKindChosen(true));
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		for (letters, phrase) in [
+			("acti", "action"),
+			("zoo", "action zoo"),
+			("ac", "action zoo"),
+		] {
+			let _ = update(&mut app, Message::KeypadOpen(keypad::Target::WordPrefix));
+			let pad = state(&app).keypad.as_ref().unwrap();
+			assert_eq!(pad.layer, keypad::Layer::Letters);
+			let _ = view(&app);
+			type_on_keypad_letters(&mut app, letters);
+			let _ = update(&mut app, Message::KeypadDone);
+			assert_eq!(
+				state(&app).password_entry.get_password().as_str(),
+				phrase,
+				"{letters}"
+			);
+		}
+		// Letters that identify no single word stay in the picker.
+		assert_eq!(state(&app).word_prefix.as_str(), "ac");
+	}
+
+	/// Types lowercase letters on an open letters-only keypad.
+	fn type_on_keypad_letters(app: &mut AppState, text: &str) {
+		for byte in text.bytes() {
+			let pad = state(app).keypad.as_ref().unwrap();
+			let position = pad.layout().iter().position(|&b| b == byte).unwrap();
+			let _ = update(app, Message::KeypadPress(position as u8));
+		}
 	}
 }
