@@ -887,6 +887,19 @@ pub extern "system" fn Java_com_keptino_app_Core_commit<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_replaceEntry<'local>(
+	mut env: JNIEnv<'local>,
+	_this: JObject<'local>,
+	handle: jlong,
+	confirmed_name: JString<'local>,
+) -> jint {
+	guard(&mut env, 0, |env| {
+		let name = string(env, &confirmed_name)?;
+		with(handle, |vault| Ok(vault.set_entry(Some(&name)) as jint))
+	})
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_keptino_app_Core_save<'local>(
 	mut env: JNIEnv<'local>,
 	_this: JObject<'local>,

@@ -425,10 +425,15 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         editing = false; dirty = pendingNames.isNotEmpty(); refresh(); status = "Working entry edits discarded"
     }
     fun secret(id: Int): String = if (unlocked && !busy && !isBitcoin && id in 2..4) read(id) else ""
-    fun commit() = action {
-        when (Core.commit(handle)) {
+    fun commit(confirmedName: String?, askReplace: (String) -> Unit) = action {
+        val outcome = if (confirmedName == null) Core.commit(handle) else Core.replaceEntry(handle, confirmedName)
+        when (outcome) {
             0 -> { status = "Enter an entry name"; return@action }
+            1, 2 -> Unit
             3 -> { status = "That name belongs to another entry kind. Choose a different name."; return@action }
+            4 -> { askReplace(fields[0]); return@action }
+            5 -> { status = "The destination changed. Set the entry again."; return@action }
+            else -> error("Unexpected Set entry result")
         }
         pendingNames = pendingNames + fields[0]
         editing = false

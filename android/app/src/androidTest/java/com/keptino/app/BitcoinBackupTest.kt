@@ -28,6 +28,73 @@ class BitcoinBackupTest {
         } finally { preview.fill('\u0000') }
     }
 
+    @Test fun replacingAnotherBackupNeedsTheNamedConfirmation() {
+        val credential = DeviceCredential.fromArguments()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val storage = VaultStorage(context)
+        val name = "replace-" + java.util.UUID.randomUUID()
+        val pepper = ByteArray(32) { 42 }
+        val password = "replacement test".toByteArray()
+        val handle = Core.open(name, password, pepper, null, null, 4096)
+        try {
+            for ((entry, fingerprint) in listOf("source wallet" to "abcdef01", "target wallet" to "12345678")) {
+                Core.clear(handle)
+                Core.setField(handle, 1, entry.toByteArray())
+                Core.setField(handle, 10, "bitcoin".toByteArray())
+                Core.setField(handle, 12, fingerprint.toByteArray())
+                Core.setField(handle, 4, entry.toByteArray())
+                assertEquals(2, Core.commit(handle))
+            }
+            storage.write(name, Core.save(handle))
+        } finally { Core.close(handle) }
+        try {
+            LegacySettings.write(context, Settings(pepper))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                fun click(text: String) = compose.onNodeWithText(text).performClick()
+                fun rename() {
+                    click("source wallet")
+                    compose.onNodeWithText("Name").performTextReplacement("target wallet")
+                    androidx.test.espresso.Espresso.closeSoftKeyboard()
+                    click("Set entry")
+                    compose.onNodeWithText("Replace 'target wallet'?").assertExists()
+                }
+                compose.onNodeWithText("Vault name").performTextReplacement(name)
+                compose.onNodeWithText("Master password").performTextReplacement("replacement test")
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                credential.enterPin()
+                compose.waitUntil(30_000) { compose.onAllNodesWithText("source wallet").fetchSemanticsNodes().isNotEmpty() }
+                rename()
+                click("Cancel")
+                compose.onNodeWithText("Name").assertTextContains("target wallet")
+                compose.onNodeWithText("Fingerprint").assertTextContains("abcdef01")
+                compose.onNodeWithContentDescription("Back to vault").performClick()
+                click("target wallet")
+                compose.onNodeWithText("Fingerprint").assertTextContains("12345678")
+                compose.onNodeWithContentDescription("Back to vault").performClick()
+                rename()
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                compose.onNodeWithText("Replace 'target wallet'?").assertDoesNotExist()
+                click("Set entry")
+                click("Replace")
+                click("Save")
+                compose.waitUntil(30_000) { compose.onAllNodesWithText("Saved locally").fetchSemanticsNodes().isNotEmpty() }
+            }
+            val reopened = Core.open(name, password, pepper, storage.read(name), null, 4096)
+            try {
+                for (entry in listOf("source wallet", "target wallet")) {
+                    assertTrue(Core.query(reopened, entry))
+                    assertArrayEquals("abcdef01".toByteArray(), Core.getField(reopened, 12))
+                    assertArrayEquals("source wallet".toByteArray(), Core.getField(reopened, 4))
+                }
+            } finally { Core.close(reopened) }
+        } finally {
+            password.fill(0); pepper.fill(0)
+            LegacySettings.clear(context)
+        }
+    }
+
     @Test fun importCheckSetSaveAndReopen() {
         assertEquals(-1, Core.bitcoinWord("ac".toByteArray()))
         assertEquals(0, Core.bitcoinWord("aban".toByteArray()))

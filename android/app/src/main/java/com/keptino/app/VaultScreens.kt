@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.keptino.app.ui.theme.Nautilus as N
 import kotlinx.coroutines.CancellationException
@@ -143,6 +144,12 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
     var replace by remember { mutableIntStateOf(0) }
     var kinds by remember { mutableStateOf(false) }
     var converting by remember { mutableStateOf(false) }
+    var replaceName by remember(vm.fields[0], vm.isBitcoin) { mutableStateOf<String?>(null) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { replaceName = null }
+    fun setEntry(confirmedName: String? = null) {
+        replaceName = null
+        vm.commit(confirmedName) { replaceName = it }
+    }
     val replacement = remember(replace) { SecretDraft(true) }
     DisposableEffect(replacement) { onDispose { replacement.clear() } }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
@@ -196,8 +203,16 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             verticalAlignment = Alignment.CenterVertically) {
             Readout(vm.status, Modifier.weight(1f), if (vm.editing) N.amber else N.sky)
             OutlinedButton(onClick = vm::revert, enabled = vm.editing, shape = MaterialTheme.shapes.small) { Text("Revert") }
-            Primary("Set entry", Modifier.widthIn(min = 88.dp), vm.fields[0].isNotEmpty(), vm::commit)
+            Primary("Set entry", Modifier.widthIn(min = 88.dp), vm.fields[0].isNotEmpty()) { setEntry() }
         }
+    }
+    replaceName?.let { name ->
+        AlertDialog(onDismissRequest = { replaceName = null },
+            title = { Text("Replace '$name'?") },
+            text = { Text(if (vm.isBitcoin) "Replace the stored backup with this draft? Anyone who unlocks the vault can read its recovery phrase and any BIP39 passphrase together."
+                else "Replace the stored entry with this draft?") },
+            confirmButton = { TextButton(onClick = { setEntry(name) }) { Text("Replace") } },
+            dismissButton = { TextButton(onClick = { replaceName = null }) { Text("Cancel") } })
     }
     if (converting && vm.canConvertEntry) AlertDialog(onDismissRequest = { converting = false },
         title = { Text(if (vm.isBitcoin) "Convert to login?" else "Convert to Bitcoin backup?") },

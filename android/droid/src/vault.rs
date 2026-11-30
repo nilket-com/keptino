@@ -34,6 +34,8 @@ pub enum Commit {
 	Updated = 1,
 	Created = 2,
 	DifferentKind = 3,
+	ConfirmReplacement = 4,
+	StaleReplacement = 5,
 }
 
 pub enum BackupCheck {
@@ -385,21 +387,36 @@ impl Vault {
 	/// Stores the working entry under its name: an existing entry of that
 	/// name keeps its creation time and takes every other field.
 	pub fn commit(&mut self) -> Commit {
+		self.set_entry(None)
+	}
+
+	pub(crate) fn set_entry(&mut self, replace_name: Option<&str>) -> Commit {
 		let name = self.working.get_name();
 		if name.is_empty() {
 			return Commit::EmptyName;
 		}
-		let (mut entry, outcome) = match self.database.get_password_entry_by_name(name) {
-			Some(entry)
-				if entry.is_bitcoin() != self.working.is_bitcoin()
-					&& self
-						.opened_name
-						.as_ref()
-						.is_none_or(|opened| opened.as_str() != name) =>
-			{
-				return Commit::DifferentKind;
+		let stored = self.database.get_password_entry_by_name(name);
+		let opened = self
+			.opened_name
+			.as_ref()
+			.is_some_and(|entry| entry.as_str() == name);
+		if let Some(expected) = replace_name
+			&& (expected != name || opened || stored.is_none())
+		{
+			return Commit::StaleReplacement;
+		}
+		let (mut entry, outcome) = match stored {
+			Some(entry) => {
+				if !opened {
+					if entry.is_bitcoin() != self.working.is_bitcoin() {
+						return Commit::DifferentKind;
+					}
+					if replace_name.is_none() {
+						return Commit::ConfirmReplacement;
+					}
+				}
+				(entry, Commit::Updated)
 			}
-			Some(entry) => (entry, Commit::Updated),
 			None => {
 				let mut entry = PasswordEntry::new();
 				entry.set_name(name);
@@ -576,6 +593,52 @@ mod tests {
 
 	fn text(vault: &Vault, id: u8) -> String {
 		String::from_utf8(vault.get_field(id).unwrap().to_vec()).unwrap()
+	}
+
+	#[test]
+	fn replacing_another_entry_requires_its_current_name_and_kind() {
+		let mut vault = open(None, None).unwrap();
+		assert_eq!(
+			add(&mut vault, "source", "source password", "tag"),
+			Commit::Created
+		);
+		assert_eq!(
+			add(&mut vault, "target", "target password", ""),
+			Commit::Created
+		);
+		vault.clear();
+		vault.set_field(field::NAME, b"target").unwrap();
+		vault.set_field(field::PASSWORD, b"draft password").unwrap();
+		assert_eq!(vault.commit(), Commit::ConfirmReplacement);
+		assert_eq!(text(&vault, field::PASSWORD), "draft password");
+		assert_eq!(
+			*vault
+				.database
+				.get_password_entry_by_name("target")
+				.unwrap()
+				.get_password(),
+			"target password"
+		);
+		assert!(vault.query("tag"));
+		vault.set_field(field::NAME, b"target").unwrap();
+		assert_eq!(vault.commit(), Commit::ConfirmReplacement);
+		assert_eq!(vault.set_entry(Some("source")), Commit::StaleReplacement);
+		vault.set_field(field::NAME, b"free").unwrap();
+		assert_eq!(vault.set_entry(Some("target")), Commit::StaleReplacement);
+		assert!(vault.database.get_password_entry_by_name("free").is_none());
+		assert_eq!(vault.commit(), Commit::Created);
+		vault.set_field(field::NAME, b"target").unwrap();
+		assert_eq!(vault.commit(), Commit::ConfirmReplacement);
+		vault.set_field(field::KIND, b"bitcoin").unwrap();
+		assert_eq!(vault.set_entry(Some("target")), Commit::DifferentKind);
+		vault.set_field(field::KIND, b"").unwrap();
+		assert_eq!(vault.set_entry(Some("target")), Commit::Updated);
+		assert_eq!(vault.set_entry(Some("target")), Commit::StaleReplacement);
+		assert_eq!(vault.commit(), Commit::Updated);
+		for name in ["source", "target", "free"] {
+			assert!(vault.query(name));
+			assert_eq!(text(&vault, field::PASSWORD), "source password");
+		}
 	}
 
 	#[test]
@@ -1026,7 +1089,11 @@ mod tests {
 			add(&mut vault, "mail", "pässword 🔑", "work"),
 			Commit::Created
 		);
-		assert_eq!(add(&mut vault, "bank", "changed", "money"), Commit::Updated);
+		assert_eq!(
+			add(&mut vault, "bank", "changed", "money"),
+			Commit::ConfirmReplacement
+		);
+		assert_eq!(vault.set_entry(Some("bank")), Commit::Updated);
 		let file = vault.save().unwrap();
 		assert_eq!(file.len() % 12, 0);
 		assert!(!file.windows(7).any(|w| w == b"hunter2" || w == b"changed"));
@@ -1129,7 +1196,9 @@ mod tests {
 		let mut vault = open(None, None).unwrap();
 		add(&mut vault, "a", "1", "x");
 		add(&mut vault, "b", "2", "x");
-		add(&mut vault, "a", "1", "y");
+		assert!(vault.query("a"));
+		vault.set_field(field::TAGS, b"y").unwrap();
+		assert_eq!(vault.commit(), Commit::Updated);
 		assert!(vault.query("x"));
 		assert_eq!(text(&vault, field::NAME), "b");
 		assert!(vault.query("y"));

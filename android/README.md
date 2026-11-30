@@ -209,7 +209,9 @@ settings.
 6. The die beside Password opens the generator. Choose characters or words,
    adjust the length, and tap **Use this password** to apply the preview.
    **Revert** restores the set entry. Back discards unset edits.
-   **Set entry** returns to the list. **Save** writes the set entries and
+   **Set entry** returns to the list. If a new or renamed entry would replace another
+   entry of the same kind, **Replace** confirms the named destination and **Cancel**
+   keeps the draft open. **Save** writes the set entries and
    confirmed deletions locally before syncing. If the upload fails, you
    can retry Save. Use **Export** in the vault menu for the last saved file.
 7. Choose **Health** in the vault menu to see which entries have reused,
