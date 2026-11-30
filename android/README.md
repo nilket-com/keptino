@@ -153,6 +153,28 @@ Only the masked count changes as you type. Someone who sees both the layout
 and your taps can still read the input. Android handles its own device
 credential prompt.
 
+## Import a Bitcoin wallet backup
+
+Update every device that opens this vault. In the vault list, open **Vault
+actions → New Bitcoin backup**. Enter a name and tap **Pick recovery words**
+to enter the English words on the in-app keypad. Enter a whole three-letter
+word or its first four letters, then tap **Add**. **Use phrase** places the
+words in the current draft. The pencil replaces a field without revealing its current value. The eye shows it.
+
+**Set entry** updates the open vault. **Save** writes it. To convert an existing login, open it under its own name, choose **Entry
+actions → Convert to Bitcoin backup**, then **Set entry** and **Save**.
+The editor shows a secret’s check in its reveal dialog. The editor and
+health report check the recovery phrase, descriptor, fingerprint and path.
+A matching checksum helps catch transcription errors. It does not establish
+which wallet the backup belongs to. Keep any independent recovery copy.
+Storing the optional BIP39 passphrase here gives anyone who unlocks the
+vault access to both secrets.
+
+On v0.3.0 a backup appears as a login with the usual password copy action.
+Setting it under a new name on that version keeps the phrase, passphrase
+and notes but drops the descriptor, fingerprint and path from the copy.
+A multisig wallet may need that descriptor for recovery.
+
 ## Create a vault on Android
 
 After setup, choose **Create a new vault**, enter a new vault name, and enter the

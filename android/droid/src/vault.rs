@@ -8,6 +8,7 @@ use crate::{
 use libkeptino::roaming::{self, KeySlot, MAX_SLOTS, UvMode};
 use libkeptino::vault::{KeyStore, MetaEntry};
 use libkeptino::{
+	bitcoin,
 	crypto::PEPPER_SIZE,
 	format::{Envelope, KdfParams, field},
 	generator::{self, Kind},
@@ -32,12 +33,19 @@ pub enum Commit {
 	EmptyName = 0,
 	Updated = 1,
 	Created = 2,
+	DifferentKind = 3,
+}
+
+pub enum BackupCheck {
+	Valid(String),
+	Problem(String),
 }
 
 pub struct Vault {
 	roaming: Option<Arc<LockedKey>>,
 	database: Database<LockedKey>,
 	working: PasswordEntry<LockedKey>,
+	opened_name: Option<Zeroizing<String>>,
 	preview: Option<PasswordEntry<LockedKey>>,
 	source: Source,
 	pub uploads_paused: bool,
@@ -163,6 +171,7 @@ impl Vault {
 			database: unlocked.database,
 			roaming: opened_roaming,
 			working: PasswordEntry::try_new()?,
+			opened_name: None,
 			preview: None,
 			source,
 			uploads_paused: uploads_paused || unlocked.caution.is_some(),
@@ -262,6 +271,9 @@ impl Vault {
 
 	fn show(&mut self, found: Option<PasswordEntry<LockedKey>>) -> bool {
 		let is_found = found.is_some();
+		self.opened_name = found
+			.as_ref()
+			.map(|entry| Zeroizing::new(entry.get_name().to_owned()));
 		self.working = found.unwrap_or_default();
 		is_found
 	}
@@ -285,6 +297,7 @@ impl Vault {
 	}
 
 	pub fn clear(&mut self) {
+		self.opened_name = None;
 		self.working = PasswordEntry::new();
 	}
 
@@ -304,12 +317,13 @@ impl Vault {
 		if !self.database.delete_password_entry(confirmed_name) {
 			return Ok(false);
 		}
+		self.opened_name = None;
 		self.working = blank;
 		Ok(true)
 	}
 
 	pub fn get_field(&self, id: u8) -> Result<Zeroizing<Vec<u8>>> {
-		if !(field::NAME..=field::MODIFIED_TS).contains(&id) {
+		if !(field::NAME..=field::DERIVATION_PATH).contains(&id) {
 			return Err(Error::Invalid("unknown field"));
 		}
 		let mut text = self.working.get_field(id);
@@ -318,12 +332,54 @@ impl Vault {
 
 	/// Edits the working entry. Nothing reaches the database before `commit`.
 	pub fn set_field(&mut self, id: u8, value: &[u8]) -> Result<()> {
-		if !(field::NAME..=field::TAGS).contains(&id) {
+		let text = std::str::from_utf8(value).map_err(|_| Error::Invalid("text is not UTF-8"))?;
+		if id == field::KIND && text.is_empty() {
+			self.working.set_bitcoin(false);
+		} else if !self.working.set_field(id, text) {
 			return Err(Error::Invalid("field is not editable"));
 		}
-		let text = std::str::from_utf8(value).map_err(|_| Error::Invalid("text is not UTF-8"))?;
-		self.working.set_field(id, text);
 		Ok(())
+	}
+
+	/// User-facing checks for a working backup. Only diagnostics leave native memory.
+	pub fn bitcoin_check(&self, id: u8) -> Result<Option<BackupCheck>> {
+		use BackupCheck::{Problem, Valid};
+		use health::BitcoinProblem;
+		let value = self.working.get_field(id);
+		Ok(match id {
+			field::PASSWORD | field::DESCRIPTOR if value.trim().is_empty() => None,
+			field::PASSWORD => Some(match bitcoin::check_phrase(&value) {
+				Ok(()) => Valid(format!(
+					"{} words, checksum correct",
+					value.split_whitespace().count()
+				)),
+				Err(error) => Problem(BitcoinProblem::Phrase(error).to_string()),
+			}),
+			field::DESCRIPTOR => {
+				let mut problems = Vec::new();
+				if let Err(error) = bitcoin::check_descriptor(&value) {
+					problems.push(BitcoinProblem::Descriptor(error).to_string());
+				}
+				if bitcoin::descriptor_has_private_key(&value) {
+					problems.push(BitcoinProblem::PrivateKey.to_string());
+				}
+				Some(if problems.is_empty() {
+					Valid("checksum correct".into())
+				} else {
+					Problem(problems.join("; "))
+				})
+			}
+			field::FINGERPRINT if !value.is_empty() && !bitcoin::check_fingerprint(&value) => {
+				Some(Problem(BitcoinProblem::Fingerprint.to_string()))
+			}
+			field::DERIVATION_PATH
+				if !value.is_empty() && !bitcoin::check_derivation_path(&value) =>
+			{
+				Some(Problem(BitcoinProblem::DerivationPath.to_string()))
+			}
+			field::FINGERPRINT | field::DERIVATION_PATH => None,
+			_ => return Err(Error::Invalid("unknown Bitcoin check")),
+		})
 	}
 
 	/// Stores the working entry under its name: an existing entry of that
@@ -334,6 +390,15 @@ impl Vault {
 			return Commit::EmptyName;
 		}
 		let (mut entry, outcome) = match self.database.get_password_entry_by_name(name) {
+			Some(entry)
+				if entry.is_bitcoin() != self.working.is_bitcoin()
+					&& self
+						.opened_name
+						.as_ref()
+						.is_none_or(|opened| opened.as_str() != name) =>
+			{
+				return Commit::DifferentKind;
+			}
 			Some(entry) => (entry, Commit::Updated),
 			None => {
 				let mut entry = PasswordEntry::new();
@@ -351,6 +416,17 @@ impl Vault {
 		] {
 			entry.set_field(id, &self.working.get_field(id));
 		}
+		for id in field::KIND..=field::DERIVATION_PATH {
+			let value = self.working.get_field(id);
+			if *value != *entry.get_field(id) {
+				if id == field::KIND && value.is_empty() {
+					entry.set_bitcoin(false);
+				} else {
+					entry.set_field(id, &value);
+				}
+			}
+		}
+		self.opened_name = Some(Zeroizing::new(name.to_owned()));
 		if outcome == Commit::Created {
 			self.working = entry.clone();
 		}
@@ -500,6 +576,119 @@ mod tests {
 
 	fn text(vault: &Vault, id: u8) -> String {
 		String::from_utf8(vault.get_field(id).unwrap().to_vec()).unwrap()
+	}
+
+	#[test]
+	fn only_the_opened_entry_can_change_its_stored_kind() {
+		let mut vault = open(None, None).unwrap();
+		assert_eq!(add(&mut vault, "wallet", "preserved", ""), Commit::Created);
+		assert_eq!(add(&mut vault, "other", "unrelated", ""), Commit::Created);
+		assert!(vault.query("wallet"));
+		vault.set_field(field::KIND, b"bitcoin").unwrap();
+		vault.set_field(field::NAME, b"other").unwrap();
+		assert_eq!(vault.commit(), Commit::DifferentKind);
+		vault.set_field(field::NAME, b"wallet").unwrap();
+		assert_eq!(vault.commit(), Commit::Updated);
+		vault.clear();
+		vault.set_field(field::NAME, b"wallet").unwrap();
+		assert_eq!(vault.commit(), Commit::DifferentKind);
+		assert!(vault.query("wallet"));
+		assert!(vault.working.is_bitcoin());
+		assert_eq!(text(&vault, field::PASSWORD), "preserved");
+		assert!(vault.query("other"));
+		assert!(!vault.working.is_bitcoin());
+		assert_eq!(text(&vault, field::PASSWORD), "unrelated");
+	}
+
+	#[test]
+	fn mobile_edits_copies_and_rekeys_records_from_v030() {
+		for (fixture, name, bitcoin) in [
+			(
+				include_str!("../../../libkeptino/tests/fixtures/v0.3.0-bitcoin-written.hex"),
+				"cold storage",
+				true,
+			),
+			(
+				include_str!("../../../libkeptino/tests/fixtures/v0.3.0-bitcoin-same_name.hex"),
+				"cold storage",
+				true,
+			),
+			(
+				include_str!("../../../libkeptino/tests/fixtures/v0.3.0-bitcoin-new_name.hex"),
+				"cold storage 2",
+				false,
+			),
+			(
+				include_str!("../../../libkeptino/tests/fixtures/v0.3.0-bitcoin-renamed.hex"),
+				"cold storage 2",
+				false,
+			),
+		] {
+			let records =
+				Store::<LockedKey>::deserialize(&hex::decode(fixture.trim()).unwrap()).unwrap();
+			let mut vault = open(None, None).unwrap();
+			for original in records.names() {
+				vault
+					.database
+					.set_password_entry(records.get_password_entry_by_name(&original).unwrap());
+			}
+			let entry = records.get_password_entry_by_name(name).unwrap();
+			let saved = vault.save().unwrap();
+			let mut vault = open(Some(&saved), None).unwrap();
+			assert!(vault.query(name));
+			for id in 1..=13 {
+				assert_eq!(text(&vault, id), *entry.get_field(id));
+			}
+			assert_eq!(vault.working.is_bitcoin(), bitcoin);
+			let original_time = text(&vault, field::CREATED_TS);
+			vault.set_field(field::TAGS, b"kept").unwrap();
+			assert_eq!(vault.commit(), Commit::Updated);
+			assert_eq!(text(&vault, field::CREATED_TS), original_time);
+			vault.set_field(field::NAME, b"mobile copy").unwrap();
+			assert_eq!(vault.commit(), Commit::Created);
+			let file = vault.save().unwrap();
+			let mut cost = vault.cost();
+			cost.t_cost += 1;
+			let mut rekeyed = vault
+				.key_context()
+				.unwrap()
+				.change_strength(&file, b"master", &PEPPER, cost, |_| Derived::Unavailable)
+				.unwrap();
+			let mut reopened = open(Some(&rekeyed.save().unwrap()), None).unwrap();
+			for n in [name, "mobile copy"] {
+				assert!(reopened.query(n));
+				for id in [3, 4, 5, 10, 11, 12, 13] {
+					assert_eq!(text(&reopened, id), *entry.get_field(id));
+				}
+			}
+			if bitcoin {
+				reopened.clear();
+				reopened.set_field(field::NAME, name.as_bytes()).unwrap();
+				assert_eq!(reopened.commit(), Commit::DifferentKind);
+				assert!(reopened.query(name));
+				assert_eq!(text(&reopened, field::DESCRIPTOR), *entry.get_descriptor());
+			} else {
+				// Recover a backup that v0.3.0 copied as a login.
+				assert!(reopened.query(name));
+				reopened.set_field(field::KIND, b"bitcoin").unwrap();
+				assert_eq!(reopened.commit(), Commit::Updated);
+				let saved = reopened.save().unwrap();
+				let mut converted = open(Some(&saved), None).unwrap();
+				assert!(converted.query(name));
+				assert!(converted.working.is_bitcoin());
+				for id in [field::PASSWORD, field::PIN, field::CREATED_TS] {
+					assert_eq!(text(&converted, id), *entry.get_field(id));
+				}
+				assert!(
+					converted
+						.bitcoin_check(field::DESCRIPTOR)
+						.unwrap()
+						.is_none()
+				);
+				assert!(converted.query("mobile copy"));
+				assert!(!converted.working.is_bitcoin());
+			}
+		}
 	}
 
 	fn fixture_pepper() -> [u8; PEPPER_SIZE] {
@@ -891,7 +1080,9 @@ mod tests {
 		assert!(vault.set_field(field::CREATED_TS, b"1").is_err());
 		assert!(vault.set_field(field::NAME, &[0xff]).is_err());
 		assert!(vault.get_field(0).is_err());
-		assert!(vault.get_field(10).is_err());
+		assert!(vault.get_field(field::KIND).unwrap().is_empty());
+		assert!(vault.get_field(field::DERIVATION_PATH + 1).is_err());
+		assert!(vault.set_field(field::DERIVATION_PATH + 1, b"x").is_err());
 		// Renaming the working entry stores a copy under the new name.
 		vault.set_field(field::NAME, b"site2").unwrap();
 		assert_eq!(vault.commit(), Commit::Created);

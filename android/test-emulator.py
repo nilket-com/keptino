@@ -188,6 +188,7 @@ with session as serial:
                   common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
                   if device_pin:
                       instrument('randomized-keypad', 'com.keptino.app.SecretKeypadTest', {})
+                      instrument('bitcoin-backup', 'com.keptino.app.BitcoinBackupTest', {})
                   # The signing rehearsal spans APK installs and has its own runner.
                   native_tests = 'com.keptino.app.VaultIntegrationTest'
                   instrument('native-debug-and-b2', native_tests, dict(common, fixture='linux-debug.keptino',

@@ -5,7 +5,7 @@
 use crate::{
 	error::{Error, Result},
 	security,
-	vault::Vault,
+	vault::{BackupCheck, Vault},
 };
 use jni::{
 	JNIEnv,
@@ -214,13 +214,15 @@ fn local_date(seconds: libc::time_t) -> String {
 }
 
 fn health_rows(report: Report) -> Vec<String> {
-	let entries = report.entries;
+	let count = report.entries;
+	let noun = if count == 1 { "entry" } else { "entries" };
+	let total = format!("{count} {noun}");
 	if report.is_clean() {
 		return vec![format!(
-			"{entries} entries. No reused, weak, stale or empty passwords."
+			"{total}. No reused, weak, stale or empty passwords."
 		)];
 	}
-	let mut rows = vec![format!("{entries} entries")];
+	let mut rows = vec![total];
 	for (index, group) in report.reused.into_iter().enumerate() {
 		rows.push(format!("Reused password {}", index + 1));
 		rows.extend(group);
@@ -248,7 +250,73 @@ fn health_rows(report: Report) -> Vec<String> {
 		rows.push("No password".into());
 		rows.extend(report.empty);
 	}
+	if !report.bitcoin.is_empty() {
+		rows.push("Bitcoin backups".into());
+		rows.extend(
+			report
+				.bitcoin
+				.into_iter()
+				.map(|issue| format!("{}: {}", issue.name, issue.problem)),
+		);
+	}
 	rows
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_bitcoinCheck(
+	mut env: JNIEnv,
+	_this: JObject,
+	handle: jlong,
+	id: jint,
+) -> jni::sys::jobject {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let Some(check) = with(handle, |v| v.bitcoin_check(field_id(id)?))? else {
+			return Ok(std::ptr::null_mut());
+		};
+		let (message, problem) = match check {
+			BackupCheck::Valid(text) => (text, false),
+			BackupCheck::Problem(text) => (text, true),
+		};
+		let text = env.new_string(message).map_err(jni_error)?;
+		Ok(env
+			.new_object(
+				"com/keptino/app/BackupCheck",
+				"(Ljava/lang/String;Z)V",
+				&[JValue::Object(&text), JValue::Bool(problem.into())],
+			)
+			.map_err(jni_error)?
+			.into_raw())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_bitcoinWord(
+	mut env: JNIEnv,
+	_this: JObject,
+	prefix: JByteArray,
+) -> jint {
+	guard(&mut env, -1, |env| {
+		let prefix = bytes(env, &prefix)?;
+		Ok(std::str::from_utf8(&prefix)
+			.ok()
+			.and_then(libkeptino::bitcoin::identify_word)
+			.and_then(libkeptino::bitcoin::word_index)
+			.map_or(-1, |index| index as jint))
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_bitcoinWordBytes(
+	mut env: JNIEnv,
+	_this: JObject,
+	index: jint,
+) -> jbyteArray {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let word = libkeptino::bitcoin::words_with_prefix("")
+			.get(index as usize)
+			.ok_or(Error::Invalid("invalid BIP39 word index"))?;
+		byte_array(env, word.as_bytes())
+	})
 }
 
 #[unsafe(no_mangle)]

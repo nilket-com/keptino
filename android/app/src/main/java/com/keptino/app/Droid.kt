@@ -14,6 +14,8 @@ interface SecurityKeyIo {
 
 class DifferentVault(message: String) : RuntimeException(message)
 
+data class BackupCheck(val message: String, val problem: Boolean)
+
 object Core {
     init { System.loadLibrary("droid") }
     @JvmStatic external fun signR2(put: Boolean, account: String, bucket: String, name: String,
@@ -43,6 +45,9 @@ object Core {
     @JvmStatic external fun generatePreview(h: Long, kind: Int, count: Int, classes: Int): Int
     @JvmStatic external fun readPreview(h: Long): ByteArray
     @JvmStatic external fun finishPreview(h: Long, apply: Boolean)
+    @JvmStatic external fun bitcoinWord(prefix: ByteArray): Int
+    @JvmStatic external fun bitcoinWordBytes(index: Int): ByteArray
+    @JvmStatic external fun bitcoinCheck(h: Long, field: Int): BackupCheck?
     @JvmStatic external fun healthReport(h: Long): Array<String>
     @JvmStatic external fun query(h: Long, q: String): Boolean
     @JvmStatic external fun next(h: Long): Boolean

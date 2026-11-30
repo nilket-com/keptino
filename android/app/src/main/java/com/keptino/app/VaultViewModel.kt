@@ -76,7 +76,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var query by mutableStateOf("")
     var selectedTag by mutableStateOf<String?>(null)
     var weakOnly by mutableStateOf(false)
-    var fields by mutableStateOf(List(9) { "" }); private set
+    var fields by mutableStateOf(List(13) { "" }); private set
+    val isBitcoin get() = fields[9] == "bitcoin"
     var revealed by mutableStateOf(setOf<Int>()); private set
     var dirty by mutableStateOf(false); private set
     var healthRows by mutableStateOf<Array<String>?>(null); private set
@@ -309,7 +310,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private fun refresh() {
         currentEntryName = read(1)
         revealed = emptySet()
-        fields = (1..9).map { if (it in listOf(3, 4, 5)) "" else read(it) }
+        fields = (1..13).map { if (it in 3..5 || it == 11) "" else read(it) }
     }
     private fun read(id: Int): String { val bytes = Core.getField(handle, id); return try { String(bytes, Charsets.UTF_8) } finally { bytes.fill(0) } }
     private fun action(block: () -> Unit) {
@@ -322,8 +323,9 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         editing = false
         inEntry = true
     }
-    fun newEntry() = action {
+    fun newEntry(bitcoin: Boolean = false) = action {
         Core.clear(handle)
+        if (bitcoin) Core.setField(handle, 10, "bitcoin".toByteArray())
         refresh()
         editing = false
         inEntry = true
@@ -346,14 +348,17 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun closeHealth() { healthRows = null }
     fun edit(id: Int, text: String) = action {
+        if (isBitcoin) require(id in listOf(1, 7, 12, 13))
         val bytes = text.toByteArray(); try { Core.setField(handle, id, bytes) } finally { bytes.fill(0) }
         fields = fields.toMutableList().also { it[id - 1] = text }; editing = true; dirty = true
+        status = "Unset edits"
     }
     fun replaceSecret(id: Int, bytes: ByteArray) {
         try {
             action {
-                require(id == 3 || id == 4)
+                require(id == 3 || id == 4 || (isBitcoin && (id == 5 || id == 11)))
                 Core.setField(handle, id, bytes)
+                status = "Unset edits"
                 revealed = revealed - id
                 fields = fields.toMutableList().also { it[id - 1] = "" }
                 editing = true
@@ -373,6 +378,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (handle == 0L) return
         Core.finishPreview(handle, use)
         if (use) {
+            status = "Unset edits"
             editing = true
             dirty = true
             if (3 in revealed) fields = fields.toMutableList().also { it[2] = read(3) }
@@ -386,17 +392,44 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         refresh()
         status = "Entry '$confirmedName' deleted. Save to persist changes."
     }
+    val canConvertEntry get() = unlocked && !busy && inEntry && currentEntryName.isNotEmpty() &&
+        fields[0] == currentEntryName && (fields[9].isEmpty() || isBitcoin)
+
+    fun convertEntry() = action {
+        check(canConvertEntry) { "Open the stored entry under its own name to convert it." }
+        Core.setField(handle, 10, if (isBitcoin) byteArrayOf() else "bitcoin".toByteArray())
+        refresh()
+        editing = true
+        dirty = true
+        status = "Unset edits"
+    }
+
+    fun backupCheck(id: Int) = Core.bitcoinCheck(handle, id)
+
+    fun backupBytes(id: Int): ByteArray {
+        check(unlocked && !busy && isBitcoin && (id in 3..5 || id == 11))
+        return Core.getField(handle, id)
+    }
+
     fun reveal(id: Int) = action {
+        if (isBitcoin) return@action
         if (id in revealed) { revealed = revealed - id; fields = fields.toMutableList().also { it[id - 1] = "" } }
         else { fields = fields.toMutableList().also { it[id - 1] = read(id) }; revealed = revealed + id }
     }
     fun revert() = action {
-        if (currentEntryName.isEmpty()) Core.clear(handle) else Core.query(handle, currentEntryName)
+        if (currentEntryName.isEmpty()) {
+            val keepKind = isBitcoin
+            Core.clear(handle)
+            if (keepKind) Core.setField(handle, 10, "bitcoin".toByteArray())
+        } else Core.query(handle, currentEntryName)
         editing = false; dirty = pendingNames.isNotEmpty(); refresh(); status = "Working entry edits discarded"
     }
-    fun secret(id: Int): String = if (unlocked && !busy) read(id) else ""
+    fun secret(id: Int): String = if (unlocked && !busy && !isBitcoin && id in 2..4) read(id) else ""
     fun commit() = action {
-        if (Core.commit(handle) == 0) { status = "Enter an entry name"; return@action }
+        when (Core.commit(handle)) {
+            0 -> { status = "Enter an entry name"; return@action }
+            3 -> { status = "That name belongs to another entry kind. Choose a different name."; return@action }
+        }
         pendingNames = pendingNames + fields[0]
         editing = false
         dirty = true
@@ -545,7 +578,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
         heldFile = null; slots = null; recordedStrength = null; confirmEmptyBucket = false; adoptName = null
-        handle = 0; unlocked = false; fields = List(9) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
+        handle = 0; unlocked = false; fields = List(13) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"
     }
     override fun onCleared() {

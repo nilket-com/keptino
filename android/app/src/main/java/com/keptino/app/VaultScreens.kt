@@ -85,6 +85,7 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             Box {
                 ActionIcon(R.drawable.action_more, "Vault actions", !vm.busy) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("New Bitcoin backup") }, onClick = { menu = false; vm.newEntry(bitcoin = true) })
                     listOf("Health" to vm::showHealth, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Settings" to settings).forEach { (name, action) ->
                         DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; action() })
                     }
@@ -126,7 +127,7 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             }
             Box(Modifier.align(Alignment.BottomEnd).padding(16.dp).background(N.raised, MaterialTheme.shapes.medium)
                 .border(1.dp, N.cyan, MaterialTheme.shapes.medium)) {
-                ActionIcon(R.drawable.action_plus, "New entry", !vm.busy, click = vm::newEntry)
+                ActionIcon(R.drawable.action_plus, "New entry", !vm.busy, click = { vm.newEntry() })
             }
         }
         Column(Modifier.fillMaxWidth().background(N.bar).padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -140,6 +141,8 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
 internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> Unit) {
     var generator by remember { mutableStateOf(false) }
     var replace by remember { mutableIntStateOf(0) }
+    var kinds by remember { mutableStateOf(false) }
+    var converting by remember { mutableStateOf(false) }
     val replacement = remember(replace) { SecretDraft(true) }
     DisposableEffect(replacement) { onDispose { replacement.clear() } }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
@@ -150,11 +153,18 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             ActionIcon(R.drawable.action_back, "Back to vault", click = vm::leaveEntry)
             Text(vm.fields[0].ifBlank { "New entry" }, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (vm.canConvertEntry) Box {
+                ActionIcon(R.drawable.action_more, "Entry actions") { kinds = true }
+                DropdownMenu(expanded = kinds, onDismissRequest = { kinds = false }) {
+                    DropdownMenuItem(text = { Text(if (vm.isBitcoin) "Convert to login" else "Convert to Bitcoin backup") },
+                        onClick = { kinds = false; converting = true })
+                }
+            }
             if (vm.deletableName != null) ActionIcon(R.drawable.action_delete, "Delete entry", tint = N.rose, click = delete)
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for ((id, label) in listOf(1 to "Name", 2 to "Username", 3 to "Password", 4 to "PIN", 6 to "URL", 7 to "Tags", 5 to "Note")) {
+            if (vm.isBitcoin) BitcoinFields(vm) else for ((id, label) in listOf(1 to "Name", 2 to "Username", 3 to "Password", 4 to "PIN", 6 to "URL", 7 to "Tags", 5 to "Note")) {
                 val secret = id in 3..5
                 val visible = !secret || id in vm.revealed
                 OutlinedTextField(value = if (visible) vm.fields[id - 1] else if (id == 5) "Hidden" else "••••••••", onValueChange = { vm.edit(id, it) },
@@ -184,11 +194,17 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
         }
         Row(Modifier.fillMaxWidth().background(N.bar).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Readout(if (vm.editing) "Unset edits" else vm.status, Modifier.weight(1f), if (vm.editing) N.amber else N.sky)
+            Readout(vm.status, Modifier.weight(1f), if (vm.editing) N.amber else N.sky)
             OutlinedButton(onClick = vm::revert, enabled = vm.editing, shape = MaterialTheme.shapes.small) { Text("Revert") }
             Primary("Set entry", Modifier.widthIn(min = 88.dp), vm.fields[0].isNotEmpty(), vm::commit)
         }
     }
+    if (converting && vm.canConvertEntry) AlertDialog(onDismissRequest = { converting = false },
+        title = { Text(if (vm.isBitcoin) "Convert to login?" else "Convert to Bitcoin backup?") },
+        text = { Text(if (vm.isBitcoin) "The recovery phrase and BIP39 passphrase will appear as a login password and PIN, with copy actions."
+            else "The password becomes the recovery phrase and the PIN becomes its BIP39 passphrase. Anyone who opens this vault can read both.") },
+        confirmButton = { TextButton(onClick = { converting = false; vm.convertEntry() }) { Text("Convert") } },
+        dismissButton = { TextButton(onClick = { converting = false }) { Text("Cancel") } })
     if (replace != 0) {
         KeypadDialog(if (replace == 3) "Replace password" else "Replace PIN", replacement, replace == 4,
             close = { replace = 0 }, accept = {
