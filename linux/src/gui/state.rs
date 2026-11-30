@@ -280,6 +280,9 @@ struct UnlockedState {
 	/// Set entry was pressed once on a Bitcoin entry with a new BIP39
 	/// passphrase; the next press stores it beside the recovery phrase.
 	confirm_passphrase: bool,
+	/// Set entry was pressed once on a new or renamed entry whose name is
+	/// another stored entry's; the next press replaces that entry.
+	confirm_replace: bool,
 	last_copy_time: Option<Instant>,
 	last_interaction_time: Option<Instant>,
 	note: text_editor::Content,
@@ -334,6 +337,7 @@ impl UnlockedState {
 			is_descriptor_visible: false,
 			word_prefix: Zeroizing::new(String::new()),
 			confirm_passphrase: false,
+			confirm_replace: false,
 			last_copy_time: None,
 			last_interaction_time: Some(Instant::now()),
 			note: text_editor::Content::new(),
@@ -737,23 +741,34 @@ impl UnlockedState {
 				}
 				let entry = &self.password_entry;
 				let bitcoin = entry.is_bitcoin();
-				// A BIP39 passphrase beside its recovery phrase is asked once.
 				let old = db.get_password_entry_by_name(&name);
+				// The entry on screen is the stored one, opened and set again.
+				let is_opened = self.opened.as_deref() == Some(name.as_str());
 				// A new or renamed entry never merges into a stored entry of
 				// the other kind: a login must not overwrite a recovery
 				// phrase. The opened entry converts on purpose with the pills.
-				if old.as_ref().is_some_and(|old| old.is_bitcoin() != bitcoin)
-					&& self.opened.as_deref() != Some(name.as_str())
-				{
+				if old.as_ref().is_some_and(|old| old.is_bitcoin() != bitcoin) && !is_opened {
 					self.status = format!(
 						"'{name}' is already a {} entry. Choose another name, or open it to convert it.",
 						if bitcoin { "login" } else { "Bitcoin" }
 					);
 					return Some(Task::none());
 				}
-				let had_passphrase = old
-					.as_ref()
-					.is_some_and(|old| old.is_bitcoin() && !old.get_pin().is_empty());
+				// A new or renamed entry never replaces another entry of the
+				// same name without a second press (ADR 0059).
+				if old.is_some() && !is_opened && !self.confirm_replace {
+					self.confirm_replace = true;
+					self.status = format!(
+						"Replace the stored entry '{name}'? Press Set entry again to replace it."
+					);
+					return Some(Task::none());
+				}
+				// A BIP39 passphrase beside its recovery phrase is asked once,
+				// unless this very entry already stored one.
+				let had_passphrase = is_opened
+					&& old
+						.as_ref()
+						.is_some_and(|old| old.is_bitcoin() && !old.get_pin().is_empty());
 				if bitcoin
 					&& !entry.get_pin().is_empty()
 					&& !had_passphrase
@@ -764,6 +779,7 @@ impl UnlockedState {
 					return Some(Task::none());
 				}
 				self.confirm_passphrase = false;
+				self.confirm_replace = false;
 				let note = entry.get_note();
 				let (mut stored, is_new) = match old {
 					Some(old) => (old, false),
@@ -1334,6 +1350,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		status,
 		confirm_delete,
 		confirm_passphrase,
+		confirm_replace,
 		is_descriptor_visible,
 		draft,
 		..
@@ -1352,6 +1369,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			}
 			if !matches!(message, Message::PasswordEntrySet) {
 				*confirm_passphrase = false;
+				*confirm_replace = false;
 			}
 		}
 	}
@@ -3438,5 +3456,103 @@ mod tests {
 			let position = pad.layout().iter().position(|&b| b == byte).unwrap();
 			let _ = update(app, Message::KeypadPress(position as u8));
 		}
+	}
+
+	#[test]
+	fn a_new_entry_asks_before_replacing_one_of_the_same_name() {
+		let mut app = unlocked();
+		// A new login named like the stored one: the first Set asks.
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("example".into()));
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new("replacement".into())),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_replace);
+		assert!(
+			state(&app)
+				.status
+				.starts_with("Replace the stored entry 'example'?")
+		);
+		assert_eq!(stored(&app, "example").get_password().as_str(), "secret");
+		// Any other action cancels; the next Set asks again.
+		let _ = update(&mut app, Message::PasswordEntryUrlInput("x".into()));
+		assert!(!state(&app).confirm_replace);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_replace);
+		assert_eq!(stored(&app, "example").get_password().as_str(), "secret");
+		// The second press replaces it.
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(!state(&app).confirm_replace);
+		assert_eq!(
+			stored(&app, "example").get_password().as_str(),
+			"replacement"
+		);
+		// The opened entry, set again, is not asked about.
+		let _ = update(&mut app, Message::PasswordEntryUrlInput("y".into()));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(!state(&app).confirm_replace);
+		assert_eq!(stored(&app, "example").get_url(), "y");
+	}
+
+	#[test]
+	fn an_entry_renamed_onto_another_asks_and_a_free_name_does_not() {
+		let mut app = unlocked();
+		let mut other = PasswordEntry::new();
+		other.set_name("other");
+		other.set_password("other-secret");
+		if let AppState::Unlocked(state) = &mut app {
+			state.vault.database.set_password_entry(other);
+		}
+		// "example" is open; renamed to a free name it is copied at once.
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryNameInput("example 2".into()),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(!state(&app).confirm_replace);
+		assert_eq!(stored(&app, "example 2").get_password().as_str(), "secret");
+		// Renamed onto "other": asked first.
+		let _ = update(&mut app, Message::PasswordEntryNameInput("other".into()));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_replace);
+		assert_eq!(
+			stored(&app, "other").get_password().as_str(),
+			"other-secret"
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(stored(&app, "other").get_password().as_str(), "secret");
+	}
+
+	#[test]
+	fn a_new_backup_replacing_one_asks_both_questions_in_turn() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::TogglePinVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPinInput(Zeroizing::new("first".into())),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(stored(&app, "cold").get_pin().as_str(), "first");
+		// A new backup under the same name, with its own BIP39 passphrase:
+		// replace first, then the passphrase, then it is stored.
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::TogglePinVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPinInput(Zeroizing::new("second".into())),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_replace && !state(&app).confirm_passphrase);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).confirm_passphrase);
+		assert_eq!(stored(&app, "cold").get_pin().as_str(), "first");
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(stored(&app, "cold").get_pin().as_str(), "second");
+		assert!(!state(&app).confirm_replace && !state(&app).confirm_passphrase);
 	}
 }
