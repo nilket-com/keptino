@@ -288,6 +288,9 @@ struct UnlockedState {
 	/// Set entry was pressed once on a new or renamed entry whose name is
 	/// another stored entry's; the next press replaces that entry.
 	confirm_replace: bool,
+	/// Close was asked for once while something was unsaved; the next close
+	/// discards it (ADR 0063).
+	confirm_close: bool,
 	last_copy_time: Option<Instant>,
 	last_interaction_time: Option<Instant>,
 	note: text_editor::Content,
@@ -343,6 +346,7 @@ impl UnlockedState {
 			word_prefix: Zeroizing::new(String::new()),
 			confirm_passphrase: false,
 			confirm_replace: false,
+			confirm_close: false,
 			last_copy_time: None,
 			last_interaction_time: Some(Instant::now()),
 			note: text_editor::Content::new(),
@@ -971,6 +975,9 @@ pub fn run() -> Result {
 			Subscription::batch(vec![
 				keyboard_subscription(app_state),
 				tick_subscription(app_state),
+				// The desktop's close (Alt+F4, the compositor's close) asks
+				// the app first, as the title bar's close does (ADR 0063).
+				window::close_requests().map(|_| Message::CloseWindow),
 			])
 		})
 		.theme(components::theme())
@@ -980,6 +987,7 @@ pub fn run() -> Result {
 			position: window::Position::Centered,
 			decorations: false,
 			transparent: false,
+			exit_on_close_request: false,
 			platform_specific: window::settings::PlatformSpecific {
 				application_id: "keptino".into(),
 				..Default::default()
@@ -1356,6 +1364,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		confirm_delete,
 		confirm_passphrase,
 		confirm_replace,
+		confirm_close,
 		is_descriptor_visible,
 		draft,
 		..
@@ -1375,6 +1384,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			if !matches!(message, Message::PasswordEntrySet) {
 				*confirm_passphrase = false;
 				*confirm_replace = false;
+			}
+			if !matches!(message, Message::CloseWindow) {
+				*confirm_close = false;
 			}
 		}
 	}
@@ -1426,6 +1438,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		generator_open,
 		preview,
 		word_prefix,
+		confirm_close,
 		..
 	} = &mut **state;
 	let db = &vault.database;
@@ -1847,6 +1860,24 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			*status = msg;
 		}
 		Message::CloseWindow => {
+			// Closing drops what is not saved, so it is asked once first
+			// (ADR 0063); a second close discards it.
+			let pending = if *saving {
+				Some("A save is still running.")
+			} else if *unsaved {
+				Some("The vault has unsaved changes.")
+			} else if *draft {
+				Some("The open entry has edits that are not set.")
+			} else {
+				None
+			};
+			if let Some(what) = pending
+				&& !*confirm_close
+			{
+				*confirm_close = true;
+				*status = format!("{what} Close again to discard them, or Save first.");
+				return Task::none();
+			}
 			return window::latest().and_then(window::close);
 		}
 		Message::DragWindow => {
@@ -3758,5 +3789,50 @@ mod tests {
 		let keys = state(&app).keys.as_deref().unwrap();
 		assert_eq!(keys.new_password.as_str(), "N3w pass!");
 		assert_eq!(keys.new_confirm.as_str(), "N3w pass!");
+	}
+
+	#[test]
+	fn closing_with_unsaved_changes_asks_first() {
+		let mut app = unlocked();
+		// A clean vault closes at once.
+		assert!(update(&mut app, Message::CloseWindow).units() > 0);
+		// Unset edits: the first close only asks.
+		let _ = update(&mut app, Message::PasswordEntryUrlInput("x".into()));
+		assert_eq!(update(&mut app, Message::CloseWindow).units(), 0);
+		assert!(state(&app).confirm_close);
+		assert!(
+			state(&app)
+				.status
+				.starts_with("The open entry has edits that are not set.")
+		);
+		// Any other action cancels; the next close asks again.
+		let _ = update(&mut app, Message::PasswordEntryUrlInput("y".into()));
+		assert!(!state(&app).confirm_close);
+		assert_eq!(update(&mut app, Message::CloseWindow).units(), 0);
+		// The second close in a row closes.
+		assert!(update(&mut app, Message::CloseWindow).units() > 0);
+		// Set but not saved, and a save in flight, ask too.
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(state(&app).unsaved);
+		assert_eq!(update(&mut app, Message::CloseWindow).units(), 0);
+		assert!(
+			state(&app)
+				.status
+				.starts_with("The vault has unsaved changes.")
+		);
+		if let AppState::Unlocked(state) = &mut app {
+			state.unsaved = false;
+			state.saving = true;
+		}
+		let _ = update(&mut app, Message::PasswordEntryUrlInput("z".into()));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		if let AppState::Unlocked(state) = &mut app {
+			state.unsaved = false;
+		}
+		assert_eq!(update(&mut app, Message::CloseWindow).units(), 0);
+		assert!(state(&app).status.starts_with("A save is still running."));
+		// Locked, there is nothing to lose.
+		let mut locked = new();
+		assert!(update(&mut locked, Message::CloseWindow).units() > 0);
 	}
 }
