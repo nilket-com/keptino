@@ -232,3 +232,23 @@ Superseding the open priorities above with what shipped on `main` across ADRs 00
 2. **Physical Android hardware FIDO2 verification** (live USB HID and NFC key enrollment on a physical phone).
 3. **Published signed releases** (creating and publishing `allowed_signers` and signed release artifacts using ADR 0031's `--sign` workflow).
 4. **Optional vault-worker split on Linux** if a strict seccomp allowlist (beyond ADR 0028's deny filter) is ever desired.
+
+## Security and feature update, 2026-11-30 (post-ADR 0063)
+
+Superseding the `Still open` list above with what shipped on `main` across ADRs 0037 through 0063 (`1fb19c5`):
+
+| Item | State |
+| --- | --- |
+| Pure-Rust shared core (ADR 0037, ADR 0038, ADR 0039, ADR 0045) | `common/libkeptino` moved to `libkeptino/`; the C `lz4`/`lz4-sys` library was replaced with an in-tree `#![forbid(unsafe_code)]` LZ4 frame codec (`libkeptino/src/lz4frame.rs`; the writer stores uncompressed blocks) and the `lz4` test dependency dropped (ADR 0045); `blake3` builds with `pure` (no C or assembly). |
+| Verified password before rekey and configurable protection strength (ADR 0041, ADR 0042, ADR 0043) | On Linux, constant-time password verification runs against the open master key before Protect, Remove, strength change, or master-password change, except when removing all remaining FIDO2 slots with no answering key (which falls back to two matching entries of the current password; `linux/src/storage/keys.rs`); on Android, `KeyContext::rederive` and `KeyContext::prepare` authenticate by reopening the saved file. Users can choose Argon2id protection strength at Create or in Linux **Password and keys** (up to 64 GiB) and Android **Vault actions → Protection strength** (memory-checked). |
+| External audit guide and signed `v0.3.0` release (ADR 0046, ADR 0047, ADR 0048, ADR 0049) | Added `doc/audit-guide.md`; shipped the first signed release (`v0.3.0`): reproducible Linux `.deb` (fixing `rust-src` path remapping in `linux/build-deb.sh`) with TPM-backed SSH-signed `SHA256SUMS`, plus separately signed and verified Android APK (`doc/releasing.md` leaves Android build reproducibility unestablished and documents Linux TPM signing and Android APK path checks). |
+| Safe Linux HID polling (ADR 0050) | Replaced raw `libc::poll` in `linux/src/fido.rs` with `rustix::event::poll` borrowing the `hidraw` file descriptor. |
+| Randomized keypads (ADR 0052, ADR 0053) | Opt-in pointer/touch-driven `randomized keypad` on both heads: Android bypasses the `system keyboard` (mutable byte buffers into JNI, `filterTouchesWhenObscured`, `clearAndSetSemantics`); Linux uses an iced `canvas` keypad shuffled with the OS random source into `Zeroizing<Vec<u8>>`. |
+| Offline Bitcoin wallet backups (ADR 0054, ADR 0055, ADR 0056) | Pure-Rust `#![forbid(unsafe_code)]` `libkeptino/src/bitcoin.rs` sealing `recovery phrase`, `BIP39 passphrase`, `Wallet notes`, and `Descriptor` in `SECRET_FIELDS`; `sha256_one_block` wipes intermediate 64-byte block and 8-word state buffers via `Zeroizing` and `sha2::compress256`; offline BIP39 and BIP380 checks appear only once a secret is revealed; no clipboard export (`NoCopy` on Linux for `recovery phrase`, `BIP39 passphrase`, and `Descriptor`; non-selectable `CharArray` `TextView` on Android); BIP39 word picker with `randomized keypad`; cross-kind overwrite protection. |
+| Overwrite confirmation, master-password change, and Linux close guard (ADR 0059, ADR 0060, ADR 0061, ADR 0062, ADR 0063) | Two-press same-kind overwrite confirmation on both heads; verified master-password change saving immediately under a fresh salt while preserving FIDO2 slots and cross-device rotation interop; and a two-press Linux window close guard (`exit_on_close_request: false`) when a save is running, changes are unsaved, or a draft is open. |
+
+### Still open (as of ADR 0063)
+
+1. **Independent third-party security review** of the vault format, key composition, and parsers (still the single largest assurance gap versus KeePassXC; auditor entry point in `doc/audit-guide.md`).
+2. **Physical Android hardware FIDO2 verification** (live USB-C HID and NFC `IsoDep` key enrollment on a physical phone, scheduled ahead of `v0.4.0`).
+3. **Optional vault-worker split on Linux** if a strict seccomp allowlist (beyond ADR 0028's deny filter) is ever desired.

@@ -90,10 +90,11 @@ Both heads read and write the same `.keptino` format through `libkeptino`:
   signals), and a conditional, state-independent clipboard wipe that clears
   only what Keptino copied.
 - **Randomized keypad**: on-request pointer-driven `randomized keypad` icon
-  beside every secret field (unlock, create, keys, login password/PIN, and
-  Bitcoin recovery phrase / BIP39 passphrase / word picker), shuffling keys
-  with the OS random source and collecting bytes in a wiping buffer without
-  touching the physical keyboard.
+  beside password, PIN, and recovery fields (unlock, create, keys, login
+  password/PIN, and Bitcoin `recovery phrase` / `BIP39 passphrase` / word
+  picker; `Descriptor` and `Wallet notes` use normal text input), shuffling
+  keys with the OS random source and collecting bytes in a wiping buffer
+  without touching the physical keyboard until **Done** hands them to the field.
 - **Vault hygiene and local recovery**: configurable password and EFF
   passphrase generator with whole-bit strength readout, offline password health
   report, two-press confirmed deletion, and atomic local saves keeping three
@@ -149,15 +150,16 @@ signing, and no blockchain network queries):
   (8 hex digits), `Derivation path`, `Tags`, and `Wallet notes`.
 - **Offline validation**: checks BIP39 English words and SHA-256 checksum
   (wiping intermediate buffers in `libkeptino/src/bitcoin.rs`), BIP380
-  descriptor checksums, private-key detection (`xprv`, `tprv`, WIF) inside
-  descriptors, and fingerprint/path shape; a secret's check appears only once
-  that secret is revealed, and issues are summarized in the offline **Health**
-  report without any secret text.
+  descriptor checksums, warnings for recognized private-key patterns (`xprv`,
+  `tprv`, WIF) inside descriptors, and fingerprint/path shape. A secret's check
+  appears only once that secret is revealed, issues are summarized in the
+  offline **Health** report without any secret text, and a passing checksum or
+  shape check cannot establish wallet ownership or recoverability.
 - **No clipboard export & word picker**: neither head offers clipboard copy
   for a `recovery phrase`, `BIP39 passphrase`, or `Descriptor` (Linux wraps
-  the fields to block `Ctrl+C`/`Ctrl+X`; Android renders revealed phrases in
-  a non-selectable `TextView`). Both heads offer a BIP39 English word picker
-  with a `randomized keypad`.
+  those three fields to block `Ctrl+C`/`Ctrl+X`; Android renders revealed
+  phrases in a non-selectable `TextView`). Both heads offer a BIP39 English
+  word picker with a `randomized keypad`.
 - **Cross-kind protection**: saving a new or renamed entry refuses to
   overwrite an existing entry of the other kind; an opened entry can be
   converted explicitly between login and Bitcoin backup.
@@ -168,8 +170,9 @@ signing, and no blockchain network queries):
   `Descriptor`, `Fingerprint`, and `Derivation path` on the new copy if it
   saves under a new name (the original entry stays until deleted, and the new
   copy keeps the `recovery phrase`, `BIP39 passphrase`, and notes in the sealed
-  slots and can be converted back on an updated device, though multisig
-  backups need their descriptor).
+  slots and can be converted back on an updated device; converting the copy
+  cannot restore the missing metadata — retrieve it from the original entry or
+  a known-good backup, especially for multisig descriptors).
 
 ## Cloud sync
 

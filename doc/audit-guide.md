@@ -86,13 +86,16 @@ succeeds):
   exactly. Saves advance a monotonic `revision` checked against the device's
   trusted last-seen revision floor. S3-compatible sync uses `If-Match` /
   `If-None-Match` preconditions; Backblaze B2 uses a pre-upload check.
-- **Password verification before rekey** (ADR 0041, ADR 0042, ADR 0043):
+- **Password verification before rekey** (ADR 0041–0043, ADR 0061–0062):
   - Linux (`Database::is_master_key`, `persistence::verify_password`,
     `storage/keys.rs`): constant-time check against the open master key before
-    Protect, Remove, or strength change; double-entry confirmation only when
-    removing the last lost key with no answering key.
-  - Android (`KeyContext::change_strength`, `KeyContext::prepare`):
-    `change_strength` asks for a fresh FIDO2 assertion on a protected vault,
+    Protect, Remove, strength change, or master-password change; double-entry
+    fallback for the *current* password only when removing the last lost key
+    with no answering key (master-password change also confirms the *new*
+    password twice).
+  - Android (`KeyContext::rederive`, `KeyContext::prepare`): `rederive` handles
+    both protection-strength and master-password changes (`Rekey::Strength`,
+    `Rekey::Password`), asks for a fresh FIDO2 assertion on a protected vault,
     reopens the last saved file, and rekeys under a fresh salt while preserving
     key slots and the roaming secret. `KeyContext::prepare` reopens using the
     in-session roaming secret, then runs the requested key-slot ceremony.
@@ -101,10 +104,11 @@ succeeds):
   `recovery phrase` (`3`), `BIP39 passphrase` (`4`), `Wallet notes` (`5`), and
   `Descriptor` (`11`) are sealed in `SECRET_FIELDS`; `check_phrase` hashes
   entropy via `sha256_one_block` in `Zeroizing` 64-byte block and 8-word state
-  buffers (avoiding `sha2`'s unwiped hasher block); Linux wraps Bitcoin secret
-  inputs in `NoCopy` (`ReadOnly` clipboard) and Android reveals bounded
-  phrases from a zeroed `CharArray` in a non-selectable, accessibility-excluded
-  `TextView`.
+  buffers (avoiding `sha2`'s unwiped hasher block); Linux wraps `recovery
+  phrase`, `BIP39 passphrase`, and `Descriptor` inputs in `NoCopy` (`ReadOnly`
+  clipboard; `Wallet notes` remains an unwrapped text editor) and Android
+  reveals bounded phrases from a `CharArray` (wiped on disposal) in a
+  non-selectable, accessibility-excluded `TextView`.
 
 ## 5. Process and memory isolation
 
