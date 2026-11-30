@@ -1777,6 +1777,18 @@ pub(crate) mod tests {
 	/// would save it: the slots are meta entries, the key takes the roaming
 	/// secret.
 	fn slotted_vault(roaming: &[u8; 32], hmac_secrets: &[[u8; 32]]) -> (Vec<u8>, HeapKey) {
+		slotted_vault_at(roaming, hmac_secrets, SLOTTED_SAVED_AT)
+	}
+
+	/// A save time well past any test run, so every copy made with it carries
+	/// the same timestamp: a save never stamps a time below the stored one.
+	const SLOTTED_SAVED_AT: u64 = 4_000_000_000;
+
+	fn slotted_vault_at(
+		roaming: &[u8; 32],
+		hmac_secrets: &[[u8; 32]],
+		saved_at: u64,
+	) -> (Vec<u8>, HeapKey) {
 		use crate::roaming::{KeySlot, UvMode};
 		let salt = [5u8; crypto::SALT_SIZE];
 		let key = test_roaming_key(&salt, roaming);
@@ -1792,6 +1804,8 @@ pub(crate) mod tests {
 			.unwrap();
 			db.set_meta_entry(MetaEntry::new(&KeySlot::entry_name(index), &slot.encode()));
 		}
+		// The save stamps one second past this, whatever the clock says.
+		db.set_meta_entry(MetaEntry::new("modified_ts", &(saved_at - 1).to_string()));
 		let file = db.encode(false, KdfParams::DEBUG).unwrap();
 		(file, test_roaming_key(&salt, roaming))
 	}
@@ -1827,9 +1841,9 @@ pub(crate) mod tests {
 				None => Derived::Unavailable,
 			}
 		};
-		// Local (one slot) is preferred by timestamp order? Both were made in
-		// the same second; local wins a tie. It has no slot for B, so the
-		// remote copy opens and uploads are paused.
+		// Both copies carry the same pinned save time, so local wins the tie
+		// whatever the clock does between the two saves. It has no slot for
+		// B, so the remote copy opens and uploads are paused.
 		let opened = unlock(
 			"example",
 			Some(parse(&one_slot)),
