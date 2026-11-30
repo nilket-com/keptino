@@ -226,6 +226,14 @@ settings.
    Removing slots requires the master password and each key you keep. Losing
    every enrolled key while locked prevents recovery with the password alone.
 
+To change the master password, save or discard entry changes first. Choose
+**Vault actions → Change master password**. Enter the current password and the
+new one twice. **Save password change** asks for device authentication and,
+on a protected vault, a fresh assertion from an enrolled security key. It saves
+locally and then syncs. The recorded strength and enrolled keys carry over.
+Use the new password on other devices. Earlier copies, including local
+generations and bucket versions, still open with their original password.
+
 A rekey changes the vault salt. On another device, **Adopt bucket copy**
 checks the downloaded vault and preserves the previous local bytes as
 `<name>.keptino.1`. After an offline rekey, uploads stay paused until the

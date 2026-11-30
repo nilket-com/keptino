@@ -335,6 +335,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
         }
     }
     Surface(Modifier.fillMaxSize()) {
+        if (vm.changingPassword) ChangePasswordDialog(vm, authenticate, securityKey)
         vm.recordedStrength?.let { current ->
             ChangeStrengthDialog(vm, current, authenticate, securityKey)
         }
@@ -492,6 +493,40 @@ internal fun CreateVaultDialog(onDismiss: () -> Unit, onCreate: (String, ByteArr
 }
 
 @Composable
+private fun ChangePasswordDialog(vm: VaultViewModel, authenticate: suspend (Cipher) -> Cipher,
+                                 securityKey: () -> AndroidSecurityKey) {
+    val current = rememberSecretDraft()
+    val replacement = rememberSecretDraft()
+    val confirmation = rememberSecretDraft()
+    val problem = when {
+        current.filled && current.matches(replacement) -> "Choose a different new password."
+        confirmation.filled && !replacement.matches(confirmation) -> "The new passwords do not match."
+        else -> null
+    }
+    AlertDialog(onDismissRequest = vm::closePasswordChange, title = { Text("Change master password") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SecretInput("Current master password", current, enabled = !vm.busy)
+                SecretInput("New master password", replacement, enabled = !vm.busy)
+                SecretInput("Confirm new master password", confirmation, enabled = !vm.busy)
+                Text("This saves the change now. Other devices need the new password. Earlier copies still use their original password.")
+                if (problem != null) Text(problem)
+                if (vm.keyInstruction.isNotEmpty()) Text(vm.keyInstruction)
+                if (vm.status.isNotEmpty()) Text(vm.status)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !vm.busy && current.filled && replacement.filled && confirmation.filled && problem == null,
+                onClick = {
+                    val key = securityKey()
+                    confirmation.clear()
+                    vm.changeProtection(current.take(), authenticate, key, ProtectionChange.Password(replacement.take()))
+                }) { Text("Save password change") }
+        },
+        dismissButton = { TextButton(onClick = { if (vm.busy) vm.cancelKeyOperation() else vm.closePasswordChange() }) { Text("Cancel") } })
+}
+
+@Composable
 internal fun Input(label: String, value: String, change: (String) -> Unit, secret: Boolean = false,
                   enabled: Boolean = true, visible: Boolean = false, toggle: (() -> Unit)? = null) {
     OutlinedTextField(value, change, label = { Text(label) }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth().semantics { isSensitiveData = secret },
@@ -549,7 +584,7 @@ private fun KeysScreen(vm: VaultViewModel, slots: Array<String>, authenticate: s
             }) },
             confirmButton = { TextButton(onClick = {
                 confirming = false
-                vm.changeProtection(password.take(), authenticate, securityKey(), remove = remove, touchOnly = touchOnly)
+                vm.changeProtection(password.take(), authenticate, securityKey(), ProtectionChange.Keys(remove, touchOnly))
             }) { Text("Save key change") } },
             dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } })
         if (vm.busy) {

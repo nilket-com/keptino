@@ -76,6 +76,75 @@ class VaultUiTest {
         }
     }
 
+    @Test fun rotateLinuxPasswordAndRefuseStaleUpload() {
+        val credential = DeviceCredential.fromArguments()
+        assumeTrue("Pass the rotated Linux fixture and mock bucket", args.containsKey("linuxPassword"))
+        val name = args.getString("dbName")!!
+        val current = args.getString("linuxPassword")!!
+        val replacement = args.getString("newPassword")!!
+        val pepper = pepper()
+        val storage = VaultStorage(context)
+        val settings = Settings(pepper, "test-key-id", "test-app-key", args.getString("mockBaseUrl")!!)
+        val client = Backblaze(settings)
+        val original = checkNotNull(client.download(name))
+        val stale = CloudSession(client, name, original, offline = false, initiallyPaused = false)
+        LegacySettings.clear(context)
+        LegacySettings.write(context, settings)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                fun input(label: String, value: String) {
+                    compose.onNodeWithText(label).performScrollTo().performTextReplacement(value)
+                }
+                input("Vault name", name)
+                input("Master password", current)
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                credential.enterPin()
+                compose.waitUntil(90_000) { shown("Opened remote database") }
+                compose.onNodeWithContentDescription("Vault actions").performClick()
+                compose.onNodeWithText("Change master password").performClick()
+                val save = compose.onNodeWithText("Save password change")
+                save.assertIsNotEnabled()
+                input("Current master password", current)
+                input("New master password", current)
+                input("Confirm new master password", current)
+                save.assertIsNotEnabled()
+                input("New master password", replacement)
+                save.assertIsNotEnabled()
+                fun submit(old: String) {
+                    input("Current master password", old)
+                    input("New master password", replacement)
+                    input("Confirm new master password", replacement)
+                    androidx.test.espresso.Espresso.closeSoftKeyboard()
+                    save.assertIsEnabled().performClick()
+                    credential.enterPin()
+                }
+                val before = storage.read(name)
+                submit("incorrect")
+                compose.waitUntil(90_000) { shown("Decryption failure.") }
+                org.junit.Assert.assertArrayEquals(before, storage.read(name))
+                org.junit.Assert.assertArrayEquals(original, client.download(name))
+                submit(current)
+                compose.waitUntil(90_000) { !shown("Save password change") && shown("Saved locally and to Backblaze") }
+            }
+            val successor = checkNotNull(storage.read(name))
+            assertFalse(original.contentEquals(successor))
+            assertFalse(kotlinx.coroutines.runBlocking { stale.upload(original) { true } })
+            assertTrue(stale.paused)
+            org.junit.Assert.assertArrayEquals(successor, client.download(name))
+            fun opens(file: ByteArray, password: String) {
+                val h = Core.open(name, password.toByteArray(), pepper, file, null, PRODUCTION_MEMORY_KIB)
+                try { assertTrue(Core.query(h, "bank")) } finally { Core.close(h) }
+            }
+            opens(original, current)
+            opens(successor, replacement)
+            org.junit.Assert.assertThrows(RuntimeException::class.java) { opens(successor, current) }
+        } finally {
+            pepper.fill(0)
+            LegacySettings.clear(context)
+        }
+    }
+
     @Test fun healthReportUsesSetEntriesAndClosesOnLock() {
         val credential = DeviceCredential.fromArguments()
         val name = "health-" + java.util.UUID.randomUUID()

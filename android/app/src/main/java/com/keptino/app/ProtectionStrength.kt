@@ -123,7 +123,7 @@ internal fun ChangeStrengthDialog(vm: VaultViewModel, current: IntArray,
             val cost = fields.selection
             TextButton(enabled = !vm.busy && master.filled && fields.problem == null &&
                 (cost.mib * 1024 != kib || cost.passes != passes || lanes != 1), onClick = {
-                    vm.changeProtection(master.take(), authenticate, key(), strength = cost)
+                    vm.changeProtection(master.take(), authenticate, key(), ProtectionChange.Cost(cost))
                 }) { Text("Save strength") }
         },
         dismissButton = { TextButton(onClick = { if (vm.busy) vm.cancelKeyOperation() else vm.closeStrength() }) { Text("Cancel") } })

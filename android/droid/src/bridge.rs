@@ -5,7 +5,7 @@
 use crate::{
 	error::{Error, Result},
 	security,
-	vault::{BackupCheck, Vault},
+	vault::{BackupCheck, Rekey, Vault},
 };
 use jni::{
 	JNIEnv,
@@ -566,20 +566,65 @@ pub extern "system" fn Java_com_keptino_app_Core_prepareStrength<'a>(
 ) -> jlong {
 	guard(&mut env, 0, |env| {
 		let cost = selected_cost(mib, passes)?.for_build();
-		let context = with(handle, |v| v.key_context())?;
-		let pepper = bytes(env, &pepper)?;
-		let next = context.change_strength(
-			&bytes(env, &file)?,
-			&bytes(env, &password)?,
-			pepper
-				.as_slice()
-				.try_into()
-				.map_err(|_| Error::Invalid("pepper must be 32 bytes"))?,
-			cost,
-			|c| crate::fido::resolve(&mut AndroidKey { env, io: &io }, c.slots),
-		)?;
-		Ok(register(next))
+		prepare_rekey(
+			env,
+			handle,
+			&file,
+			&password,
+			&pepper,
+			&io,
+			Rekey::Strength(cost),
+		)
 	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_preparePassword<'a>(
+	mut env: JNIEnv<'a>,
+	_: JObject<'a>,
+	handle: jlong,
+	file: JByteArray<'a>,
+	password: JByteArray<'a>,
+	pepper: JByteArray<'a>,
+	replacement: JByteArray<'a>,
+	io: JObject<'a>,
+) -> jlong {
+	guard(&mut env, 0, |env| {
+		let new = bytes(env, &replacement)?;
+		prepare_rekey(
+			env,
+			handle,
+			&file,
+			&password,
+			&pepper,
+			&io,
+			Rekey::Password(&new),
+		)
+	})
+}
+
+fn prepare_rekey<'a>(
+	env: &mut JNIEnv<'a>,
+	handle: jlong,
+	file: &JByteArray<'a>,
+	password: &JByteArray<'a>,
+	pepper: &JByteArray<'a>,
+	io: &JObject<'a>,
+	change: Rekey<'_>,
+) -> Result<jlong> {
+	let context = with(handle, |v| v.key_context())?;
+	let pepper = bytes(env, pepper)?;
+	let next = context.rederive(
+		&bytes(env, file)?,
+		&bytes(env, password)?,
+		pepper
+			.as_slice()
+			.try_into()
+			.map_err(|_| Error::Invalid("pepper must be 32 bytes"))?,
+		change,
+		|c| crate::fido::resolve(&mut AndroidKey { env, io }, c.slots),
+	)?;
+	Ok(register(next))
 }
 
 #[unsafe(no_mangle)]

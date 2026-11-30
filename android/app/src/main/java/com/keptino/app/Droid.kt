@@ -29,6 +29,8 @@ object Core {
     @JvmStatic external fun currentStrength(h: Long): IntArray
     @JvmStatic external fun prepareStrength(h: Long, file: ByteArray, password: ByteArray, pepper: ByteArray,
         mib: Int, passes: Int, io: SecurityKeyIo): Long
+    @JvmStatic external fun preparePassword(h: Long, file: ByteArray, password: ByteArray, pepper: ByteArray,
+        replacement: ByteArray, io: SecurityKeyIo): Long
     fun open(dbName: String, password: ByteArray, pepper: ByteArray, local: ByteArray?, remote: ByteArray?, kdfMemKib: Int, io: SecurityKeyIo? = null): Long =
         openWithKey(dbName, password, pepper, local, remote, kdfMemKib, io)
     @JvmStatic private external fun openWithKey(dbName: String, password: ByteArray, pepper: ByteArray, local: ByteArray?, remote: ByteArray?, kdfMemKib: Int, io: SecurityKeyIo?): Long

@@ -5,7 +5,9 @@
 #   ./run.sh              debug KDF (4 MiB), a few seconds
 #   ./run.sh release      release KDF (4 GiB of memory per unlock)
 #   ./run.sh fixtures [dir]  write unmarked fixtures and retain historical fixtures
-#   ./run.sh check <file> [debug|release]
+#   ./run.sh rotation-fixture <db> <output> <replacement test password>
+#                         export a vault after Linux changes its password
+#   ./run.sh check <file> [debug|release] [test password]
 #                         have Linux open a vault file saved elsewhere (by
 #                         the app on a device, say) with the fixture password
 #                         and pepper, and print its entries
@@ -57,7 +59,7 @@ mock="http://127.0.0.1:$port"
 # What linux/setup.sh stores, minus the TPM: `systemd-creds decrypt` is
 # replaced by a script that prints the file.
 case ${1:-debug} in
-	debug|check)
+	debug|check|rotation-fixture)
 		pepper=$(python3 -c 'import json; print(json.load(open("../droid/tests/fixtures/manifest.json"))["pepper_hex"])')
 		;;
 	release|fixtures)
@@ -250,12 +252,20 @@ check() { # <file> <profile>
 	bin=$target_dir/$profile
 	# Only in the bucket, so Linux must fetch and decrypt it.
 	base64 -w 0 "$1" >"$work/bucket/$db.keptino"
-	linux read "$db" "$PASSWORD" || { cat "$work/linux.log" >&2; exit 1; }
+	linux read "$db" "${3:-$PASSWORD}" || { cat "$work/linux.log" >&2; exit 1; }
 }
 
 case "${1:-debug}" in
+	rotation-fixture)
+		db=${2:?vault name}
+		bin=$target_dir/debug
+		cargo build --quiet --locked --bin linux-vault
+		linux create "$db" "$PASSWORD" <entries.json
+		printf '%s' "${4:?test replacement password}" | linux rotate "$db" "$PASSWORD"
+		b2_download "$db" "${3:?output file}"
+		;;
 	check)
-		check "${2:?vault file}" "${3:-debug}"
+		check "${2:?vault file}" "${3:-debug}" "${4:-$PASSWORD}"
 		exit 0
 		;;
 	debug) for form in 1 2 unmarked; do roundtrip debug 4096 "$form"; done ;;

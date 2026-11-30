@@ -210,6 +210,17 @@ with session as serial:
                       instrument('strength-create', 'com.keptino.app.CreateVaultTest#createRecordsSelectedStrengthAndRefusesOversizedArena', {})
                       instrument('strength-form', 'com.keptino.app.CreateVaultDialogTest', {})
                       instrument('strength-change', 'com.keptino.app.VaultUiTest#changeStrengthAuthenticatesAndSaves', {})
+                      rotation_name = run_id + '-rotation'
+                      linux_password = 'fixture changed on Linux'
+                      android_password = 'fixture changed on Android'
+                      rotated = report / (rotation_name + '.keptino')
+                      call(str(root / 'interop/run.sh'), 'rotation-fixture', rotation_name, str(rotated), linux_password)
+                      rotation_object = Path(directory) / rotated.name
+                      rotation_object.write_bytes(base64.b64encode(rotated.read_bytes()))
+                      instrument('password-change', 'com.keptino.app.VaultUiTest#rotateLinuxPasswordAndRefuseStaleUpload',
+                                 dict(common, dbName=rotation_name, linuxPassword=linux_password, newPassword=android_password,
+                                      mockBaseUrl=f'http://127.0.0.1:{port}'))
+                      rotated.write_bytes(base64.b64decode(rotation_object.read_bytes(), validate=True))
                       instrument('generate-and-delete', 'com.keptino.app.VaultUiTest#generateRevertAndConfirmDelete', common)
                       instrument('screen-off', 'com.keptino.app.VaultUiTest#screenOffLocksVaultUnlessDisabled', {})
                       instrument('health-report', 'com.keptino.app.VaultUiTest#healthReportUsesSetEntriesAndClosesOnLock', {})
@@ -229,13 +240,16 @@ with session as serial:
 print('Android output files: ' + str(report))
 outputs = [('android-debug-roundtrip.keptino', 'debug'), ('android-format-2-roundtrip.keptino', 'debug'), ('android-unmarked-roundtrip.keptino', 'debug')]
 if device_pin: outputs += [('android-ui-roundtrip.keptino', ui_profile), ('android-b2-roundtrip.keptino', ui_profile)]
+if device_pin: outputs.append((rotated.name, 'debug'))
 for filename, profile in outputs:
-    result = subprocess.run([str(root / 'interop/run.sh'), 'check', str(report / filename), profile], cwd=root, capture_output=True, text=True, check=True, timeout=360)
+    rotation = device_pin and filename == rotated.name
+    password = android_password if rotation else manifest['password']
+    result = subprocess.run([str(root / 'interop/run.sh'), 'check', str(report / filename), profile, password], cwd=root, capture_output=True, text=True, check=True, timeout=360)
     (report / (filename + '.linux.log')).write_text(result.stdout + result.stderr)
     rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('[{')]
     if not rows: raise RuntimeError('Linux did not report entries for ' + filename)
     expected = {entry['name']: dict(entry) for entry in manifest['entries']}
-    expected['bank']['password'] = 'android-edited-password 🔑'
+    if not rotation: expected['bank']['password'] = 'android-edited-password 🔑'
     actual = {entry['name']: entry for entry in rows[-1]}
     if actual != expected: raise RuntimeError('Linux read-back mismatch: ' + filename)
     print('Linux verified ' + filename, flush=True)

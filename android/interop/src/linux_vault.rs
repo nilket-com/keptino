@@ -4,11 +4,12 @@
 //! credential files, PATH for `systemd-creds`, HTTPS_PROXY and SSL_CERT_FILE
 //! for Backblaze. See run.sh.
 //!
+//!   linux-vault rotate <db> <password>       unslotted fixture, replacement on stdin (no trailing newline)
 //!   linux-vault read <db> <password>           entries as a JSON array
 //!   linux-vault write <db> <password> < json   set those entries, then save
 //!   linux-vault create <db> <password> < json  create the vault, then as write
 
-use keptino::storage::{Database, PasswordEntry, persistence};
+use keptino::storage::{Database, PasswordEntry, keys, persistence};
 use serde_json::{Map, Value, json};
 use std::io::Read;
 use zeroize::Zeroizing;
@@ -57,7 +58,7 @@ fn set(db: &Database, fields: &Map<String, Value>) {
 fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let [_, command, db_name, password] = args.as_slice() else {
-		eprintln!("Usage: linux-vault read|write|create <db> <password>");
+		eprintln!("Usage: linux-vault read|write|create|rotate <db> <password>");
 		std::process::exit(2);
 	};
 	let runtime = tokio::runtime::Builder::new_current_thread()
@@ -90,12 +91,34 @@ fn main() {
 	};
 	match command.as_str() {
 		"read" => println!("{}", read(&vault.database)),
-		"write" | "create" => {
-			let mut input = String::new();
+		"write" | "create" | "rotate" => {
+			let mut input = Zeroizing::new(String::new());
 			std::io::stdin().read_to_string(&mut input).unwrap();
-			let entries: Vec<Map<String, Value>> = serde_json::from_str(&input).unwrap();
-			for fields in &entries {
-				set(&vault.database, fields);
+			if command == "rotate" {
+				let db = &vault.database;
+				let outcome = keys::change_password(
+					&|salt, roaming, cost| {
+						persistence::derive_master_at(&input, salt, roaming, cost)
+					},
+					&|roaming| persistence::verify_password(db, password, roaming),
+					&keys::slots_of(db),
+					None,
+					persistence::vault_cost(db),
+				)
+				.unwrap();
+				let keys::KeysOutcome::Repassworded { key, salt } = outcome else {
+					unreachable!()
+				};
+				db.rekey(
+					std::sync::Arc::try_unwrap(key).unwrap_or_else(|_| unreachable!()),
+					&salt,
+				);
+				vault.note_rekey();
+			} else {
+				let entries: Vec<Map<String, Value>> = serde_json::from_str(&input).unwrap();
+				for fields in &entries {
+					set(&vault.database, fields);
+				}
 			}
 			// A harness may change the bucket between the open and the save,
 			// to see the save refuse the upload.

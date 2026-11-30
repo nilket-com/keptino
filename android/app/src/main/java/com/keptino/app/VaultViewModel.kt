@@ -33,6 +33,12 @@ internal data class GeneratorOptions(
 
 internal data class EntryRow(val name: String, val username: String, val tags: List<String>, val weak: Boolean)
 
+internal sealed interface ProtectionChange {
+    class Keys(val remove: Int, val touchOnly: Boolean) : ProtectionChange
+    class Cost(val strength: Strength) : ProtectionChange
+    class Password(val newPassword: ByteArray) : ProtectionChange
+}
+
 class VaultViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = application.getSharedPreferences("vault_lock", Context.MODE_PRIVATE)
     var lockOnScreenOff by mutableStateOf(preferences.getBoolean("screen_off", true)); private set
@@ -85,6 +91,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var keyProtection by mutableStateOf<String?>(null); private set
     private var sessionSync: CloudSession? = null
     private var heldFile: ByteArray? = null
+    var changingPassword by mutableStateOf(false); private set
     internal var recordedStrength by mutableStateOf<IntArray?>(null); private set
     var slots by mutableStateOf<Array<String>?>(null); private set
     var adoptName by mutableStateOf<String?>(null); private set
@@ -116,8 +123,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var generation = 0L
     // A save owns this handle until the local atomic write returns, even if the UI locks.
     private var savingHandle = 0L
-    private fun task(vararg owned: ByteArray, block: suspend (Long) -> Unit) {
-        if (busy) { owned.forEach { it.fill(0) }; return }
+    private fun task(vararg owned: ByteArray?, block: suspend (Long) -> Unit) {
+        if (busy) { owned.forEach { it?.fill(0) }; return }
         val started = generation
         busy = true
         viewModelScope.launch {
@@ -128,7 +135,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 busy = false
             }
-        }.invokeOnCompletion { owned.forEach { it.fill(0) } }
+        }.invokeOnCompletion { owned.forEach { it?.fill(0) } }
     }
     suspend fun refreshKeyProtection() {
         keyProtection = withContext(Dispatchers.IO) {
@@ -456,17 +463,32 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeStrength() { if (!busy) recordedStrength = null }
 
+    fun showPasswordChange() = action {
+        check(!inEntry && !dirty && !editing) { "Save or discard entry changes before changing the master password." }
+        changingPassword = true
+        status = ""
+    }
+
+    fun closePasswordChange() { if (!busy) changingPassword = false }
+
     internal fun changeProtection(password: ByteArray, authenticate: suspend (Cipher) -> Cipher, key: AndroidSecurityKey,
-                                  strength: Strength? = null, remove: Int = 0, touchOnly: Boolean = false) = task(password) { started ->
+                                  change: ProtectionChange) = task(password, (change as? ProtectionChange.Password)?.newPassword) { started ->
         require(password.isNotEmpty()) { "Enter the master password." }
-        check(!dirty && !editing && !inEntry) { "Save or discard entry changes first." }
-        val rekey = if (strength != null) {
-            checkNotNull(recordedStrength)
-            true
-        } else {
-            val rows = checkNotNull(slots)
-            check(remove != 0 || rows.size < 4)
-            rows.isEmpty() || remove != 0
+        check(unlocked && !dirty && !editing && !inEntry) { "Save or discard entry changes first." }
+        val rekey = when (change) {
+            is ProtectionChange.Keys -> {
+                val rows = checkNotNull(slots)
+                check(change.remove != 0 || rows.size < 4)
+                rows.isEmpty() || change.remove != 0
+            }
+            is ProtectionChange.Cost -> { checkNotNull(recordedStrength); true }
+            is ProtectionChange.Password -> {
+                check(changingPassword)
+                require(change.newPassword.isNotEmpty() && !password.contentEquals(change.newPassword)) {
+                    "Enter a different, nonempty new password."
+                }
+                true
+            }
         }
         val original = checkNotNull(heldFile)
         val name = dbName
@@ -484,8 +506,17 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             settings = authorized
             check(started == generation) { "Key change canceled" }
             val encoded = withContext(Dispatchers.IO + NonCancellable) {
-                prepared = if (strength == null) Core.prepareKeys(old, original, password, authorized.pepper, remove, touchOnly, key)
-                    else Core.prepareStrength(old, original, password, authorized.pepper, strength.mib, strength.passes, key)
+                prepared = when (change) {
+                    is ProtectionChange.Keys -> Core.prepareKeys(old, original, password, authorized.pepper,
+                        change.remove, change.touchOnly, key)
+                    is ProtectionChange.Cost -> Core.prepareStrength(old, original, password, authorized.pepper,
+                        change.strength.mib, change.strength.passes, key)
+                    is ProtectionChange.Password -> Core.preparePassword(old, original, password, authorized.pepper,
+                        change.newPassword, key)
+                }
+                password.fill(0)
+                if (change is ProtectionChange.Password) change.newPassword.fill(0)
+                authorized.pepper.fill(0)
                 val bytes = Core.save(prepared)
                 storage.acceptRevision(name, Core.revision(prepared).toULong(), previous) {
                     check(started == generation) { "Key change canceled" }
@@ -502,7 +533,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             Core.close(old)
             heldRevision = Core.revision(handle).toULong()
             heldFile = encoded
-            if (strength == null) slots = Core.keySlots(handle) else recordedStrength = null
+            when (change) {
+                is ProtectionChange.Keys -> slots = Core.keySlots(handle)
+                is ProtectionChange.Cost -> recordedStrength = null
+                is ProtectionChange.Password -> changingPassword = false
+            }
             refresh()
             if (rekey) sync?.rekeyCommitted()
             uploadSaved(name, encoded, started)
@@ -582,7 +617,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         generator = GeneratorOptions()
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
-        heldFile = null; slots = null; recordedStrength = null; confirmEmptyBucket = false; adoptName = null
+        heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
         handle = 0; unlocked = false; fields = List(13) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"
     }
