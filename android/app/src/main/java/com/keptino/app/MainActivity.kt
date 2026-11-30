@@ -50,6 +50,7 @@ import com.keptino.app.ui.theme.KeptinoTheme
 import javax.crypto.Cipher
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -66,7 +67,19 @@ class MainActivity : ComponentActivity() {
     private var idleDeadline = 0L
     private var clipboardDeadline = 0L
     private var ready = false
+    private var pinRequest by mutableStateOf<CompletableDeferred<Boolean>?>(null)
+    private val pinDraft = SecretDraft(true)
+
+    internal suspend fun randomizedPin(): ByteArray? {
+        val request = CompletableDeferred<Boolean>()
+        check(pinRequest == null)
+        pinRequest = request
+        return try { if (request.await()) pinDraft.take() else null }
+        finally { pinDraft.clear(); pinRequest = null }
+    }
+
     private var promptSignal: CancellationSignal? = null
+    private var lockGeneration by mutableIntStateOf(0)
     private var handledScreenLock by mutableLongStateOf(0L)
     private val onScreenLock = androidx.lifecycle.Observer<Long> { event ->
         if (handledScreenLock != event) {
@@ -107,7 +120,11 @@ class MainActivity : ComponentActivity() {
                 vm.refreshKeyProtection()
             }
             KeptinoTheme {
-                key(handledScreenLock) {
+                pinRequest?.let { request ->
+                    KeypadDialog("Security key PIN", pinDraft, true, { request.cancel() },
+                        accept = { request.complete(true) }, systemKeyboard = { request.complete(false) })
+                }
+                key(handledScreenLock, lockGeneration) {
                     VaultScreen(vm, ::copySecret, ::lockVault, ::authenticate, { AndroidSecurityKey(this) },
                         warnings, requestR2) { requestR2 = false }
                 }
@@ -167,10 +184,12 @@ class MainActivity : ComponentActivity() {
     }
     private val clipboardCleanup by lazy { getSharedPreferences("clipboard_cleanup", MODE_PRIVATE) }
     private fun lockVault() {
+        if (!vm.unlocked) lockGeneration++
         vm.lock()
         clearLockedActivity()
     }
     private fun clearLockedActivity() {
+        pinRequest?.cancel()
         idleDeadline = 0L
         timer.removeCallbacks(idleLock)
         promptSignal?.cancel()
@@ -257,10 +276,10 @@ class MainActivity : ComponentActivity() {
 private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Unit, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey, warnings: List<String>, requestR2: Boolean, handledR2: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var password by remember { mutableStateOf("") }
+    val password = rememberSecretDraft()
     var masterVisible by remember { mutableStateOf(false) }
-    var seed by remember { mutableStateOf("") }
-    var pepper by remember { mutableStateOf("") }
+    val seed = rememberSecretDraft()
+    val pepper = rememberSecretDraft()
     var r2 by remember { mutableStateOf(false) }
     var account by remember { mutableStateOf("") }
     var bucket by remember { mutableStateOf("") }
@@ -287,7 +306,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { creating = false; password = ""; masterVisible = false; seed = ""; pepper = ""; appKey = "" }
+            if (event == Lifecycle.Event.ON_STOP) { creating = false; password.clear(); masterVisible = false; seed.clear(); pepper.clear(); appKey = "" }
         }
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
@@ -350,7 +369,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (vm.configured && !settings) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    ActionIcon(R.drawable.action_settings, "Settings", !vm.busy) { password = ""; masterVisible = false; settings = true }
+                    ActionIcon(R.drawable.action_settings, "Settings", !vm.busy) { password.clear(); masterVisible = false; settings = true }
                 }
                 Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Image(painterResource(R.mipmap.ic_launcher_foreground), null, Modifier.size(84.dp))
@@ -383,8 +402,8 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
             if (!vm.configured) {
                 Text("Set up Keptino", style = MaterialTheme.typography.titleLarge)
                 Text("For your first vault, choose a pepper seed and keep it for setup on other devices. For an existing vault, use its original seed or 64-character hexadecimal pepper. Seed derivation requires 4 GiB of available memory.")
-                Input("Pepper seed", seed, { seed = it }, secret = true, enabled = !vm.busy)
-                Input("Or original pepper (hex)", pepper, { pepper = it }, secret = true, enabled = !vm.busy)
+                SecretInput("Pepper seed", seed, enabled = !vm.busy)
+                SecretInput("Or original pepper (hex)", pepper, enabled = !vm.busy)
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Checkbox(r2, { r2 = it; keyId = ""; appKey = "" }, enabled = !vm.busy)
                     Text("Use Cloudflare R2")
@@ -396,23 +415,23 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
                 Input(if (r2) "R2 access key ID" else "Application key ID", keyId, { keyId = it }, enabled = !vm.busy)
                 Input(if (r2) "R2 secret access key" else "Application key", appKey, { appKey = it }, secret = true, enabled = !vm.busy)
                 if (BuildConfig.DEBUG && !r2) Input("Backblaze API base URL", authUrl, { authUrl = it }, enabled = !vm.busy)
-                Button(enabled = !vm.busy, onClick = { vm.setup(seed, pepper, keyId, appKey, authUrl, authenticate, if (r2) "r2" else "b2", account, bucket); seed = ""; pepper = ""; appKey = "" }) { Text("Save setup") }
+                Button(enabled = !vm.busy, onClick = { vm.setup(seed.take(), pepper.take(), keyId, appKey, authUrl, authenticate, if (r2) "r2" else "b2", account, bucket); appKey = "" }) { Text("Save setup") }
             } else if (!settings) {
                 var keyHint by remember(vm.dbName) { mutableStateOf(false) }
                 LaunchedEffect(vm.dbName) { kotlinx.coroutines.delay(300); keyHint = vm.localKeyHint(vm.dbName) }
                 Input("Vault name", vm.dbName, { vm.dbName = it }, enabled = !vm.busy)
-                Input("Master password", password, { password = it }, secret = true, enabled = !vm.busy,
+                SecretInput("Master password", password, enabled = !vm.busy,
                     visible = masterVisible, toggle = { masterVisible = !masterVisible })
                 if (keyHint) Readout("Security key enrolled. Connect it before unlocking.")
-                Primary("Unlock", Modifier.fillMaxWidth(), !vm.busy) { vm.unlock(password, offline, authenticate, securityKey()); password = ""; masterVisible = false }
-                TextButton(enabled = !vm.busy, modifier = Modifier.fillMaxWidth(), onClick = { password = ""; masterVisible = false; creating = true }) { Text("Create a new vault") }
+                Primary("Unlock", Modifier.fillMaxWidth(), !vm.busy) { vm.unlock(password.take(), offline, authenticate, securityKey()); masterVisible = false }
+                TextButton(enabled = !vm.busy, modifier = Modifier.fillMaxWidth(), onClick = { password.clear(); masterVisible = false; creating = true }) { Text("Create a new vault") }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Switch(offline, { offline = it }, enabled = !vm.busy)
                     Text("Open local copy only")
                 }
-                if (creating) CreateVaultDialog(onDismiss = { creating = false }) { name, master, confirmation, strength ->
+                if (creating) CreateVaultDialog(onDismiss = { creating = false }) { name, master, strength ->
                     creating = false
-                    vm.create(name, master, confirmation, offline, authenticate, securityKey(), strength)
+                    vm.create(name, master, offline, authenticate, securityKey(), strength)
                 }
                 if (vm.adoptName == vm.dbName && !offline) {
                     var confirm by remember(vm.dbName) { mutableStateOf(false) }
@@ -421,8 +440,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
                         text = { Text("Keptino will open the bucket copy with the password and any enrolled key, then keep the current local copy as a generation.") },
                         confirmButton = { TextButton(onClick = {
                             confirm = false
-                            vm.unlock(password, false, authenticate, securityKey(), adopt = true)
-                            password = ""
+                            vm.unlock(password.take(), false, authenticate, securityKey(), adopt = true)
                         }) { Text("Adopt") } }, dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
                 }
             } else {
@@ -450,25 +468,25 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
 }
 
 @Composable
-internal fun CreateVaultDialog(onDismiss: () -> Unit, onCreate: (String, String, String, Strength) -> Unit) {
+internal fun CreateVaultDialog(onDismiss: () -> Unit, onCreate: (String, ByteArray, Strength) -> Unit) {
     var name by remember { mutableStateOf("") }
-    var master by remember { mutableStateOf("") }
-    var confirmation by remember { mutableStateOf("") }
+    val master = rememberSecretDraft()
+    val confirmation = rememberSecretDraft()
     val strength = rememberStrengthFields(Strength.standard)
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Create a vault") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Input("New vault name", name, { name = it })
-                Input("New master password", master, { master = it }, secret = true)
-                Input("Confirm master password", confirmation, { confirmation = it }, secret = true)
-                if (confirmation.isNotEmpty() && master != confirmation) Text("The passwords do not match.")
+                SecretInput("New master password", master)
+                SecretInput("Confirm master password", confirmation)
+                if (confirmation.filled && !master.matches(confirmation)) Text("The passwords do not match.")
                 StrengthPicker(strength)
                 Text("If you lose the master password, you cannot recover this vault.")
             }
         },
         confirmButton = {
-            TextButton(enabled = validVaultName(name) && master.isNotEmpty() && master == confirmation && strength.problem == null,
-                onClick = { onCreate(name, master, confirmation, strength.selection) }) { Text("Create") }
+            TextButton(enabled = validVaultName(name) && master.filled && master.matches(confirmation) && strength.problem == null,
+                onClick = { confirmation.clear(); onCreate(name, master.take(), strength.selection) }) { Text("Create") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
@@ -490,12 +508,12 @@ private fun KeysScreen(vm: VaultViewModel, slots: Array<String>, authenticate: s
                        securityKey: () -> AndroidSecurityKey, lock: () -> Unit) {
     var remove by remember(slots) { mutableIntStateOf(0) }
     var touchOnly by remember(slots) { mutableStateOf(false) }
-    var password by remember(slots) { mutableStateOf("") }
+    val password = rememberSecretDraft(slots)
     var confirming by remember(slots) { mutableStateOf(false) }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { password = ""; confirming = false }
+            if (event == Lifecycle.Event.ON_STOP) { password.clear(); confirming = false }
         }
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
@@ -515,13 +533,13 @@ private fun KeysScreen(vm: VaultViewModel, slots: Array<String>, authenticate: s
             Checkbox(touchOnly, { touchOnly = it }, enabled = !vm.busy)
             Text("Enroll as touch-only", Modifier.padding(top = 12.dp))
         }
-        Input("Master password", password, { password = it }, secret = true, enabled = !vm.busy)
+        SecretInput("Master password", password, enabled = !vm.busy)
         val action = when {
             remove != 0 -> "Remove selected keys"
             slots.isEmpty() -> "Protect with a security key"
             else -> "Add a key"
         }
-        Button(modifier = Modifier.fillMaxWidth(), enabled = !vm.busy && password.isNotEmpty() && (remove != 0 || slots.size < 4),
+        Button(modifier = Modifier.fillMaxWidth(), enabled = !vm.busy && password.filled && (remove != 0 || slots.size < 4),
             onClick = { confirming = true }) { Text(action) }
         if (confirming) AlertDialog(onDismissRequest = { confirming = false }, title = { Text("$action?") },
             text = { Text(when {
@@ -531,8 +549,7 @@ private fun KeysScreen(vm: VaultViewModel, slots: Array<String>, authenticate: s
             }) },
             confirmButton = { TextButton(onClick = {
                 confirming = false
-                vm.changeProtection(password, authenticate, securityKey(), remove = remove, touchOnly = touchOnly)
-                password = ""
+                vm.changeProtection(password.take(), authenticate, securityKey(), remove = remove, touchOnly = touchOnly)
             }) { Text("Save key change") } },
             dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } })
         if (vm.busy) {

@@ -186,6 +186,8 @@ with session as serial:
                   else: raise RuntimeError('B2 mock did not start')
                   call(adb, '-s', serial, 'reverse', f'tcp:{port}', f'tcp:{port}')
                   common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
+                  if device_pin:
+                      instrument('randomized-keypad', 'com.keptino.app.SecretKeypadTest', {})
                   # The signing rehearsal spans APK installs and has its own runner.
                   native_tests = 'com.keptino.app.VaultIntegrationTest'
                   instrument('native-debug-and-b2', native_tests, dict(common, fixture='linux-debug.keptino',

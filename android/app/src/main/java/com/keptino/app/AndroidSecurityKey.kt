@@ -15,7 +15,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
-import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -29,7 +28,7 @@ import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.*
 
 // One instance belongs to one unlock. JNI invokes it only for a protected candidate.
-internal class AndroidSecurityKey(private val activity: ComponentActivity) : SecurityKeyIo, Closeable {
+internal class AndroidSecurityKey(private val activity: MainActivity) : SecurityKeyIo, Closeable {
     private val job = Job()
     private val usb = activity.getSystemService(UsbManager::class.java)
     private var connection: UsbDeviceConnection? = null
@@ -230,7 +229,30 @@ internal class AndroidSecurityKey(private val activity: ComponentActivity) : Sec
         return iso.transceive(request)
     }
 
-    override fun pin(): ByteArray = prompt {
+    override fun pin(): ByteArray {
+        var bytes: ByteArray? = null
+        try {
+            // Cancellation can win the dispatcher hop after the dialog returns.
+            prompt { bytes = collectPin() }
+            return checkNotNull(bytes).also { bytes = null }
+        } finally { bytes?.fill(0) }
+    }
+
+    private suspend fun collectPin(): ByteArray {
+        val prefs = activity.keypadPreferences()
+        var keypad = prefs.getBoolean("keypad", false)
+        var pin: ByteArray? = null
+        while (pin == null) {
+            pin = if (keypad) activity.randomizedPin() else systemPin()
+            if (pin == null) {
+                keypad = !keypad
+                prefs.edit().putBoolean("keypad", keypad).apply()
+            }
+        }
+        return pin
+    }
+
+    private suspend fun systemPin(): ByteArray? {
         val edit = EditText(activity).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -240,14 +262,15 @@ internal class AndroidSecurityKey(private val activity: ComponentActivity) : Sec
         val result = CompletableDeferred<Boolean>()
         val dialog = AlertDialog.Builder(activity).setTitle("Security key PIN").setView(edit)
             .setPositiveButton("Continue") { _, _ -> result.complete(true) }
+            .setNeutralButton("Use randomized keypad") { _, _ -> result.complete(false) }
             .setNegativeButton("Cancel") { _, _ -> result.cancel() }
             .setOnCancelListener { result.cancel() }.create()
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         try {
             dialog.show()
-            result.await()
+            if (!result.await()) return null
             val buffer = Charsets.UTF_8.encode(CharBuffer.wrap(edit.text))
-            try { ByteArray(buffer.remaining()).also { buffer.get(it) } }
+            return try { ByteArray(buffer.remaining()).also { buffer.get(it) } }
             finally { buffer.clear(); while (buffer.hasRemaining()) buffer.put(0) }
         } finally { edit.text.clear(); dialog.dismiss() }
     }

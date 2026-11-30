@@ -139,6 +139,11 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
 @Composable
 internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> Unit) {
     var generator by remember { mutableStateOf(false) }
+    var replace by remember { mutableIntStateOf(0) }
+    val replacement = remember(replace) { SecretDraft(true) }
+    DisposableEffect(replacement) { onDispose { replacement.clear() } }
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     BackHandler(enabled = !generator) { vm.leaveEntry() }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.background(N.bar)) {
@@ -167,6 +172,14 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
                             if (id == 3) ActionIcon(R.drawable.action_die, "Generate password") { generator = true }
                         }
                     }} else null)
+                if (id == 3 || id == 4) {
+                    TextButton(onClick = {
+                        focus.clearFocus()
+                        keyboard?.hide()
+                        if (visible) vm.reveal(id)
+                        replace = id
+                    }) { Text("Replace ${label.lowercase()} with keypad") }
+                }
             }
         }
         Row(Modifier.fillMaxWidth().background(N.bar).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -175,6 +188,13 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             OutlinedButton(onClick = vm::revert, enabled = vm.editing, shape = MaterialTheme.shapes.small) { Text("Revert") }
             Primary("Set entry", Modifier.widthIn(min = 88.dp), vm.fields[0].isNotEmpty(), vm::commit)
         }
+    }
+    if (replace != 0) {
+        KeypadDialog(if (replace == 3) "Replace password" else "Replace PIN", replacement, replace == 4,
+            close = { replace = 0 }, accept = {
+                vm.replaceSecret(replace, replacement.take())
+                replace = 0
+            })
     }
     if (generator) GeneratorSheet(vm) { generator = false }
 }

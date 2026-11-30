@@ -140,6 +140,19 @@ key ID and secret access key, along with the original pepper. R2 uses the
 same default-jurisdiction endpoint, `auto` region and base64 object as Linux.
 A changed object stops the conditional upload and preserves the local save.
 
+## Enter a secret with the randomized keypad
+
+Tap **Use randomized keypad** beside a master password, security key PIN, or
+pepper field. Tap **Done** to keep the input for the current form. **Cancel**
+clears it. Keptino remembers the keyboard choice on this device. **Use system
+keyboard** clears that field and returns to ordinary Unicode and screen-reader
+input. The entry editor also offers keypad replacement for passwords and PINs.
+
+Keys shuffle when you open the keypad, change layers, or tap **Shuffle**.
+Only the masked count changes as you type. Someone who sees both the layout
+and your taps can still read the input. Android handles its own device
+credential prompt.
+
 ## Create a vault on Android
 
 After setup, choose **Create a new vault**, enter a new vault name, and enter the

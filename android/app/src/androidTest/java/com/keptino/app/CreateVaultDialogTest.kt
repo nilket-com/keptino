@@ -22,9 +22,10 @@ class CreateVaultDialogTest {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         compose.setContent {
-            if (visible.value) CreateVaultDialog({ visible.value = false }) { name, password, confirmation, strength ->
+            if (visible.value) CreateVaultDialog({ visible.value = false }) { name, password, strength ->
                 assertEquals(Strength(65, 2), strength)
-                assertEquals(password, confirmation)
+                assertArrayEquals("雪 phone test".toByteArray(), password)
+                password.fill(0)
                 submitted = name
                 visible.value = false
             }
@@ -32,13 +33,13 @@ class CreateVaultDialogTest {
         val submit = compose.onNodeWithText("Create")
         submit.assertIsNotEnabled()
         compose.onNodeWithText("New vault name").performTextReplacement("../other")
-        compose.onNodeWithText("New master password").performTextReplacement("phone test")
-        compose.onNodeWithText("Confirm master password").performTextReplacement("phone test")
+        compose.onNodeWithText("New master password").performTextReplacement("雪 phone test")
+        compose.onNodeWithText("Confirm master password").performTextReplacement("雪 phone test")
         submit.assertIsNotEnabled()
         compose.onNodeWithText("New vault name").performTextReplacement("Café on phone")
         compose.onNodeWithText("Confirm master password").performTextReplacement("different")
         submit.assertIsNotEnabled()
-        compose.onNodeWithText("Confirm master password").performTextReplacement("phone test")
+        compose.onNodeWithText("Confirm master password").performTextReplacement("雪 phone test")
         compose.onNodeWithText("Memory (MiB)").performScrollTo().performTextReplacement("63")
         submit.assertIsNotEnabled()
         compose.onNodeWithText("Memory (MiB)").performTextReplacement("65")

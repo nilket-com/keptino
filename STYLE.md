@@ -57,6 +57,8 @@ Pick the established term and keep it; a new word reads as a new concept.
 | key slot | one enrolled security key's wrapped copy of a vault's roaming secret | credential blob, wrapper |
 | passphrase | hyphen-joined random words drawn from the EFF large wordlist | word password, mnemonic |
 | character class | one of the four switchable character sets: uppercase, lowercase, digits, symbols | charset, pool |
+| randomized keypad | Keptino’s on-screen keys for tapping a secret in shuffled positions | secure keyboard, virtual keyboard |
+| system keyboard | the Android input method selected by the user | ordinary keyboard, default keypad |
 | health report | the offline summary of reused, weak, stale and empty passwords in a vault | audit, security score |
 | roaming secret | the 32-byte random secret wrapped into each key slot and folded into key derivation | slot secret, key material |
 | rekey | re-encrypting a vault under a fresh salt and roaming secret, as removing a security key requires | rotate, reseal |
