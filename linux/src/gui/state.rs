@@ -1008,21 +1008,14 @@ impl UnlockedState {
 						self.status = format!("'{name}' {LATER_VERSION}");
 						return Some(Task::none());
 					}
-					// A new or renamed entry never merges into a stored entry
-					// of another kind: a login must not overwrite a recovery
-					// phrase, nor a note a checklist. The opened entry
-					// converts on purpose with the pills, where its kind can.
-					(Replace::CrossKind, Some(stored))
-						if !(is_opened && stored.converts_to(kind)) =>
-					{
+					// No entry is stored over one of another kind: a login must
+					// not overwrite a recovery phrase, nor a note a checklist.
+					// A stored entry keeps its kind, so this is always a new
+					// or renamed entry meeting another's name (ADR 0081).
+					(Replace::CrossKind, Some(stored)) => {
 						self.status = format!(
-							"'{name}' is already a {} entry. Choose another name{}.",
+							"'{name}' is already a {} entry. Choose another name.",
 							components::kind_word(stored),
-							if stored.converts_to(kind) {
-								", or open it to convert it"
-							} else {
-								""
-							}
 						);
 						return Some(Task::none());
 					}
@@ -1142,13 +1135,9 @@ impl UnlockedState {
 				}
 			}
 			Message::EntryKindChosen(kind) => {
-				// A new entry takes any kind. A stored one keeps its kind,
-				// but for a login and a Bitcoin backup, which convert into
-				// each other (ADR 0074).
-				let allowed = match self.stored_kind() {
-					Some(stored) => stored.converts_to(*kind),
-					None => *kind != EntryKind::Unknown,
-				};
+				// A new entry takes any kind this build knows. A stored one
+				// keeps the kind it was set with (ADR 0081).
+				let allowed = self.opened.is_none() && *kind != EntryKind::Unknown;
 				if allowed
 					&& self.password_entry.kind() != *kind
 					&& self.password_entry.set_kind(*kind)
@@ -3773,12 +3762,18 @@ mod tests {
 		assert_eq!(reopened.get_fingerprint(), "73c5da0a");
 		let _ = view(&app);
 
-		// Switching back to Login drops the kind and keeps the secrets.
+		// Stored, it stays a Bitcoin backup: choosing Login changes nothing,
+		// so its recovery phrase never becomes a password with a Copy button.
 		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Login));
+		assert!(state(&app).password_entry.is_bitcoin() && !state(&app).draft);
 		let _ = update(&mut app, Message::PasswordEntrySet);
 		let saved = stored(&app, "cold");
-		assert!(!saved.is_bitcoin());
+		assert!(saved.is_bitcoin());
 		assert_eq!(saved.get_password().as_str(), PHRASE);
+		for copy in [Message::CopyPassword, Message::CopyPin] {
+			let _ = update(&mut app, copy);
+			assert!(state(&app).status.starts_with("Not copied:"));
+		}
 	}
 
 	#[test]
@@ -3983,15 +3978,17 @@ mod tests {
 		assert!(state(&app).status.contains("already a login entry"));
 		assert!(!stored(&app, "example").is_bitcoin());
 		assert_eq!(stored(&app, "example").get_password().as_str(), "secret");
-		// Opened, an entry converts on purpose.
+		// Opened, an entry keeps its kind too: a stored login does not
+		// become a Bitcoin backup, however Set entry is pressed.
 		let _ = update(&mut app, Message::QueryInput("example".into()));
 		let _ = update(&mut app, Message::QuerySubmit);
 		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Bitcoin));
-		// Its PIN becomes a BIP39 passphrase, which is asked about once.
-		let _ = update(&mut app, Message::PasswordEntrySet);
-		assert!(state(&app).confirm_passphrase);
-		let _ = update(&mut app, Message::PasswordEntrySet);
-		assert!(stored(&app, "example").is_bitcoin());
+		assert!(!state(&app).password_entry.is_bitcoin() && !state(&app).draft);
+		for _ in 0..2 {
+			let _ = update(&mut app, Message::PasswordEntrySet);
+			assert!(!state(&app).confirm_passphrase);
+		}
+		assert!(!stored(&app, "example").is_bitcoin());
 		assert_eq!(stored(&app, "example").get_password().as_str(), "secret");
 	}
 
@@ -4647,8 +4644,8 @@ mod tests {
 			components::kind_choices(None),
 			[Login, Bitcoin, Note, Checklist]
 		);
-		assert_eq!(components::kind_choices(Some(Login)), [Login, Bitcoin]);
-		assert_eq!(components::kind_choices(Some(Bitcoin)), [Login, Bitcoin]);
+		assert_eq!(components::kind_choices(Some(Login)), [Login]);
+		assert_eq!(components::kind_choices(Some(Bitcoin)), [Bitcoin]);
 		assert_eq!(components::kind_choices(Some(Note)), [Note]);
 		assert_eq!(components::kind_choices(Some(Checklist)), [Checklist]);
 		assert!(components::kind_choices(Some(Unknown)).is_empty());
@@ -4677,18 +4674,22 @@ mod tests {
 		}
 		assert!(!state(&app).draft);
 
-		// A stored login still converts to a Bitcoin backup and back, and
-		// to nothing else.
+		// A stored login stays a login, and a stored Bitcoin backup a
+		// Bitcoin backup: no kind is chosen for an entry that is stored.
 		let _ = update(&mut app, Message::OpenEntry("example".into()));
-		for (kind, becomes) in [
-			(Note, Login),
-			(Checklist, Login),
-			(Bitcoin, Bitcoin),
-			(Login, Login),
-		] {
+		for kind in [Note, Checklist, Bitcoin, Login] {
 			let _ = update(&mut app, Message::EntryKindChosen(kind));
-			assert_eq!(state(&app).password_entry.kind(), becomes, "{kind:?}");
+			assert_eq!(state(&app).password_entry.kind(), Login, "{kind:?}");
 		}
+		assert!(!state(&app).draft);
+		set_new(&mut app, Bitcoin, "cold");
+		assert_eq!(state(&app).editor_view().stored_kind, Some(Bitcoin));
+		for kind in [Login, Note, Checklist, Bitcoin] {
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			assert_eq!(state(&app).password_entry.kind(), Bitcoin, "{kind:?}");
+		}
+		assert!(!state(&app).draft);
+		let _ = view(&app);
 	}
 
 	#[test]
@@ -4929,7 +4930,7 @@ mod tests {
 			(
 				EntryKind::Bitcoin,
 				"example",
-				"'example' is already a login entry. Choose another name, or open it to convert it.",
+				"'example' is already a login entry. Choose another name.",
 			),
 		] {
 			let _ = update(&mut app, Message::PasswordEntryNew);

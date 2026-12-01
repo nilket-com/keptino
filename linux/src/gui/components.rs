@@ -815,8 +815,8 @@ pub fn row_subtitle(username: &str, kind: EntryKind) -> &str {
 }
 
 /// The kinds on offer beside the name (ADR 0076): all four for a new entry,
-/// a login and a Bitcoin backup for a stored one of the two, which convert
-/// into each other, and for any other stored entry only its own.
+/// and for a stored entry only its own (ADR 0081): the kind is chosen once,
+/// before the entry is first set.
 pub fn kind_choices(stored: Option<EntryKind>) -> &'static [EntryKind] {
 	match stored {
 		None => &[
@@ -825,14 +825,15 @@ pub fn kind_choices(stored: Option<EntryKind>) -> &'static [EntryKind] {
 			EntryKind::Note,
 			EntryKind::Checklist,
 		],
-		Some(EntryKind::Login | EntryKind::Bitcoin) => &[EntryKind::Login, EntryKind::Bitcoin],
+		Some(EntryKind::Login) => &[EntryKind::Login],
+		Some(EntryKind::Bitcoin) => &[EntryKind::Bitcoin],
 		Some(EntryKind::Note) => &[EntryKind::Note],
 		Some(EntryKind::Checklist) => &[EntryKind::Checklist],
 		Some(EntryKind::Unknown) => &[],
 	}
 }
 
-/// The name field with the kinds on offer beside it (ADR 0055, ADR 0076),
+/// The name field with the kinds on offer beside it (ADR 0076, ADR 0081),
 /// on one row so the rows under it keep their height.
 fn name_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	let entry = view.entry;
