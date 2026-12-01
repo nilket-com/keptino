@@ -105,6 +105,13 @@ fn byte_array(env: &JNIEnv, value: &[u8]) -> Result<jbyteArray> {
 }
 
 fn string_array(env: &mut JNIEnv, rows: Vec<String>) -> Result<jobjectArray> {
+	Ok(java_strings(env, rows)?.into_raw())
+}
+
+fn java_strings<'local>(
+	env: &mut JNIEnv<'local>,
+	rows: Vec<String>,
+) -> Result<jni::objects::JObjectArray<'local>> {
 	let count = jint::try_from(rows.len()).map_err(|_| Error::Invalid("too many rows"))?;
 	let array = env
 		.new_object_array(count, "java/lang/String", JObject::null())
@@ -114,7 +121,7 @@ fn string_array(env: &mut JNIEnv, rows: Vec<String>) -> Result<jobjectArray> {
 		env.set_object_array_element(&array, index as jint, &*text)
 			.map_err(jni_error)?;
 	}
-	Ok(array.into_raw())
+	Ok(array)
 }
 
 fn mem_kib(value: jint) -> Result<u32> {
@@ -260,6 +267,116 @@ fn health_rows(report: Report) -> Vec<String> {
 		);
 	}
 	rows
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_holdsBackup(
+	mut env: JNIEnv,
+	_this: JObject,
+	h: jlong,
+) -> jboolean {
+	guard(&mut env, 0, |_| with(h, |v| Ok(v.holds_backup().into())))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_generateRecoveryPhrase(
+	mut env: JNIEnv,
+	_this: JObject,
+	h: jlong,
+	words: jint,
+	edited: jboolean,
+) -> jboolean {
+	guard(&mut env, 0, |_| {
+		with(h, |v| {
+			Ok(v.generate_recovery_phrase(words as usize, edited != 0)?
+				.into())
+		})
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_fillBitcoinField(
+	mut env: JNIEnv,
+	_this: JObject,
+	h: jlong,
+	id: jint,
+	value: JString,
+) {
+	guard(&mut env, (), |env| {
+		let value = string(env, &value)?;
+		with(h, |v| v.fill_bitcoin_field(field_id(id)?, &value))
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_inspectBitcoin(
+	mut env: JNIEnv,
+	_this: JObject,
+	h: jlong,
+) -> jni::sys::jobject {
+	use libkeptino::bitcoin::derive::{DescriptorMatch, Network, Script};
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let inspection = with(h, |v| v.inspect_bitcoin())?;
+		let view = inspection.view;
+		let script = match view.account.script {
+			Script::NativeSegwit => "Native SegWit (BIP84)",
+			Script::Taproot => "Taproot (BIP86)",
+		};
+		let network = match view.account.network {
+			Network::Mainnet => "mainnet",
+			Network::Testnet => "testnet",
+		};
+		let account = env
+			.new_string(format!(
+				"{script}, {network}, account {}",
+				view.account.index
+			))
+			.map_err(jni_error)?;
+		let path = env
+			.new_string(view.path.replace('h', "'"))
+			.map_err(jni_error)?;
+		let fingerprint = env.new_string(view.fingerprint).map_err(jni_error)?;
+		let account_key = env.new_string(view.account_key).map_err(jni_error)?;
+		let descriptor = env.new_string(view.descriptor).map_err(jni_error)?;
+		let master_key = env.new_string(view.master_key).map_err(jni_error)?;
+		let addresses = java_strings(env, view.receive)?;
+		let descriptor_state = match inspection.descriptor_match {
+			None => "empty",
+			Some(DescriptorMatch::Match) => "match",
+			Some(DescriptorMatch::Mismatch) => "mismatch",
+			Some(DescriptorMatch::OtherAccount) => "other",
+			Some(DescriptorMatch::Unsupported) => "unsupported",
+		};
+		let descriptor_state = env.new_string(descriptor_state).map_err(jni_error)?;
+		let fingerprint_state = match inspection.fingerprint_match {
+			None => "empty",
+			Some(true) => "match",
+			Some(false) => "mismatch",
+		};
+		let fingerprint_state = env.new_string(fingerprint_state).map_err(jni_error)?;
+		let signature = concat!(
+			"(ZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;",
+			"Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
+			"Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
+		);
+		let args = [
+			JValue::Bool(inspection.with_passphrase.into()),
+			JValue::Bool(inspection.assumed_path.into()),
+			JValue::Object(&account),
+			JValue::Object(&path),
+			JValue::Object(&addresses),
+			JValue::Object(&fingerprint),
+			JValue::Object(&fingerprint_state),
+			JValue::Object(&account_key),
+			JValue::Object(&descriptor),
+			JValue::Object(&descriptor_state),
+			JValue::Object(&master_key),
+		];
+		Ok(env
+			.new_object("com/keptino/app/BitcoinInspection", signature, &args)
+			.map_err(jni_error)?
+			.into_raw())
+	})
 }
 
 #[unsafe(no_mangle)]

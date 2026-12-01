@@ -10,6 +10,7 @@ pub enum Error {
 	/// None of the candidate's security-key slots could be opened.
 	SecurityKeyUnavailable,
 	DifferentVault,
+	Bitcoin(String),
 	SecurityKey(libkeptino::fido::ceremony::Failure),
 	/// A caller-supplied argument is unusable.
 	Invalid(&'static str),
@@ -32,6 +33,7 @@ impl fmt::Display for Error {
 				f,
 				"The local and bucket copies have different salts. To keep the local copy as a generation and open the bucket copy, choose Adopt bucket copy."
 			),
+			Error::Bitcoin(message) => f.write_str(message),
 			Error::SecurityKey(failure) => write!(f, "{failure}"),
 			Error::Invalid(what) => write!(f, "Invalid argument: {what}."),
 			Error::Kdf(what) => write!(f, "Key derivation failure: {what}."),

@@ -15,6 +15,160 @@ import org.junit.Test
 class BitcoinBackupTest {
     @JvmField @Rule val compose = createEmptyComposeRule()
 
+    @Test fun generateAndInspectUseTheSealedWorkingEntry() {
+        val phrase = List(11) { "abandon" }.plus("about").joinToString(" ")
+        val h = Core.open("inspect", byteArrayOf(1), ByteArray(32), null, null, 4096)
+        try {
+            assertThrows(RuntimeException::class.java) { Core.generateRecoveryPhrase(h, 12, false) }
+            assertThrows(RuntimeException::class.java) { Core.inspectBitcoin(h) }
+            Core.setField(h, 10, "bitcoin".toByteArray())
+            assertThrows(RuntimeException::class.java) { Core.inspectBitcoin(h) }
+            assertThrows(RuntimeException::class.java) { Core.generateRecoveryPhrase(h, 15, false) }
+            for (id in listOf(3, 11, 12)) {
+                Core.setField(h, id, "original".toByteArray())
+                assertTrue(Core.holdsBackup(h))
+                assertThrows(RuntimeException::class.java) { Core.generateRecoveryPhrase(h, 12, true) }
+                assertArrayEquals("original".toByteArray(), Core.getField(h, id))
+                Core.setField(h, id, byteArrayOf())
+            }
+            Core.setField(h, 1, "Original".toByteArray())
+            Core.setField(h, 3, phrase.toByteArray())
+            Core.setField(h, 4, "  Café  ".toByteArray())
+            Core.setField(h, 11, "raw(deadbeef)".toByteArray())
+            Core.setField(h, 12, "deadbeef".toByteArray())
+            Core.setField(h, 13, "m/86'/1'/2'".toByteArray())
+            assertEquals(2, Core.commit(h))
+            val tap = Core.inspectBitcoin(h)
+            assertEquals("Taproot (BIP86), testnet, account 2", tap.account)
+            assertTrue(tap.withPassphrase)
+            assertFalse(tap.assumedPath)
+            assertTrue(tap.receive.all { it.startsWith("tb1p") })
+            assertEquals("mismatch", tap.fingerprintState)
+            assertEquals("unsupported", tap.descriptorState)
+            assertThrows(RuntimeException::class.java) { Core.fillBitcoinField(h, 12, tap.fingerprint) }
+            Core.setField(h, 13, "m/44'/0'/0'".toByteArray())
+            assertThrows(RuntimeException::class.java) { Core.inspectBitcoin(h) }
+            Core.setField(h, 3, "badword".toByteArray())
+            val failure = assertThrows(RuntimeException::class.java) { Core.inspectBitcoin(h) }
+            assertFalse(failure.message.orEmpty().contains("badword"))
+            assertTrue(Core.query(h, "Original"))
+            for (count in listOf(12, 24)) {
+                assertTrue(Core.generateRecoveryPhrase(h, count, false))
+                assertEquals("$count words, checksum correct", Core.bitcoinCheck(h, 3)?.message)
+                for (id in listOf(1, 4, 11, 12, 13)) assertEquals(0, Core.getField(h, id).size)
+                assertTrue(Core.query(h, "Original"))
+                assertArrayEquals(phrase.toByteArray(), Core.getField(h, 3))
+                assertArrayEquals("raw(deadbeef)".toByteArray(), Core.getField(h, 11))
+                assertArrayEquals("deadbeef".toByteArray(), Core.getField(h, 12))
+            }
+        } finally { Core.close(h) }
+    }
+
+    @Test fun inspectFillAndGenerateThroughTheEditor() {
+        val credential = DeviceCredential.fromArguments()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val storage = VaultStorage(context)
+        val name = "inspect-" + java.util.UUID.randomUUID()
+        val password = "inspect test".toByteArray()
+        val pepper = ByteArray(32) { 17 }
+        val phrase = List(11) { "abandon" }.plus("about").joinToString(" ")
+        val address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+        val h = Core.open(name, password, pepper, null, null, 4096)
+        try {
+            Core.setField(h, 1, "Vector".toByteArray())
+            Core.setField(h, 10, "bitcoin".toByteArray())
+            Core.setField(h, 3, phrase.toByteArray())
+            assertEquals(2, Core.commit(h))
+            storage.write(name, Core.save(h))
+        } finally { Core.close(h) }
+        try {
+            LegacySettings.write(context, Settings(pepper))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                fun click(text: String) = compose.onNodeWithText(text).performClick()
+                fun scrollClick(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
+                fun icon(text: String) = compose.onNodeWithContentDescription(text).performScrollTo().performClick()
+                fun waitFor(text: String) = compose.waitUntil(30_000) {
+                    compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+                }
+                fun inspect() { scrollClick("Inspect"); waitFor("Receive addresses") }
+                fun fill() {
+                    icon("Fill Path")
+                    icon("Fill Fingerprint")
+                    scrollClick("Details")
+                    icon("Fill Descriptor")
+                    compose.onNodeWithText("Matches the entry’s descriptor").assertExists()
+                }
+                compose.onNodeWithText("Vault name").performTextReplacement(name)
+                compose.onNodeWithText("Master password").performTextReplacement("inspect test")
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                scrollClick("Unlock")
+                credential.enterPin()
+                waitFor("Vector")
+                click("Vector")
+                inspect()
+                compose.onNodeWithText("Assumed because the entry stores no path").assertExists()
+                compose.onNodeWithText("73c5da0a").assertExists()
+                compose.onNodeWithText(address.chunked(4).joinToString(" ")).assertExists()
+                compose.onNodeWithText(phrase).assertDoesNotExist()
+                icon("Copy receive address 0")
+                compose.runOnIdle {
+                    assertEquals(address, context.getSystemService(ClipboardManager::class.java)
+                        .primaryClip?.getItemAt(0)?.text?.toString())
+                }
+                fill()
+                compose.onNodeWithContentDescription("Back to entry").performClick()
+                click("Revert")
+                inspect()
+                compose.onNodeWithContentDescription("Fill Fingerprint").assertExists()
+                scrollClick("Details")
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                compose.onNodeWithText("Receive addresses").assertDoesNotExist()
+                inspect()
+                fill()
+                compose.onNodeWithContentDescription("Back to entry").performClick()
+                icon("Generate recovery phrase")
+                compose.onNodeWithText("12 words").assertIsNotEnabled()
+                click("Cancel")
+                click("Set entry")
+                click("Save")
+                waitFor("Saved locally")
+                click("Vector")
+                icon("Generate recovery phrase")
+                click("24 words")
+                compose.onNodeWithText("24 words, checksum correct").assertExists()
+                click("Hide")
+                compose.onNodeWithText("New entry").assertExists()
+                compose.onNodeWithContentDescription("Back to vault").performClick()
+                compose.onNodeWithContentDescription("Vault actions").performClick()
+                click("New Bitcoin backup")
+                compose.onNodeWithText("Name").performTextInput("Draft")
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                icon("Generate recovery phrase")
+                click("12 words")
+                compose.onNodeWithText("12 words, checksum correct").assertExists()
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                compose.onNodeWithText("Hide").assertDoesNotExist()
+                compose.onNodeWithText("Name").assertTextContains("Draft")
+            }
+            val saved = Core.open(name, password, pepper, storage.read(name), null, 4096)
+            try {
+                assertTrue(Core.query(saved, "Vector"))
+                val view = Core.inspectBitcoin(saved)
+                assertEquals(address, view.receive.first())
+                assertFalse(view.assumedPath)
+                assertEquals("match", view.descriptorState)
+                assertEquals("match", view.fingerprintState)
+                assertFalse(Core.query(saved, "Draft"))
+            } finally { Core.close(saved) }
+        } finally {
+            LegacySettings.clear(context)
+            password.fill(0)
+            pepper.fill(0)
+        }
+    }
+
     @Test fun revealBoundsMalformedPhrasesAndWipesInput() {
         val input = ("x".repeat(1000) + " act".repeat(999)).toByteArray()
         val preview = displayChars(input, numberWords = true)

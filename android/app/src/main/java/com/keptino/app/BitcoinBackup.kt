@@ -34,25 +34,33 @@ private enum class BackupSecret(val id: Int, val label: String) {
 internal fun BitcoinFields(vm: VaultViewModel) {
     var reveal by remember { mutableStateOf<BackupSecret?>(null) }
     var replace by remember { mutableStateOf<BackupSecret?>(null) }
+    var generateInNewEntry by remember { mutableStateOf<Boolean?>(null) }
     var picker by remember { mutableStateOf(false) }
     var consent by remember { mutableStateOf(false) }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                reveal = null; replace = null; picker = false; consent = false
+                reveal = null; replace = null; picker = false; consent = false; generateInNewEntry = null
             }
         }
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
-    Text("Bitcoin backup", style = MaterialTheme.typography.titleLarge)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Bitcoin backup", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+        OutlinedButton(enabled = !vm.busy, onClick = vm::showInspect) { Text("Inspect") }
+    }
     Input("Name", vm.fields[0], { vm.edit(1, it) })
     val edit: (BackupSecret) -> Unit = { field ->
         if (field == BackupSecret.Passphrase) consent = true else replace = field
     }
     val show: (BackupSecret) -> Unit = { reveal = it }
-    BackupRow(BackupSecret.Phrase, edit, show)
+    BackupRow(BackupSecret.Phrase, edit, show) {
+        ActionIcon(R.drawable.action_die, "Generate recovery phrase", enabled = !vm.busy) {
+            vm.chooseRecoveryLength { generateInNewEntry = it }
+        }
+    }
     OutlinedButton(onClick = { picker = true }) { Text("Pick recovery words") }
     BackupRow(BackupSecret.Passphrase, edit, show)
     BackupRow(BackupSecret.Descriptor, edit, show)
@@ -62,6 +70,21 @@ internal fun BitcoinFields(vm: VaultViewModel) {
         if (id != 7) CheckLine(remember(value) { vm.backupCheck(id) })
     }
     BackupRow(BackupSecret.Notes, edit, show)
+    generateInNewEntry?.let { fresh ->
+        AlertDialog(onDismissRequest = { generateInNewEntry = null }, title = { Text("Generate recovery phrase") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("This device makes the recovery phrase. Generate it on your hardware wallet if you want it to originate there.")
+                if (fresh) Text(if (vm.editing) "Set or revert your edits first. The new phrase goes into a new Bitcoin entry."
+                    else "The new phrase goes into a new Bitcoin entry. This backup stays intact.")
+            } },
+            confirmButton = { Row {
+                for (words in listOf(12, 24)) TextButton(enabled = !fresh || !vm.editing, onClick = {
+                    generateInNewEntry = null
+                    vm.generateRecoveryPhrase(words) { reveal = BackupSecret.Phrase }
+                }) { Text("$words words") }
+            } },
+            dismissButton = { TextButton(onClick = { generateInNewEntry = null }) { Text("Cancel") } })
+    }
     if (consent) AlertDialog(onDismissRequest = { consent = false },
         title = { Text("Store the passphrase here?") },
         text = { Text("Anyone who unlocks this vault can read both the recovery phrase and its BIP39 passphrase.") },
@@ -75,9 +98,10 @@ internal fun BitcoinFields(vm: VaultViewModel) {
 }
 
 @Composable
-private fun BackupRow(field: BackupSecret, edit: (BackupSecret) -> Unit, show: (BackupSecret) -> Unit) {
+private fun BackupRow(field: BackupSecret, edit: (BackupSecret) -> Unit, show: (BackupSecret) -> Unit, leadingAction: @Composable () -> Unit = {}) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(field.label, Modifier.weight(1f))
+        leadingAction()
         ActionIcon(R.drawable.action_edit, "Edit ${field.label}") { edit(field) }
         ActionIcon(R.drawable.action_hidden, "Reveal ${field.label}") { show(field) }
     }

@@ -16,6 +16,14 @@ class DifferentVault(message: String) : RuntimeException(message)
 
 data class BackupCheck(val message: String, val problem: Boolean)
 
+/** Public results for a single account. The recovery phrase and passphrase stay in Rust. */
+data class BitcoinInspection(
+    val withPassphrase: Boolean, val assumedPath: Boolean,
+    val account: String, val path: String, val receive: Array<String>,
+    val fingerprint: String, val fingerprintState: String, val accountKey: String,
+    val descriptor: String, val descriptorState: String, val masterKey: String
+)
+
 object Core {
     init { System.loadLibrary("droid") }
     @JvmStatic external fun signR2(put: Boolean, account: String, bucket: String, name: String,
@@ -49,6 +57,10 @@ object Core {
     @JvmStatic external fun finishPreview(h: Long, apply: Boolean)
     @JvmStatic external fun bitcoinWord(prefix: ByteArray): Int
     @JvmStatic external fun bitcoinWordBytes(index: Int): ByteArray
+    @JvmStatic external fun holdsBackup(h: Long): Boolean
+    @JvmStatic external fun generateRecoveryPhrase(h: Long, words: Int, edited: Boolean): Boolean
+    @JvmStatic external fun inspectBitcoin(h: Long): BitcoinInspection
+    @JvmStatic external fun fillBitcoinField(h: Long, field: Int, value: String)
     @JvmStatic external fun bitcoinCheck(h: Long, field: Int): BackupCheck?
     @JvmStatic external fun healthReport(h: Long): Array<String>
     @JvmStatic external fun query(h: Long, q: String): Boolean

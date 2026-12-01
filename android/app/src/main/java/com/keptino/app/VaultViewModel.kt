@@ -87,6 +87,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var revealed by mutableStateOf(setOf<Int>()); private set
     var dirty by mutableStateOf(false); private set
     var healthRows by mutableStateOf<Array<String>?>(null); private set
+    var inspection by mutableStateOf<BitcoinInspection?>(null); private set
+    private var inspectRequest = 0L
     internal var generator by mutableStateOf(GeneratorOptions())
     var keyProtection by mutableStateOf<String?>(null); private set
     private var sessionSync: CloudSession? = null
@@ -315,6 +317,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     private fun refresh() {
+        closeInspect()
         currentEntryName = read(1)
         revealed = emptySet()
         fields = (1..13).map { if (it in 3..5 || it == 11) "" else read(it) }
@@ -409,6 +412,55 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         editing = true
         dirty = true
         status = "Unset edits"
+    }
+
+    fun chooseRecoveryLength(open: (Boolean) -> Unit) = action {
+        if (isBitcoin && inEntry) open(Core.holdsBackup(handle))
+    }
+
+    fun generateRecoveryPhrase(words: Int, reveal: () -> Unit) = action {
+        val fresh = Core.generateRecoveryPhrase(handle, words, editing)
+        if (fresh) refresh()
+        editing = true
+        dirty = true
+        status = if (fresh) "Generated $words words in a new entry. Set entry to keep them."
+                 else "Generated $words words. Set entry to keep them."
+        reveal()
+    }
+
+    fun showInspect() {
+        if (busy || !unlocked || !inEntry || !isBitcoin) return
+        val request = ++inspectRequest
+        val opened = handle
+        task { started ->
+            val result = withContext(Dispatchers.Default) { Core.inspectBitcoin(opened) }
+            if (started == generation && request == inspectRequest) inspection = result
+        }
+    }
+
+    fun closeInspect() {
+        inspectRequest++
+        inspection = null
+    }
+
+    fun fillFromInspection(id: Int) = action {
+        val view = inspection ?: return@action
+        val value = when (id) {
+            11 -> view.descriptor
+            12 -> view.fingerprint
+            13 -> view.path
+            else -> error("Unknown Inspect field")
+        }
+        Core.fillBitcoinField(handle, id, value)
+        if (id != 11) fields = fields.toMutableList().also { it[id - 1] = value }
+        inspection = when (id) {
+            11 -> view.copy(descriptorState = "match")
+            12 -> view.copy(fingerprintState = "match")
+            else -> view.copy(assumedPath = false)
+        }
+        editing = true
+        dirty = true
+        status = "Field filled. Set entry to keep it."
     }
 
     fun backupCheck(id: Int) = Core.bitcoinCheck(handle, id)
@@ -614,6 +666,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         weakOnly = false
         generation++
         closeHealth()
+        closeInspect()
         generator = GeneratorOptions()
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null

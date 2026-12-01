@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
                         accept = { request.complete(true) }, systemKeyboard = { request.complete(false) })
                 }
                 key(handledScreenLock, lockGeneration) {
-                    VaultScreen(vm, ::copySecret, ::lockVault, ::authenticate, { AndroidSecurityKey(this) },
+                    VaultScreen(vm, ::copySecret, ::copyAddress, ::lockVault, ::authenticate, { AndroidSecurityKey(this) },
                         warnings, requestR2) { requestR2 = false }
                 }
             }
@@ -203,7 +203,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStop() {
         super.onStop()
-        if (ready) vm.cancelKeyOperation(background = true)
+        if (ready) { vm.closeInspect(); vm.cancelKeyOperation(background = true) }
     }
     override fun onDestroy() {
         if (ready) {
@@ -243,6 +243,13 @@ class MainActivity : ComponentActivity() {
         if (vm.busy || !vm.unlocked) { vm.report("Unlock and wait for the current operation to finish before copying"); return }
         val text = vm.secret(id)
         if (text.isEmpty()) { vm.report("This field is empty"); return }
+        copyWithTimeout(text)
+    }
+    private fun copyAddress(index: Int) {
+        if (vm.busy || !vm.unlocked) return
+        vm.inspection?.receive?.getOrNull(index)?.let(::copyWithTimeout)
+    }
+    private fun copyWithTimeout(text: String) {
         val token = "Keptino " + java.util.UUID.randomUUID().toString()
         val clip = ClipData.newPlainText(token, text)
         clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
@@ -273,7 +280,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Unit, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey, warnings: List<String>, requestR2: Boolean, handledR2: () -> Unit) {
+private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyAddress: (Int) -> Unit, lock: () -> Unit, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey, warnings: List<String>, requestR2: Boolean, handledR2: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val password = rememberSecretDraft()
@@ -341,6 +348,10 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, lock: () -> Uni
         }
         vm.slots?.let { slots ->
             KeysScreen(vm, slots, authenticate, securityKey, requestLock)
+            return@Surface
+        }
+        vm.inspection?.let { view ->
+            InspectBackup(view, vm.fields[0], vm.status, vm::closeInspect, vm::fillFromInspection, copyAddress)
             return@Surface
         }
         val rows = vm.healthRows

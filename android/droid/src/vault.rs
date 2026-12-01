@@ -5,6 +5,7 @@ use crate::{
 	error::{Error, Result},
 	security::{LockedKey, derive_master_key},
 };
+use libkeptino::bitcoin::derive::{self, DescriptorMatch, PublicView, ViewError};
 use libkeptino::roaming::{self, KeySlot, MAX_SLOTS, UvMode};
 use libkeptino::vault::{KeyStore, MetaEntry};
 use libkeptino::{
@@ -41,6 +42,15 @@ pub enum Commit {
 pub enum BackupCheck {
 	Valid(String),
 	Problem(String),
+}
+
+/// Derived public data and the comparisons against the working entry.
+pub(crate) struct Inspection {
+	pub view: PublicView,
+	pub with_passphrase: bool,
+	pub assumed_path: bool,
+	pub fingerprint_match: Option<bool>,
+	pub descriptor_match: Option<DescriptorMatch>,
 }
 
 pub struct Vault {
@@ -340,6 +350,97 @@ impl Vault {
 		} else if !self.working.set_field(id, text) {
 			return Err(Error::Invalid("field is not editable"));
 		}
+		Ok(())
+	}
+
+	pub(crate) fn holds_backup(&self) -> bool {
+		!self.working.get_fingerprint().trim().is_empty()
+			|| !self.working.get_password().trim().is_empty()
+			|| !self.working.get_descriptor().trim().is_empty()
+	}
+
+	fn require_bitcoin(&self) -> Result<()> {
+		self.working
+			.is_bitcoin()
+			.then_some(())
+			.ok_or(Error::Invalid("select a Bitcoin backup"))
+	}
+
+	/// Returns whether generation started a new working entry.
+	pub(crate) fn generate_recovery_phrase(&mut self, words: usize, edited: bool) -> Result<bool> {
+		self.require_bitcoin()?;
+		let fresh = self.holds_backup();
+		if fresh && edited {
+			return Err(Error::Bitcoin(
+				"Set or revert your edits before generating a recovery phrase in a new entry."
+					.into(),
+			));
+		}
+		let phrase = bitcoin::generate_phrase(words).map_err(|err| match err {
+			bitcoin::GenerateError::Length(_) => Error::Invalid("choose 12 or 24 words"),
+			bitcoin::GenerateError::Randomness => {
+				Error::Bitcoin("The device could not generate a recovery phrase.".into())
+			}
+		})?;
+		if fresh {
+			let mut entry = PasswordEntry::try_new()?;
+			entry.set_bitcoin(true);
+			entry.set_password(&phrase);
+			self.working = entry;
+			self.opened_name = None;
+		} else {
+			self.working.set_password(&phrase);
+		}
+		Ok(fresh)
+	}
+
+	pub(crate) fn inspect_bitcoin(&self) -> Result<Inspection> {
+		self.require_bitcoin()?;
+		let path = self.working.get_derivation_path().trim();
+		let assumed_path = path.is_empty();
+		let (view, with_passphrase) = {
+			let phrase = self.working.get_password();
+			if phrase.trim().is_empty() {
+				return Err(Error::Bitcoin(
+					"Enter a recovery phrase to inspect this backup.".into(),
+				));
+			}
+			let passphrase = self.working.get_pin();
+			let view = derive::public_view(&phrase, &passphrase, if assumed_path { "m/84'/0'/0'" } else { path })
+                .map_err(|err| Error::Bitcoin(match err {
+                    ViewError::Phrase(problem) => format!("Check the recovery phrase. {}.", health::BitcoinProblem::Phrase(problem)),
+                    ViewError::UnsupportedPath => "Inspect supports single-key BIP84 and BIP86 account paths on mainnet or testnet.".into(),
+                    ViewError::InvalidKey => "This recovery phrase derives no valid key at that path.".into(),
+                }))?;
+			(view, !passphrase.is_empty())
+		};
+		let fingerprint = self.working.get_fingerprint().trim();
+		let descriptor = self.working.get_descriptor();
+		Ok(Inspection {
+			with_passphrase,
+			assumed_path,
+			fingerprint_match: (!fingerprint.is_empty())
+				.then(|| derive::fingerprint_matches(fingerprint, &view)),
+			descriptor_match: (!descriptor.trim().is_empty())
+				.then(|| derive::compare_descriptor(&descriptor, &view)),
+			view,
+		})
+	}
+
+	pub(crate) fn fill_bitcoin_field(&mut self, id: u8, value: &str) -> Result<()> {
+		self.require_bitcoin()?;
+		if !matches!(
+			id,
+			field::FINGERPRINT | field::DERIVATION_PATH | field::DESCRIPTOR
+		) {
+			return Err(Error::Invalid("unexpected Inspect field"));
+		}
+		if !self.working.get_field(id).trim().is_empty() {
+			return Err(Error::Bitcoin(
+				"The entry already has a value for this field.".into(),
+			));
+		}
+		self.working.set_field(id, value);
 		Ok(())
 	}
 
