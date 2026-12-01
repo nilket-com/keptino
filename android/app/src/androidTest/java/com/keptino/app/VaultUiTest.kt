@@ -263,6 +263,11 @@ class VaultUiTest {
                 compose.onNodeWithContentDescription("Reveal Password").performScrollTo().performClick()
                 scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
                 scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                scenario.onActivity {
+                    assertTrue(vm.unlocked && vm.revealed.isEmpty() && vm.fields[2].isEmpty())
+                }
+                compose.onNodeWithText("Password").assertTextContains("••••••••")
+                compose.onNodeWithContentDescription("Reveal Password").performScrollTo().performClick()
                 compose.onNodeWithText("Password").assertTextContains("screen-test-secret")
                 device.sleep()
                 try {
@@ -435,16 +440,37 @@ class VaultUiTest {
             val entryRow = hasText(entry) and hasClickAction() and !hasSetTextAction()
             compose.waitUntil(10_000) { compose.onAllNodes(entryRow).fetchSemanticsNodes().isNotEmpty() }
             compose.onNode(entryRow).performClick()
-            compose.onNodeWithContentDescription("Copy Password").performScrollTo().performClick()
+            val passwordField = compose.onNodeWithText("Password")
+            val originalPassword = "hunter2 ünïcödé 🔑"
+            compose.onNodeWithContentDescription("Reveal Password").performScrollTo().performClick()
+            passwordField.performScrollTo().performClick()
+            passwordField.performTextInputSelection(androidx.compose.ui.text.TextRange(0, originalPassword.length))
+            passwordField.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.CopyText)
+            fun checkClip(): String {
+                val clip = requireNotNull(context.getSystemService(android.content.ClipboardManager::class.java).primaryClip)
+                org.junit.Assert.assertEquals(originalPassword, clip.getItemAt(0).text.toString())
+                assertTrue(clip.description.extras.getBoolean("android.content.extra.IS_SENSITIVE"))
+                return clip.description.label.toString().also { assertTrue(it.startsWith("Keptino ")) }
+            }
+            val copyToken = compose.runOnIdle { checkClip() }
+            passwordField.performTextInputSelection(androidx.compose.ui.text.TextRange(0, originalPassword.length))
+            passwordField.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.CutText)
+            compose.runOnIdle { assertTrue(copyToken != checkClip()) }
+            passwordField.performTextReplacement("unsaved password")
+            androidx.test.espresso.Espresso.closeSoftKeyboard()
+            compose.onNodeWithContentDescription("Reveal PIN").performScrollTo().performClick()
             scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
             scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
             compose.waitForIdle()
-            compose.onNodeWithText("Password").assertExists()
+            compose.onNodeWithContentDescription("Reveal Password").assertExists()
+            compose.onNodeWithContentDescription("Reveal PIN").assertExists()
+            passwordField.assertTextContains("••••••••")
             scenario.onActivity { activity ->
                 val clip = activity.getSystemService(android.content.ClipboardManager::class.java).primaryClip
                 org.junit.Assert.assertEquals("hunter2 ünïcödé 🔑", clip?.getItemAt(0)?.text?.toString())
             }
             compose.onNodeWithContentDescription("Reveal Password").performScrollTo().performClick()
+            passwordField.assertTextContains("unsaved password")
             compose.onNodeWithText("Password", substring = false).performTextReplacement("accidental edit")
             compose.onNodeWithText("Revert").performClick()
             compose.onNodeWithContentDescription("Reveal Password").performScrollTo().performClick()

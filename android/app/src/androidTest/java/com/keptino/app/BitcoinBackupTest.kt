@@ -2,6 +2,10 @@ package com.keptino.app
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -14,6 +18,29 @@ import org.junit.Test
 
 class BitcoinBackupTest {
     @JvmField @Rule val compose = createEmptyComposeRule()
+
+    @Test fun busyBackupRowsDisableEditAndReveal() {
+        val busy = mutableStateOf(true)
+        val calls = mutableListOf<String>()
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity -> activity.setContent {
+                Column {
+                    for (field in BackupSecret.entries) BackupRow(field, !busy.value,
+                        { calls += "Edit ${it.label}" }, { calls += "Reveal ${it.label}" })
+                }
+            } }
+            for (field in BackupSecret.entries) for (action in listOf("Edit", "Reveal")) {
+                val icon = compose.onNodeWithContentDescription("$action ${field.label}")
+                icon.assertIsNotEnabled().performTouchInput { click() }
+            }
+            compose.runOnIdle { assertTrue(calls.isEmpty()); busy.value = false }
+            for (field in BackupSecret.entries) for (action in listOf("Edit", "Reveal")) {
+                val label = "$action ${field.label}"
+                compose.onNodeWithContentDescription(label).assertIsEnabled().performClick()
+                compose.runOnIdle { assertEquals(label, calls.last()) }
+            }
+        }
+    }
 
     @Test fun generateAndInspectUseTheSealedWorkingEntry() {
         val phrase = List(11) { "abandon" }.plus("about").joinToString(" ")

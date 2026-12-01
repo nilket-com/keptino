@@ -203,7 +203,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStop() {
         super.onStop()
-        if (ready) { vm.closeInspect(); vm.cancelKeyOperation(background = true) }
+        if (ready) { vm.maskRevealedFields(); vm.closeInspect(); vm.cancelKeyOperation(background = true) }
     }
     override fun onDestroy() {
         if (ready) {
@@ -372,7 +372,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
             return@Surface
         }
         if (vm.unlocked) {
-            if (vm.inEntry && vm.entryKind in listOf(EntryKind.Note, EntryKind.Checklist)) {
+            if (vm.inEntry && vm.entryKind in listOf(EntryKind.Login, EntryKind.Note, EntryKind.Checklist)) {
                 EntryClipboard(copyText) { EntryEditor(vm, copy) { confirmDelete = true } }
             } else if (vm.inEntry) EntryEditor(vm, copy) { confirmDelete = true }
             else VaultList(vm, requestLock, { export.launch("${vm.dbName}.keptino") }, openSettings)

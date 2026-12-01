@@ -25,7 +25,7 @@ import com.keptino.app.ui.theme.Nautilus as N
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 
-private enum class BackupSecret(val id: Int, val label: String) {
+internal enum class BackupSecret(val id: Int, val label: String) {
     Phrase(3, "Recovery phrase"), Passphrase(4, "BIP39 passphrase"),
     Descriptor(11, "Descriptor"), Notes(5, "Wallet notes")
 }
@@ -53,23 +53,25 @@ internal fun BitcoinFields(vm: VaultViewModel) {
     }
     Input("Name", vm.fields[0], { vm.edit(1, it) })
     val edit: (BackupSecret) -> Unit = { field ->
-        if (field == BackupSecret.Passphrase) consent = true else replace = field
+        if (!vm.busy) {
+            if (field == BackupSecret.Passphrase) consent = true else replace = field
+        }
     }
-    val show: (BackupSecret) -> Unit = { reveal = it }
-    BackupRow(BackupSecret.Phrase, edit, show) {
+    val show: (BackupSecret) -> Unit = { if (!vm.busy) reveal = it }
+    BackupRow(BackupSecret.Phrase, !vm.busy, edit, show) {
         ActionIcon(R.drawable.action_die, "Generate recovery phrase", enabled = !vm.busy) {
             vm.chooseRecoveryLength { generateInNewEntry = it }
         }
     }
-    OutlinedButton(onClick = { picker = true }) { Text("Pick recovery words") }
-    BackupRow(BackupSecret.Passphrase, edit, show)
-    BackupRow(BackupSecret.Descriptor, edit, show)
+    OutlinedButton(enabled = !vm.busy, onClick = { picker = true }) { Text("Pick recovery words") }
+    BackupRow(BackupSecret.Passphrase, !vm.busy, edit, show)
+    BackupRow(BackupSecret.Descriptor, !vm.busy, edit, show)
     for ((id, label) in listOf(12 to "Fingerprint", 13 to "Derivation path", 7 to "Tags")) {
         val value = vm.fields[id - 1]
         Input(label, value, { vm.edit(id, it) })
         if (id != 7) CheckLine(remember(value) { vm.backupCheck(id) })
     }
-    BackupRow(BackupSecret.Notes, edit, show)
+    BackupRow(BackupSecret.Notes, !vm.busy, edit, show)
     generateInNewEntry?.let { fresh ->
         AlertDialog(onDismissRequest = { generateInNewEntry = null }, title = { Text("Generate recovery phrase") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -90,7 +92,7 @@ internal fun BitcoinFields(vm: VaultViewModel) {
         text = { Text("Anyone who unlocks this vault can read both the recovery phrase and its BIP39 passphrase.") },
         confirmButton = { TextButton(onClick = { consent = false; replace = BackupSecret.Passphrase }) { Text("Continue") } },
         dismissButton = { TextButton(onClick = { consent = false }) { Text("Cancel") } })
-    reveal?.let { field -> key(field) { RevealBackup(vm, field) { reveal = null } } }
+    if (!vm.busy) reveal?.let { field -> key(field) { RevealBackup(vm, field) { reveal = null } } }
     replace?.let { field -> key(field) {
         ReplaceBackup(field, { replace = null }) { bytes -> vm.replaceSecret(field.id, bytes); replace = null }
     } }
@@ -98,12 +100,12 @@ internal fun BitcoinFields(vm: VaultViewModel) {
 }
 
 @Composable
-private fun BackupRow(field: BackupSecret, edit: (BackupSecret) -> Unit, show: (BackupSecret) -> Unit, leadingAction: @Composable () -> Unit = {}) {
+internal fun BackupRow(field: BackupSecret, enabled: Boolean, edit: (BackupSecret) -> Unit, show: (BackupSecret) -> Unit, leadingAction: @Composable () -> Unit = {}) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(field.label, Modifier.weight(1f))
         leadingAction()
-        ActionIcon(R.drawable.action_edit, "Edit ${field.label}") { edit(field) }
-        ActionIcon(R.drawable.action_hidden, "Reveal ${field.label}") { show(field) }
+        ActionIcon(R.drawable.action_edit, "Edit ${field.label}", enabled) { edit(field) }
+        ActionIcon(R.drawable.action_hidden, "Reveal ${field.label}", enabled) { show(field) }
     }
 }
 

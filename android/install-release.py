@@ -122,9 +122,15 @@ def install_prebuilt(source, tools, adb, user, api, signing, temp):
     apk = temp / "release.apk"
     shutil.copyfile(source, apk)
     pin_file = signing / "release.sha256"
-    pin = release_pin(pin_file) if pin_file.exists() else PUBLISHER_PIN
+    if pin_file.exists():
+        pin = release_pin(pin_file)
+        pin_source = str(pin_file)
+    else:
+        pin = PUBLISHER_PIN
+        pin_source = "built-in publisher pin"
     signer = tools / "apksigner"
     require(certificate(apk, signer, api) == pin, "APK signer differs from the pinned release certificate.")
+    print(f"Verified APK signer using {pin_source}.")
     version, debug = manifest(apk, tools)
     require(version > 0 and not debug, "Expected a non-debuggable release APK.")
     lineage = history(signer, apk, pin, optional=True)
@@ -253,10 +259,14 @@ def main():
     mode.add_argument("--apk", type=Path)
     args = parser.parse_args()
     signing = Path(os.environ.get("KEPTINO_SIGNING_DIR", "~/.config/keptino-signing")).expanduser().resolve()
+    paths = [signing, signing / "release.sha256", signing / "release.lineage"]
     if not args.apk:
-        for path in [signing / "release.p12", signing / "release.sha256", signing / "release.lineage", args.rotate_from]:
-            if path:
-                require(not path.resolve().is_relative_to(ANDROID.parent), "Keep signing materials outside the checkout.")
+        paths.append(signing / "release.p12")
+        if args.rotate_from:
+            paths.append(args.rotate_from)
+    for path in paths:
+        require(not path.resolve().is_relative_to(ANDROID.parent), "Keep signing materials outside the checkout.")
+    if not args.apk:
         require(signing.is_dir(), f"Set up your signing directory at {signing} first. See android/README.md.")
     with tempfile.TemporaryDirectory(dir=None if args.apk else signing) as directory:
         install(args, signing, Path(directory))

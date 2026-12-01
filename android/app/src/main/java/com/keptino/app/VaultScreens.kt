@@ -215,6 +215,9 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
                 }
             }
         }
+        if (vm.entryKind == EntryKind.Checklist && vm.checklistNeedsSave) {
+            Readout("Save before locking to keep these changes.", Modifier.padding(horizontal = 16.dp), N.amber)
+        }
         Row(Modifier.fillMaxWidth().background(N.bar).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Readout(vm.status, Modifier.weight(1f), if (vm.editing) N.amber else N.sky)

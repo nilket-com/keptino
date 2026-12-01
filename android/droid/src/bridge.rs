@@ -10,7 +10,7 @@ use crate::{
 use jni::{
 	JNIEnv,
 	objects::{JByteArray, JObject, JString, JValue},
-	sys::{JNI_VERSION_1_6, jboolean, jbyteArray, jint, jlong, jobjectArray},
+	sys::{JNI_VERSION_1_6, jboolean, jbyteArray, jint, jlong, jobject, jobjectArray},
 };
 use libkeptino::crypto::PEPPER_SIZE;
 use libkeptino::format::KdfParams;
@@ -930,11 +930,11 @@ pub extern "system" fn Java_com_keptino_app_Core_listRows(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_keptino_app_Core_checklistItems(
+pub extern "system" fn Java_com_keptino_app_Core_checklist(
 	mut env: JNIEnv,
 	_: JObject,
 	h: jlong,
-) -> jobjectArray {
+) -> jobject {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let items = with(h, |v| v.checklist())?;
 		let class = env
@@ -958,7 +958,16 @@ pub extern "system" fn Java_com_keptino_app_Core_checklistItems(
 			env.set_object_array_element(&array, index as jint, &row)
 				.map_err(jni_error)?;
 		}
-		Ok(array.into_raw())
+		env.new_object(
+			"com/keptino/app/ChecklistView",
+			"([Lcom/keptino/app/ChecklistItem;Z)V",
+			&[
+				JValue::Object(&array),
+				JValue::Bool(items.is_oversized().into()),
+			],
+		)
+		.map(JObject::into_raw)
+		.map_err(jni_error)
 	})
 }
 

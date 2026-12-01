@@ -10,6 +10,10 @@ pub enum Error {
 	/// None of the candidate's security-key slots could be opened.
 	SecurityKeyUnavailable,
 	DifferentVault,
+	ChecklistFull {
+		current: usize,
+		added: usize,
+	},
 	Bitcoin(String),
 	SecurityKey(libkeptino::fido::ceremony::Failure),
 	/// A caller-supplied argument is unusable.
@@ -32,6 +36,11 @@ impl fmt::Display for Error {
 			Error::DifferentVault => write!(
 				f,
 				"The local and bucket copies have different salts. To keep the local copy as a generation and open the bucket copy, choose Adopt bucket copy."
+			),
+			Error::ChecklistFull { current, added } => write!(
+				f,
+				"Nothing added. {added} new items and {current} existing items exceed the limit of {}.",
+				libkeptino::checklist::MAX_ITEMS
 			),
 			Error::Bitcoin(message) => f.write_str(message),
 			Error::SecurityKey(failure) => write!(f, "{failure}"),

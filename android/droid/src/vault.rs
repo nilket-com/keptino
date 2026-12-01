@@ -409,7 +409,19 @@ impl Vault {
 		let changed = match edit {
 			ChecklistEdit::Toggle(index) => items.toggle(index),
 			ChecklistEdit::Remove(index) => items.remove(index),
-			ChecklistEdit::Add(text) => items.add(text) > 0,
+			ChecklistEdit::Add(text) => {
+				let added = items.add(text);
+				if added == 0 && !items.is_oversized() {
+					let requested = Checklist::count(text);
+					if requested != 0 {
+						return Err(Error::ChecklistFull {
+							current: items.len(),
+							added: requested,
+						});
+					}
+				}
+				added > 0
+			}
 			ChecklistEdit::ClearChecked => items.clear_checked() > 0,
 		};
 		if !changed {
@@ -973,6 +985,33 @@ mod tests {
 		)
 		.unwrap();
 		pepper
+	}
+
+	#[test]
+	fn an_add_that_exceeds_the_limit_keeps_both_checklists_and_the_draft() {
+		use libkeptino::checklist::MAX_ITEMS;
+		let mut vault = open(None, None).unwrap();
+		let body = "old item\r\n".repeat(MAX_ITEMS - 1);
+		vault.set_field(field::NAME, b"inventory").unwrap();
+		vault.set_field(field::NOTE, body.as_bytes()).unwrap();
+		vault.set_field(field::KIND, b"checklist").unwrap();
+		assert_eq!(vault.commit(), Commit::Created);
+		assert!(vault.query("inventory"));
+		vault.set_field(field::NAME, b"draft name").unwrap();
+		assert_eq!(
+			vault.edit_checklist(ChecklistEdit::Add("one\r\n\ntwo")),
+			Err(Error::ChecklistFull {
+				current: MAX_ITEMS - 1,
+				added: 2
+			})
+		);
+		assert_eq!(text(&vault, field::NAME), "draft name");
+		assert_eq!(text(&vault, field::NOTE), body);
+		assert!(!vault.edit_checklist(ChecklistEdit::Add(" \n ")).unwrap());
+		assert!(vault.query("inventory"));
+		assert_eq!(text(&vault, field::NOTE), body);
+		assert!(vault.edit_checklist(ChecklistEdit::Add("one")).unwrap());
+		assert_eq!(vault.checklist().unwrap().len(), MAX_ITEMS);
 	}
 
 	#[test]

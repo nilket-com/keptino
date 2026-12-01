@@ -1,6 +1,10 @@
 package com.keptino.app
 
+import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextRange
+import androidx.lifecycle.Lifecycle
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -27,7 +31,7 @@ class EntryKindsTest {
         try {
             storage.write(name, fixture)
             LegacySettings.write(context, Settings(pepper))
-            ActivityScenario.launch(MainActivity::class.java).use {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 fun click(text: String) = compose.onNodeWithText(text).performClick()
                 fun icon(label: String) = compose.onNodeWithContentDescription(label).performClick()
                 fun waitFor(text: String) = compose.waitUntil(30_000) {
@@ -58,11 +62,19 @@ class EntryKindsTest {
                     assertEquals("Line one\nLine two", clip?.getItemAt(0)?.text.toString())
                     assertTrue(clip!!.description.extras.getBoolean("android.content.extra.IS_SENSITIVE"))
                 }
+                input("Note", "draft body")
+                scenario.moveToState(Lifecycle.State.CREATED)
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                compose.onNodeWithText("draft body").assertDoesNotExist()
+                icon("Reveal Note")
+                compose.onNodeWithText("Note").assertTextContains("draft body")
+                click("Revert")
                 icon("Back to vault")
                 click("shopping")
                 compose.onNodeWithText("Milk").assertIsOff()
                 input("Name", "draft name")
                 click("Milk")
+                compose.onNodeWithText("Save before locking to keep these changes.", substring = true).assertExists()
                 click("Revert")
                 compose.onNodeWithText("Name").assertTextContains("shopping")
                 compose.onNodeWithText("Milk").assertIsOn()
@@ -94,10 +106,91 @@ class EntryKindsTest {
                 val saved = Core.open(name, password.toByteArray(), pepper, storage.read(name), null, 4096)
                 try {
                     assertTrue(Core.query(saved, "shopping"))
-                    assertEquals(listOf("Bread"), Core.checklistItems(saved).map { it.label })
+                    assertEquals(listOf("Bread"), Core.checklist(saved).items.map { it.label })
                     assertTrue(Core.query(saved, "packing"))
-                    assertEquals("Tent", Core.checklistItems(saved).single().label)
+                    assertEquals("Tent", Core.checklist(saved).items.single().label)
                     assertFalse(Core.query(saved, "draft name"))
+                } finally { Core.close(saved) }
+            }
+        } finally {
+            LegacySettings.clear(context)
+            context.filesDir.listFiles { f -> f.name == "$name.revision" || f.name.startsWith("$name.keptino") }
+                ?.forEach { it.delete() }
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("keptino-revision-$name") }
+        }
+    }
+
+    @Test fun checklistLimitThroughTheAddField() {
+        val credential = DeviceCredential.fromArguments()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val storage = VaultStorage(context)
+        val name = "limits-" + java.util.UUID.randomUUID()
+        val master = "checklist fixture".toByteArray()
+        val pepper = ByteArray(32) { 42 }
+        val prefix = (1..4998).joinToString("\n") { "item $it" }
+        val oversized = "$prefix\r\n[x] last checked\r\nplain item\r\nhidden tail\r\n"
+        val handle = Core.open(name, master, pepper, null, null, 4096)
+        try {
+            for ((entry, body) in listOf("inventory" to prefix, "archive" to oversized)) {
+                Core.clear(handle)
+                Core.setField(handle, 1, entry.toByteArray())
+                Core.setField(handle, 5, body.toByteArray())
+                Core.setField(handle, 10, "checklist".toByteArray())
+                Core.commit(handle)
+            }
+            storage.write(name, Core.save(handle))
+        } finally { Core.close(handle) }
+        try {
+            LegacySettings.write(context, Settings(pepper))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val clip = context.getSystemService(ClipboardManager::class.java)
+                compose.onNodeWithText("Vault name").performTextReplacement(name)
+                compose.onNodeWithText("Master password").performTextReplacement(String(master))
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                credential.enterPin()
+                compose.waitUntil(30_000) { compose.onAllNodesWithText("archive").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithText("archive").performClick()
+                compose.onNodeWithText("Read-only checklist.", substring = true).assertExists()
+                compose.onNodeWithText("item 1").assertHasNoClickAction()
+                compose.onNodeWithText("Add item").assertDoesNotExist()
+                compose.onNodeWithText("Clear checked").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Remove item 1").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Back to vault").performClick()
+                compose.onNodeWithText("inventory").performClick()
+                val field = compose.onNodeWithText("Add item")
+                fun paste(value: String, selection: TextRange) {
+                    field.performScrollTo().performClick()
+                    field.performTextInputSelection(selection)
+                    scenario.onActivity { clip.setPrimaryClip(ClipData.newPlainText("fixture", value)) }
+                    field.performSemanticsAction(SemanticsActions.PasteText)
+                    androidx.test.espresso.Espresso.closeSoftKeyboard()
+                }
+                field.performTextReplacement("Tea")
+                paste("\nMilk\nEggs", TextRange(3))
+                field.assertTextContains("Tea\nMilk\nEggs")
+                compose.onNodeWithContentDescription("Add to checklist").performClick()
+                compose.onNodeWithText("Nothing added.", substring = true).assertExists()
+                field.assertTextContains("Tea\nMilk\nEggs")
+                paste("Bread\nJam", TextRange(0, "Tea\nMilk\nEggs".length))
+                field.assertTextContains("Bread\nJam")
+                compose.onNodeWithContentDescription("Add to checklist").performClick()
+                compose.onNodeWithText("0 / 5000 checked").assertExists()
+                compose.onNodeWithText("item 1").performClick()
+                compose.onNodeWithContentDescription("Back to vault").performClick()
+                compose.onNodeWithText("Save").performClick()
+                compose.waitUntil(30_000) { compose.onAllNodesWithText("Saved locally").fetchSemanticsNodes().isNotEmpty() }
+                val saved = Core.open(name, master, pepper, storage.read(name), null, 4096)
+                try {
+                    assertTrue(Core.query(saved, "archive"))
+                    assertTrue(Core.checklist(saved).oversized)
+                    assertArrayEquals(oversized.toByteArray(), Core.getField(saved, 5))
+                    assertTrue(Core.query(saved, "inventory"))
+                    val full = Core.checklist(saved)
+                    assertFalse(full.oversized)
+                    assertEquals(5000, full.items.size)
+                    assertTrue(full.items.first().checked)
+                    assertEquals(listOf("Bread", "Jam"), full.items.takeLast(2).map { it.label })
                 } finally { Core.close(saved) }
             }
         } finally {

@@ -94,7 +94,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var fields by mutableStateOf(List(13) { "" }); private set
     internal val entryKind get() = EntryKind.fromWire(fields[9])
     val isBitcoin get() = entryKind == EntryKind.Bitcoin
-    var checklistItems by mutableStateOf(emptyList<ChecklistItem>()); private set
+    var checklist by mutableStateOf<ChecklistView?>(null); private set
+    internal val checklistNeedsSave get() = currentEntryName in pendingNames
     var olderSecretFields by mutableStateOf(emptyList<Int>()); private set
     var revealed by mutableStateOf(setOf<Int>()); private set
     var dirty by mutableStateOf(false); private set
@@ -342,7 +343,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 else -> read(it)
             }
         }
-        checklistItems = if (kind == EntryKind.Checklist) Core.checklistItems(handle).asList() else emptyList()
+        checklist = if (kind == EntryKind.Checklist) Core.checklist(handle) else null
         olderSecretFields = if (kind == EntryKind.Note || kind == EntryKind.Checklist)
             listOf(3, 4).filter { Core.hasField(handle, it) } else emptyList()
     }
@@ -367,7 +368,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         inEntry = true
         status = "New entry"
     }
-    internal fun editChecklist(change: ChecklistAction, index: Int = 0, label: String = "") = action {
+    internal fun editChecklist(change: ChecklistAction, index: Int = 0, label: String = "", onChanged: () -> Unit = {}) = action {
         if (!Core.editChecklist(handle, change.code, index, label)) return@action
         dirty = true
         if (currentEntryName.isEmpty()) {
@@ -375,9 +376,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             status = "Unset edits"
         } else {
             pendingNames = pendingNames + currentEntryName
-            status = if (editing) "Items set. Name or tags have unset edits." else "Items set. Save to keep them."
+            status = if (editing) "Items set. Name or tags have unset edits." else "Items set."
         }
-        checklistItems = Core.checklistItems(handle).asList()
+        checklist = Core.checklist(handle)
+        onChanged()
     }
 
     fun leaveEntry() = action {
@@ -507,6 +509,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun backupBytes(id: Int): ByteArray {
         check(unlocked && !busy && isBitcoin && (id in 3..5 || id == 11))
         return Core.getField(handle, id)
+    }
+
+    internal fun maskRevealedFields() {
+        if (revealed.isEmpty()) return
+        fields = fields.toMutableList().also { display -> revealed.forEach { display[it - 1] = "" } }
+        revealed = emptySet()
     }
 
     fun reveal(id: Int) = action {
@@ -719,7 +727,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
         heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
-        checklistItems = emptyList(); olderSecretFields = emptyList()
+        checklist = null; olderSecretFields = emptyList()
         handle = 0; unlocked = false; fields = List(13) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"
     }

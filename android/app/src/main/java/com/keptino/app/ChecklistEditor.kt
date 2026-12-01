@@ -16,6 +16,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.isSensitiveData
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -63,12 +66,12 @@ internal fun OlderLoginFields(vm: VaultViewModel, copy: (Int) -> Unit) {
 internal fun ChecklistEditor(vm: VaultViewModel, copy: (Int) -> Unit, modifier: Modifier) {
     var added by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
-    val items = vm.checklistItems
+    val checklist = vm.checklist ?: return
+    val items = checklist.items.asList()
     val checked = remember(items) { items.count { it.checked } }
     fun add() {
         if (added.isNotBlank()) {
-            vm.editChecklist(ChecklistAction.Add, label = added)
-            added = ""
+            vm.editChecklist(ChecklistAction.Add, label = added) { added = "" }
         }
     }
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp),
@@ -80,11 +83,14 @@ internal fun ChecklistEditor(vm: VaultViewModel, copy: (Int) -> Unit, modifier: 
             }
         }
         item {
+            if (checklist.oversized) {
+                Text("Read-only checklist. Showing the first %,d items.".format(items.size), color = N.amber)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Readout("$checked / ${items.size} checked", Modifier.weight(1f))
-                TextButton(enabled = checked > 0, onClick = { confirmClear = true }) { Text("Clear checked") }
+                if (!checklist.oversized) TextButton(enabled = checked > 0, onClick = { confirmClear = true }) { Text("Clear checked") }
             }
-            OutlinedTextField(added, { added = it }, label = { Text("Add item") }, modifier = Modifier.fillMaxWidth(),
+            if (!checklist.oversized) OutlinedTextField(added, { added = it }, label = { Text("Add item") }, modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.small, maxLines = 3,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { add() }),
@@ -92,14 +98,18 @@ internal fun ChecklistEditor(vm: VaultViewModel, copy: (Int) -> Unit, modifier: 
         }
         itemsIndexed(items) { index, item ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(value = item.checked,
+                val toggle = if (checklist.oversized) Modifier.semantics(mergeDescendants = true) {
+                    role = Role.Checkbox
+                    toggleableState = ToggleableState(item.checked)
+                } else Modifier.toggleable(value = item.checked,
                     role = Role.Checkbox, onValueChange = { vm.editChecklist(ChecklistAction.Toggle, index) })
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).then(toggle)
                     .semantics { isSensitiveData = true }, verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(item.checked, onCheckedChange = null)
                     Text(item.label, Modifier.padding(start = 10.dp), color = if (item.checked) N.muted else N.text,
                         textDecoration = if (item.checked) TextDecoration.LineThrough else null)
                 }
-                ActionIcon(R.drawable.action_delete, "Remove item ${index + 1}", tint = N.muted) {
+                if (!checklist.oversized) ActionIcon(R.drawable.action_delete, "Remove item ${index + 1}", tint = N.muted) {
                     vm.editChecklist(ChecklistAction.Remove, index)
                 }
             }
