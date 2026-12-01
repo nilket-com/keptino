@@ -33,6 +33,9 @@ pub enum Message {
 	CopyPassword,
 	CopyPin,
 	CopyNote,
+	/// A revealed field copied or cut its own selection, through the timed
+	/// clipboard (ADR 0078).
+	SelectionCopied,
 	DbNameChanged(String),
 	DbPasswordChanged(Zeroizing<String>),
 	DbPasswordConfirmChanged(Zeroizing<String>),
@@ -99,6 +102,8 @@ pub enum Message {
 	ChecklistRemove(usize),
 	ChecklistAddInput(Zeroizing<String>),
 	ChecklistAdd,
+	/// Several lines were pasted into the Add field; each is an item.
+	ChecklistPaste(Zeroizing<String>),
 	ChecklistClearChecked,
 	BitcoinDescriptorInput(Zeroizing<String>),
 	BitcoinFingerprintInput(String),

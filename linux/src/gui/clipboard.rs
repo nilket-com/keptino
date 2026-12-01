@@ -17,6 +17,10 @@ use zeroize::Zeroizing;
 
 type Hash = blake3::Hash;
 
+/// How long a copied secret stays on the clipboard.
+pub const COPY_TIMEOUT: Duration =
+	Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 20 });
+
 /// Hash of the text Keptino last placed on the clipboard while a wipe of it
 /// is still owed. Shared by the copy threads and the lock path, so a wipe
 /// never clobbers a newer copy and a lock can finish an early one.

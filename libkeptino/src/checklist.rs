@@ -5,9 +5,17 @@
 //! open item, and an empty line is no item. What is written is always the
 //! one form above. Nothing here does I/O; the heads pass the note in and
 //! store what `render` returns.
+//!
+//! A checklist holds at most [`MAX_ITEMS`] items (ADR 0078). A note with
+//! more reads as an oversized list: its first items, for showing, and no
+//! edit. It is never written, so the note it came from stays as it is.
 
 use std::fmt;
 use zeroize::Zeroizing;
+
+/// The most items a checklist holds. A list is drawn whole, and a note can
+/// carry millions of lines, so the reader stops here.
+pub const MAX_ITEMS: usize = 5000;
 
 const OPEN: &str = "[ ]";
 const CHECKED: &str = "[x]";
@@ -43,18 +51,20 @@ impl Item {
 		})
 	}
 
-	/// The item a line holds, if any. A mark counts only when it stands
-	/// alone or whitespace follows it, so `[x]ray` is an open item.
-	fn parse(line: &str) -> Option<Self> {
+	/// The mark and text of the item a line holds, if any, borrowed from
+	/// the line. A mark counts only when it stands alone or whitespace
+	/// follows it, so `[x]ray` is an open item.
+	fn read(line: &str) -> Option<(bool, &str)> {
 		let line = line.trim();
 		for (mark, done) in MARKS {
 			if let Some(rest) = line.strip_prefix(mark)
 				&& (rest.is_empty() || rest.starts_with(char::is_whitespace))
 			{
-				return Self::new(done, rest);
+				let text = rest.trim();
+				return (!text.is_empty()).then_some((done, text));
 			}
 		}
-		Self::new(false, line)
+		(!line.is_empty()).then_some((false, line))
 	}
 }
 
@@ -62,18 +72,58 @@ impl Item {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checklist {
 	items: Vec<Item>,
+	/// The text held more than `MAX_ITEMS` items. `items` are the first of
+	/// them, and nothing changes or writes this list.
+	oversized: bool,
 }
 
 impl Checklist {
-	/// Reads any text as a checklist. Nothing is refused.
+	/// Reads any text as a checklist. Nothing is refused. Text with more
+	/// than `MAX_ITEMS` items reads as an oversized list of the first
+	/// `MAX_ITEMS`; the reader stops there, so no longer list is ever built.
 	pub fn parse(text: &str) -> Self {
-		Self {
-			items: text.split(LINE_BREAKS).filter_map(Item::parse).collect(),
-		}
+		let mut lines = text.split(LINE_BREAKS).filter_map(Item::read);
+		let items = lines
+			.by_ref()
+			.take(MAX_ITEMS)
+			.filter_map(|(done, text)| Item::new(done, text))
+			.collect();
+		// One item more makes the list oversized. It is only looked at,
+		// never copied: it may be nearly the whole note.
+		let oversized = lines.next().is_some();
+		Self { items, oversized }
+	}
+
+	/// Whether the text this was read from holds more items than are here.
+	/// Such a list is read-only: every edit refuses, and
+	/// `PasswordEntry::set_checklist` does not store it.
+	pub fn is_oversized(&self) -> bool {
+		self.oversized
+	}
+
+	/// How many items `add` would append for `text`.
+	pub fn count(text: &str) -> usize {
+		text.split(LINE_BREAKS)
+			.filter(|line| !line.trim().is_empty())
+			.count()
+	}
+
+	/// Whether `add` would take `text`: the list is not oversized and all
+	/// of the text's items fit.
+	pub fn has_room_for(&self, text: &str) -> bool {
+		!self.oversized
+			&& text
+				.split(LINE_BREAKS)
+				.filter(|line| !line.trim().is_empty())
+				.take(MAX_ITEMS + 1)
+				.count()
+				<= MAX_ITEMS - self.items.len()
 	}
 
 	/// The text to store: one marked line per item, no line after the last.
-	/// Reading it back gives these items again.
+	/// Reading it back gives these items again. For an oversized list this
+	/// is only the items shown; it is not what the list was read from, and
+	/// is not to be stored.
 	pub fn render(&self) -> Zeroizing<String> {
 		// Sized once, so no shorter copy of the text is left behind.
 		let size = self
@@ -113,6 +163,9 @@ impl Checklist {
 	/// Checks an open item or opens a checked one; `false` when there is no
 	/// item at `index`.
 	pub fn toggle(&mut self, index: usize) -> bool {
+		if self.oversized {
+			return false;
+		}
 		match self.items.get_mut(index) {
 			Some(item) => {
 				item.done = !item.done;
@@ -124,8 +177,14 @@ impl Checklist {
 
 	/// Appends open items, one for each line of `text` that is not blank,
 	/// and says how many. The text is taken as it is: a leading `[x]` is
-	/// part of the item, not a mark.
+	/// part of the item, not a mark. All of the text's items are added or
+	/// none: when they do not all fit under `MAX_ITEMS` nothing is added,
+	/// so a paste is never cut short. `has_room_for` tells that apart from
+	/// blank text.
 	pub fn add(&mut self, text: &str) -> usize {
+		if !self.has_room_for(text) {
+			return 0;
+		}
 		let before = self.items.len();
 		self.items.extend(
 			text.split(LINE_BREAKS)
@@ -139,6 +198,9 @@ impl Checklist {
 	/// there is no such item or the text is blank: an item is removed with
 	/// `remove`, not by emptying it.
 	pub fn set_text(&mut self, index: usize, text: &str) -> bool {
+		if self.oversized {
+			return false;
+		}
 		let Some(item) = self.items.get_mut(index) else {
 			return false;
 		};
@@ -161,7 +223,7 @@ impl Checklist {
 
 	/// Removes the item at `index`; `false` when there is none.
 	pub fn remove(&mut self, index: usize) -> bool {
-		if index >= self.items.len() {
+		if self.oversized || index >= self.items.len() {
 			return false;
 		}
 		self.items.remove(index);
@@ -170,6 +232,9 @@ impl Checklist {
 
 	/// Removes every checked item and says how many went.
 	pub fn clear_checked(&mut self) -> usize {
+		if self.oversized {
+			return 0;
+		}
 		let before = self.items.len();
 		self.items.retain(|item| !item.done);
 		before - self.items.len()
@@ -360,6 +425,63 @@ mod tests {
 			assert_eq!(Checklist::parse(&written), list, "{text:?}");
 			assert_eq!(*Checklist::parse(&written).render(), *written);
 		}
+	}
+
+	fn lines(count: usize) -> String {
+		(0..count)
+			.map(|line| format!("[x] item {line}"))
+			.collect::<Vec<_>>()
+			.join("\n")
+	}
+
+	#[test]
+	fn a_list_holds_five_thousand_items_and_no_more() {
+		// Exactly the limit is an ordinary list.
+		let mut full = Checklist::parse(&lines(MAX_ITEMS));
+		assert_eq!((full.len(), full.is_oversized()), (MAX_ITEMS, false));
+		assert_eq!(*full.render(), lines(MAX_ITEMS));
+		// It is full: nothing more is added, and it is still edited.
+		assert!(!full.has_room_for("one more"));
+		assert_eq!(full.add("one more"), 0);
+		assert_eq!(full.len(), MAX_ITEMS);
+		assert!(full.toggle(0) && full.remove(MAX_ITEMS - 1));
+		assert!(full.has_room_for("one more") && !full.has_room_for("two\nmore"));
+		assert_eq!(full.add("one more"), 1);
+
+		// A paste is added whole or not at all, never cut short.
+		let mut list = Checklist::parse(&lines(MAX_ITEMS - 3));
+		let before = list.clone();
+		assert_eq!(Checklist::count("a\n\nb\r\nc\n \nd"), 4);
+		assert!(!list.has_room_for("a\n\nb\r\nc\n \nd"));
+		assert_eq!(list.add("a\n\nb\r\nc\n \nd"), 0);
+		assert_eq!(list, before, "a paste that does not fit changes nothing");
+		assert!(list.has_room_for("a\nb\nc"));
+		assert_eq!(list.add("a\nb\nc"), 3);
+		assert_eq!(list.len(), MAX_ITEMS);
+		// Blank text has room and adds nothing.
+		assert!(list.has_room_for(" \n") && list.add(" \n") == 0);
+	}
+
+	#[test]
+	fn a_note_with_more_items_reads_as_an_oversized_read_only_list() {
+		for extra in [1, 2, 7 * MAX_ITEMS] {
+			let text = lines(MAX_ITEMS + extra);
+			let mut list = Checklist::parse(&text);
+			assert!(list.is_oversized());
+			// The first items are there to show, and no more were built.
+			assert_eq!(list.len(), MAX_ITEMS);
+			assert!(list.items.capacity() <= 2 * MAX_ITEMS);
+			assert_eq!(list.items()[MAX_ITEMS - 1].text.as_str(), "item 4999");
+			// Every edit refuses and leaves it as it was read.
+			let before = list.clone();
+			assert!(!list.toggle(0) && !list.remove(0) && !list.set_text(0, "x"));
+			assert_eq!((list.add("x"), list.clear_checked()), (0, 0));
+			assert!(!list.has_room_for("x") && !list.has_room_for(""));
+			assert_eq!(list, before);
+		}
+		// Blank lines and stray marks are not items and do not count.
+		let padded = format!("{}\n\n[ ]\n \n", lines(MAX_ITEMS));
+		assert!(!Checklist::parse(&padded).is_oversized());
 	}
 
 	#[test]

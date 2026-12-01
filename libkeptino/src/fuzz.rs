@@ -4,7 +4,7 @@
 //! libFuzzer crate in `fuzz/` calls these, and the smoke test below runs
 //! them over seeds and deterministic mutations in every `cargo test`.
 
-use crate::checklist::Checklist;
+use crate::checklist::{Checklist, MAX_ITEMS};
 use crate::crypto;
 use crate::format::{self, Envelope, FieldAtlas, KdfParams};
 use crate::roaming::KeySlot;
@@ -77,12 +77,27 @@ pub fn slot(data: &[u8]) {
 
 /// The note of a checklist entry (ADR 0075), which any build may have
 /// edited as free text. Every text reads; what is written reads back as the
-/// same items and grows by no more than a mark for each item.
+/// same items and grows by no more than a mark for each item. Text with more
+/// than the limit of items reads as a list no edit changes (ADR 0078).
 pub fn checklist(data: &[u8]) {
 	let Ok(text) = std::str::from_utf8(data) else {
 		return;
 	};
-	let list = Checklist::parse(text);
+	let mut list = Checklist::parse(text);
+	assert!(list.len() <= MAX_ITEMS, "no list longer than the limit");
+	if list.is_oversized() {
+		// Read-only: every edit refuses and the list stays as read.
+		let read = list.clone();
+		assert!(!list.toggle(0) && !list.remove(0) && !list.set_text(0, "x"));
+		assert_eq!((list.add("x"), list.clear_checked()), (0, 0));
+		assert_eq!(list, read);
+		return;
+	}
+	// A paste is added whole or not at all.
+	let (before, pasted) = (list.len(), Checklist::count(text));
+	let added = list.clone().add(text);
+	let fits = before + pasted <= MAX_ITEMS;
+	assert_eq!(added, if fits { pasted } else { 0 });
 	for item in list.items() {
 		assert!(!item.text.is_empty(), "no empty item");
 		assert_eq!(item.text.trim(), item.text.as_str(), "no outer whitespace");
@@ -369,6 +384,17 @@ mod tests {
 			seeds.push(auth_data);
 		}
 		seeds
+	}
+
+	#[test]
+	fn the_checklist_target_holds_at_the_item_limit() {
+		// Too slow to mutate hundreds of times with the seeds, so the limit
+		// is met here once from each side: full, one over, far over, and a
+		// full list whose own text would be pasted into it.
+		for lines in [MAX_ITEMS - 1, MAX_ITEMS, MAX_ITEMS + 1, 3 * MAX_ITEMS] {
+			checklist(&b"x\n".repeat(lines));
+		}
+		checklist(&b"[x] y\r\n\r\n".repeat(MAX_ITEMS / 2 + 1));
 	}
 
 	#[test]

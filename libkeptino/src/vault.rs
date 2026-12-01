@@ -556,9 +556,13 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn checklist(&self) -> Checklist {
 		Checklist::parse(&self.get_note())
 	}
-	/// Stores the items of a checklist entry as its note.
+	/// Stores the items of a checklist entry as its note. An oversized list
+	/// holds only the first items of the note it was read from, so it is
+	/// not stored and the note stays whole (ADR 0078).
 	pub fn set_checklist(&mut self, items: &Checklist) {
-		self.set_note(&items.render());
+		if !items.is_oversized() {
+			self.set_note(&items.render());
+		}
 	}
 	/// What the entry holds.
 	pub fn kind(&self) -> EntryKind {
@@ -722,7 +726,8 @@ impl<K: KeyStore> Store<K> {
 	pub fn deserialize(data: &[u8]) -> Result<Self, OpenError> {
 		let memory = |err: K::Error| OpenError::Memory(err.to_string());
 		let mut store = Self::try_new().map_err(memory)?;
-		for (tag, fields) in format::deserialize_entries(data).map_err(OpenError::Format)? {
+		for (tag, record) in format::deserialize_records(data).map_err(OpenError::Format)? {
+			let fields = FieldAtlas::deserialize(record).map_err(OpenError::Format)?;
 			match tag {
 				TAG_META => store.set_meta_entry(MetaEntry::from(fields)),
 				TAG_PASSWORD => {
@@ -746,7 +751,19 @@ impl<K: KeyStore> Store<K> {
 							kind,
 						)
 					});
-					store.store_password_record(&name, &tags, kind, &fields.serialize(), row);
+					// A record of a later kind is kept exactly as it was
+					// written (ADR 0078): the order of its fields, or a
+					// field given twice, may mean something to the build
+					// that wrote it, and parsing sorts and merges them.
+					// Every other record is kept as parsed, as before.
+					let parsed;
+					let kept = if kind == EntryKind::Unknown {
+						record
+					} else {
+						parsed = fields.serialize();
+						&parsed[..]
+					};
+					store.store_password_record(&name, &tags, kind, kept, row);
 				}
 				_ => return Err(OpenError::Format(FormatError::Damaged)),
 			}
@@ -2708,6 +2725,102 @@ pub(crate) mod tests {
 		assert!(store.delete_password_entry("passport"));
 		assert_eq!(store.entry_kind("passport"), None);
 		assert_eq!(store.replaces("passport", EntryKind::Login), Replace::New);
+	}
+
+	#[test]
+	fn an_unknown_kind_keeps_fields_out_of_order_and_given_twice() {
+		// Field records are written as entry records are, so this builds a
+		// record no parse-and-write round trip would give back: ids out of
+		// order, and one id twice.
+		let record = format::serialize_entries(
+			[
+				(40, &b"second of a pair"[..]),
+				(field::KIND, &b"document"[..]),
+				(field::TAGS, &b"travel"[..]),
+				(40, &b"first of a pair"[..]),
+				(field::NAME, &b"passport"[..]),
+				(field::PASSWORD, &b"document number"[..]),
+			]
+			.into_iter(),
+		);
+		assert_ne!(
+			*FieldAtlas::deserialize(&record).unwrap().serialize(),
+			*record,
+			"parsing reorders and merges"
+		);
+		let mut login = FieldAtlas::default();
+		login.set(field::NAME, b"bank");
+		login.set(field::PASSWORD, b"hunter2");
+		let login = login.serialize();
+		let data = format::serialize_entries(
+			[(TAG_PASSWORD, &login[..]), (TAG_PASSWORD, &record[..])].into_iter(),
+		);
+
+		let mut store = Store::<HeapKey>::deserialize(&data).unwrap();
+		assert_eq!(*store.serialize(), *data, "written back as read");
+		// It is still found and shown by what the parse reads.
+		assert_eq!(store.entry_kind("passport"), Some(EntryKind::Unknown));
+		assert_eq!(store.find("travel"), vec!["passport".to_string()]);
+		let entry = store.get_password_entry_by_name("passport").unwrap();
+		assert_eq!(
+			(entry.kind_text(), entry.get_tags()),
+			("document", "travel")
+		);
+
+		// Work on the entries beside it leaves its bytes alone.
+		let mut bank = store.get_password_entry_by_name("bank").unwrap();
+		bank.set_password("changed");
+		assert!(store.set_password_entry(bank));
+		assert!(!store.set_password_entry(entry));
+		let written = store.serialize();
+		assert!(
+			written
+				.windows(record.len())
+				.any(|part| part == &record[..]),
+			"the record is in the vault byte for byte"
+		);
+		let again = Store::<HeapKey>::deserialize(&written).unwrap();
+		assert_eq!(*again.serialize(), *written);
+	}
+
+	#[test]
+	fn an_oversized_checklist_is_never_written_over() {
+		use crate::checklist::MAX_ITEMS;
+		let body = (0..MAX_ITEMS + 2)
+			.map(|line| format!("line {line}"))
+			.collect::<Vec<_>>()
+			.join("\n");
+		let mut entry = Entry::new();
+		entry.set_name("inventory");
+		assert!(entry.set_kind(EntryKind::Checklist));
+		entry.set_note(&body);
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		assert!(store.set_password_entry(entry));
+
+		// Opened, its items are read-only, and storing them is refused: the
+		// note is not replaced by the items shown.
+		let mut entry = store.get_password_entry_by_name("inventory").unwrap();
+		let mut items = entry.checklist();
+		assert!(items.is_oversized() && items.len() == MAX_ITEMS);
+		assert!(!items.toggle(0) && items.add("x") == 0);
+		entry.set_checklist(&items);
+		assert_eq!(*entry.get_note(), body);
+		// Its name and tags are still set, with the body whole.
+		entry.set_tags("stock");
+		assert!(store.set_password_entry(entry));
+		let kept = store.get_password_entry_by_name("inventory").unwrap();
+		assert_eq!(
+			(kept.get_tags(), kept.get_note().as_str()),
+			("stock", &body[..])
+		);
+		let reopened = Store::<HeapKey>::deserialize(&store.serialize()).unwrap();
+		assert_eq!(
+			*reopened
+				.get_password_entry_by_name("inventory")
+				.unwrap()
+				.get_note(),
+			body
+		);
 	}
 
 	#[test]

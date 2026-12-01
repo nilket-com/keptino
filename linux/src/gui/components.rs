@@ -6,6 +6,8 @@
 use crate::gui::keypad::{self, Keypad, Layer, Target};
 use crate::gui::no_copy::no_copy;
 use crate::gui::note_box::{self, note_box};
+use crate::gui::paste_lines::paste_lines;
+use crate::gui::timed_copy::timed_copy;
 use crate::gui::{
 	messages::{InspectField, ListFilter, Message},
 	state::{GeneratorChoice, Inspect, KeysScreen, StoredFingerprint, StrengthForm},
@@ -24,6 +26,7 @@ use iced::{
 	},
 };
 use libkeptino::bitcoin::derive::{DescriptorMatch, Network, Script};
+use libkeptino::checklist::{Checklist, MAX_ITEMS};
 use libkeptino::roaming::UvMode;
 use libkeptino::vault::EntryKind;
 use libkeptino::{bitcoin, generator, health};
@@ -983,8 +986,38 @@ fn note_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 
 const CHECK_SIZE: u32 = 26;
 
-/// The box before a checklist item: lit, with an x, when checked.
-fn check_box<'a>(done: bool, msg: Message) -> Element<'a, Message> {
+/// What the status and the checklist say once its ticks are in the vault
+/// and not yet in the file: a lock, by hand or by the idle timer, discards
+/// what is not saved (ADR 0063), ticks included (ADR 0078).
+pub const SAVE_BEFORE_LOCKING: &str = "Save before locking to keep these changes.";
+
+/// A count with its thousands grouped: 5,000.
+pub fn grouped_count(count: usize) -> String {
+	if count < 1000 {
+		count.to_string()
+	} else {
+		format!("{},{:03}", grouped_count(count / 1000), count % 1000)
+	}
+}
+
+/// What an oversized checklist says of itself (ADR 0078).
+pub fn oversized_note() -> String {
+	format!(
+		"This checklist has more than {} items. It is shown read-only, its first {} items only, and is kept exactly as it is.",
+		grouped_count(MAX_ITEMS),
+		grouped_count(MAX_ITEMS)
+	)
+}
+
+/// Whether Clear checked has anything to do: a checked item, in a list
+/// that can change.
+fn clearable(items: &Checklist) -> bool {
+	!items.is_oversized() && items.checked() > 0
+}
+
+/// The box before a checklist item: lit, with an x, when checked. Without a
+/// message it takes no press.
+fn check_box<'a>(done: bool, msg: Option<Message>) -> Element<'a, Message> {
 	button(
 		text(if done { "x" } else { "" })
 			.size(14)
@@ -1011,7 +1044,7 @@ fn check_box<'a>(done: bool, msg: Message) -> Element<'a, Message> {
 		},
 		..button::Style::default()
 	})
-	.on_press(msg)
+	.on_press_maybe(msg)
 	.into()
 }
 
@@ -1020,7 +1053,14 @@ fn check_box<'a>(done: bool, msg: Message) -> Element<'a, Message> {
 /// belongs in a note. Checked items dim and stay where they are.
 fn checklist_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	let items = view.entry.checklist();
+	// An oversized checklist is shown, its first items only, and takes no
+	// press: no tick, no remove, no Add field (ADR 0078).
+	let editable = !items.is_oversized();
 	let mut rows = column![].spacing(4);
+	if !editable {
+		rows = rows
+			.push(container(text(oversized_note()).size(14).color(colors::AMBER)).padding([4, 0]));
+	}
 	if items.is_empty() {
 		rows = rows.push(
 			container(
@@ -1045,18 +1085,22 @@ fn checklist_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		.wrapping(text::Wrapping::WordOrGlyph)
 		.on_link_click(|_: ()| Message::None)
 		.into();
-		rows = rows.push(
-			row![
-				check_box(item.done, Message::ChecklistToggle(index)),
-				container(label).width(Fill),
-				hint(
-					outline_glyph_button("×", false, Message::ChecklistRemove(index)),
-					"Remove this item"
-				),
-			]
-			.spacing(10)
-			.align_y(Center),
-		);
+		let mut line = row![
+			check_box(
+				item.done,
+				editable.then_some(Message::ChecklistToggle(index))
+			),
+			container(label).width(Fill),
+		]
+		.spacing(10)
+		.align_y(Center);
+		if editable {
+			line = line.push(hint(
+				outline_glyph_button("×", false, Message::ChecklistRemove(index)),
+				"Remove this item",
+			));
+		}
+		rows = rows.push(line);
 	}
 	let count = if items.is_empty() {
 		String::new()
@@ -1087,16 +1131,31 @@ fn checklist_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		]
 		.spacing(12)
 		.height(Fill),
-		labeled(
-			"Add",
-			styled_text_input("add an item, Enter to add", view.checklist_add)
-				.id("checklist-add")
-				.on_input(|value| Message::ChecklistAddInput(Zeroizing::new(value)))
-				.on_submit(Message::ChecklistAdd)
-		),
 	]
 	.spacing(FIELD_SPACING)
 	.height(Fill);
+	if editable {
+		// The input alone would run pasted lines together; wrapped, a paste
+		// of several lines reaches the screen whole and becomes items.
+		fields = fields.push(labeled_row(
+			"Add",
+			row![paste_lines(
+				styled_text_input("add an item, Enter to add", view.checklist_add)
+					.id("checklist-add")
+					.on_input(|value| Message::ChecklistAddInput(Zeroizing::new(value)))
+					.on_submit(Message::ChecklistAdd),
+				Message::ChecklistPaste,
+			)],
+		));
+	}
+	// Ticks on a stored checklist are in the vault at once and in the file
+	// only after Save; a lock in between discards them.
+	if view.is_stored && view.unsaved.is_some() {
+		fields = fields.push(labeled_row(
+			"",
+			row![text(SAVE_BEFORE_LOCKING).size(13).color(colors::AMBER)],
+		));
+	}
 	if let Some(foreign) = foreign_rows(view.entry) {
 		fields = fields.push(foreign);
 	}
@@ -1539,7 +1598,7 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		labeled_row(
 			"Password",
 			row![
-				password_input,
+				timed_copy(password_input),
 				// One column per kind of icon, right-aligned across the rows:
 				// generator, keypad, visibility, clipboard.
 				hint(
@@ -1555,7 +1614,7 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		labeled_row(
 			"PIN",
 			row![
-				pin_input,
+				timed_copy(pin_input),
 				keypad_button(Target::EntryPin),
 				visibility_button(revealed.pin, Message::TogglePinVisibility),
 				icon_button(CLIPBOARD, Message::CopyPin),
@@ -1603,7 +1662,8 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		),
 		outline_button_maybe(
 			"Delete",
-			view.is_stored.then_some(Message::PasswordEntryDelete),
+			// The stored entry as it is, not one with edits pending.
+			(view.is_stored && !view.draft).then_some(Message::PasswordEntryDelete),
 			colors::COBALT,
 			colors::TEXT
 		),
@@ -1626,7 +1686,7 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		left = left.push(hint(
 			outline_button_maybe(
 				"Clear checked",
-				(view.entry.checklist().checked() > 0).then_some(Message::ChecklistClearChecked),
+				clearable(&view.entry.checklist()).then_some(Message::ChecklistClearChecked),
 				colors::COBALT,
 				colors::TEXT,
 			),

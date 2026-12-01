@@ -20,7 +20,7 @@ use iced::{
 	window,
 };
 use libkeptino::bitcoin::derive::{DescriptorMatch, PublicView, ViewError};
-use libkeptino::checklist::Checklist;
+use libkeptino::checklist::{Checklist, MAX_ITEMS};
 use libkeptino::generator::{self, Classes, Kind};
 use libkeptino::vault::{EntryKind, Replace};
 use libkeptino::{bitcoin, health};
@@ -654,6 +654,12 @@ impl UnlockedState {
 			return false;
 		}
 		let mut items = self.password_entry.checklist();
+		if items.is_oversized() {
+			// Nothing of it is changed or written: the items on screen are
+			// only the first of the note (ADR 0078).
+			self.status = components::oversized_note();
+			return false;
+		}
 		if !change(&mut items) {
 			return false;
 		}
@@ -673,7 +679,7 @@ impl UnlockedState {
 				self.set_count += 1;
 				self.set_names.insert(name, self.set_count);
 				self.unsaved = true;
-				"Save to keep it."
+				components::SAVE_BEFORE_LOCKING
 			}
 			None => {
 				self.draft = true;
@@ -682,6 +688,27 @@ impl UnlockedState {
 		};
 		self.status = format!("{} of {} checked. {keep}", items.checked(), items.len());
 		true
+	}
+
+	/// Adds an item for each line of `text` to the checklist on screen, all
+	/// of them or none (ADR 0078). Text whose items do not all fit under the
+	/// limit is handed back, with the status saying why.
+	fn add_items(&mut self, text: Zeroizing<String>) -> Option<Zeroizing<String>> {
+		let items = self.password_entry.checklist();
+		if self.password_entry.kind() == EntryKind::Checklist
+			&& !items.is_oversized()
+			&& !items.has_room_for(&text)
+		{
+			self.status = format!(
+				"Not added: a checklist holds at most {} items, and these {} do not fit beside its {}.",
+				components::grouped_count(MAX_ITEMS),
+				components::grouped_count(Checklist::count(&text)),
+				components::grouped_count(items.len()),
+			);
+			return Some(text);
+		}
+		self.change_items(|items| items.add(&text) > 0);
+		None
 	}
 
 	fn close_generator(&mut self) {
@@ -1072,9 +1099,17 @@ impl UnlockedState {
 				};
 			}
 			Message::PasswordEntryDelete => {
-				let name = self.password_entry.get_name().to_owned();
-				if name.is_empty() {
-					self.status = "Nothing to delete: the entry has no name.".into();
+				// Delete removes the stored entry that was opened, never the
+				// one the Name field happens to name: typing another entry's
+				// name there must not put that entry in reach (ADR 0078).
+				let Some(name) = self.opened.clone() else {
+					self.status = "Nothing to delete: this entry is not stored.".into();
+					return Some(Task::none());
+				};
+				if self.draft {
+					self.confirm_delete = false;
+					self.status =
+						format!("Set or revert the edits to '{name}' before deleting it.");
 				} else if !self.confirm_delete {
 					self.confirm_delete = true;
 					self.status = format!("Delete '{name}'? Press Delete again to confirm.");
@@ -1121,13 +1156,20 @@ impl UnlockedState {
 					self.draft = true;
 					self.close_generator();
 					self.keypad = None;
-					// A new note has nothing to hide yet: its body opens for
-					// typing.
-					if *kind == EntryKind::Note && self.opened.is_none() && !self.is_note_visible {
-						self.is_note_visible = true;
-						self.note =
-							text_editor::Content::with_text(&self.password_entry.get_note());
-					}
+					// The note field is a login's note, a note's body and a
+					// checklist's items. The editor is read again from the
+					// entry on every change of kind, so text it held for the
+					// kind before is never written back over the field
+					// (ADR 0078). A checklist has no editor, and a new note,
+					// with nothing to hide yet, opens for typing.
+					self.is_note_visible = *kind != EntryKind::Checklist
+						&& (self.is_note_visible
+							|| (*kind == EntryKind::Note && self.opened.is_none()));
+					self.note = if self.is_note_visible {
+						text_editor::Content::with_text(&self.password_entry.get_note())
+					} else {
+						text_editor::Content::new()
+					};
 				}
 			}
 			Message::ChecklistToggle(index) => {
@@ -1146,7 +1188,16 @@ impl UnlockedState {
 			}
 			Message::ChecklistAdd => {
 				let text = std::mem::take(&mut self.checklist_add);
-				self.change_items(|items| items.add(&text) > 0);
+				// Text that does not fit stays in the field to be cut down.
+				if let Some(text) = self.add_items(text) {
+					self.checklist_add = text;
+				}
+			}
+			// Lines pasted into the Add field are items at once; the field
+			// keeps what was typed. Lines that do not fit are still on the
+			// clipboard they came from.
+			Message::ChecklistPaste(text) => {
+				self.add_items(text.clone());
 			}
 			Message::ChecklistClearChecked => {
 				let checked = self.password_entry.checklist().checked();
@@ -1252,10 +1303,15 @@ impl UnlockedState {
 				}
 			}
 			Message::PasswordEntryNoteAction(action) => {
-				if self.is_note_visible {
+				// A checklist has no note editor; its items are the field.
+				if self.is_note_visible && self.password_entry.kind() != EntryKind::Checklist {
 					self.note.perform(action.clone());
-					self.password_entry
-						.set_note(&Zeroizing::new(self.note.text()));
+					// Only an edit changes the text. A click, a selection or
+					// a scroll writes nothing back.
+					if action.is_edit() {
+						self.password_entry
+							.set_note(&Zeroizing::new(self.note.text()));
+					}
 				}
 			}
 			Message::ToggleGenerator => {
@@ -1304,7 +1360,7 @@ enum AppState {
 }
 
 pub const APP_NAME: &str = "Keptino";
-const COPY_TIMEOUT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 20 });
+use clipboard::COPY_TIMEOUT;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 240 });
 
 pub type Result = iced::Result;
@@ -2319,6 +2375,12 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		}
 		Message::TogglePinVisibility => {
 			*is_pin_visible = !*is_pin_visible;
+		}
+		// The field already put its selection on the timed clipboard; the
+		// status counts it down as it does for a Copy button.
+		Message::SelectionCopied => {
+			*last_copy_time = Some(Instant::now());
+			*status = "Selection copied.".to_string();
 		}
 		Message::Tick => {
 			if let Some(lit) = last_interaction_time {
@@ -4748,7 +4810,10 @@ mod tests {
 		);
 		assert!(!after.draft && after.unsaved && !after.saving);
 		assert!(after.set_names.contains_key("shopping"));
-		assert_eq!(after.status, "2 of 3 checked. Save to keep it.");
+		assert_eq!(
+			after.status,
+			"2 of 3 checked. Save before locking to keep these changes."
+		);
 		assert_eq!(
 			after.editor_view().unsaved.as_deref(),
 			Some("1 set, not saved")
@@ -4826,7 +4891,10 @@ mod tests {
 			items(&stored(&app, "shopping")),
 			[(false, "Eggs".to_owned()), (false, "Bread".to_owned())]
 		);
-		assert_eq!(state(&app).status, "0 of 2 checked. Save to keep it.");
+		assert_eq!(
+			state(&app).status,
+			"0 of 2 checked. Save before locking to keep these changes."
+		);
 		assert!(state(&app).unsaved);
 
 		// The item messages mean nothing on another kind.
@@ -5070,6 +5138,255 @@ mod tests {
 		let _ = update(&mut app, Message::PasswordEntryDelete);
 		assert_eq!(state(&app).vault.database.entry_kind("passport"), None);
 		assert!(state(&app).unsaved);
+	}
+
+	#[test]
+	fn delete_removes_the_opened_entry_and_never_the_one_the_name_field_names() {
+		let mut app = unlocked();
+		set_new(&mut app, EntryKind::Note, "wifi");
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		// Another stored entry's name typed into the Name field: Delete,
+		// however often it is pressed, removes neither entry.
+		let _ = update(&mut app, Message::PasswordEntryNameInput("wifi".into()));
+		for _ in 0..3 {
+			let _ = update(&mut app, Message::PasswordEntryDelete);
+			assert_eq!(
+				state(&app).status,
+				"Set or revert the edits to 'example' before deleting it."
+			);
+			assert!(!state(&app).confirm_delete);
+		}
+		assert_eq!(stored(&app, "wifi").kind(), EntryKind::Note);
+		assert_eq!(*stored(&app, "example").get_password(), "secret");
+		// Any other unset edit holds Delete back the same way.
+		let _ = update(&mut app, Message::PasswordEntryRevert);
+		let _ = update(&mut app, Message::PasswordEntryTagsInput("x".into()));
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		assert!(state(&app).status.starts_with("Set or revert the edits"));
+
+		// Reverted, Delete asks once and then removes the opened entry only.
+		let _ = update(&mut app, Message::PasswordEntryRevert);
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		assert_eq!(
+			state(&app).status,
+			"Delete 'example'? Press Delete again to confirm."
+		);
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		assert_eq!(state(&app).vault.database.entry_kind("example"), None);
+		assert_eq!(stored(&app, "wifi").kind(), EntryKind::Note);
+
+		// A new entry is not stored, whatever name it is given.
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("wifi".into()));
+		for _ in 0..2 {
+			let _ = update(&mut app, Message::PasswordEntryDelete);
+			assert_eq!(
+				state(&app).status,
+				"Nothing to delete: this entry is not stored."
+			);
+		}
+		assert_eq!(stored(&app, "wifi").kind(), EntryKind::Note);
+	}
+
+	#[test]
+	fn changing_kind_never_writes_the_old_editor_over_the_note_field() {
+		use iced::widget::text_editor::{Action, Motion};
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Note));
+		type_note(&mut app, "Milk");
+		// As a checklist the body is its items, and there is no editor.
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Checklist));
+		assert!(!state(&app).is_note_visible && state(&app).note.text().is_empty());
+		add_item(&mut app, "Eggs");
+		assert_eq!(*state(&app).password_entry.get_note(), "[ ] Milk\n[ ] Eggs");
+		// An editor action that strays in changes nothing.
+		type_note(&mut app, "stray");
+		assert_eq!(*state(&app).password_entry.get_note(), "[ ] Milk\n[ ] Eggs");
+
+		// Back as a note, the editor holds the items' text, not what it held
+		// before, and a click, a move or a selection writes nothing back.
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Note));
+		assert!(state(&app).is_note_visible);
+		assert_eq!(state(&app).note.text().trim_end(), "[ ] Milk\n[ ] Eggs");
+		for action in [
+			Action::Click(iced::Point::new(3.0, 3.0)),
+			Action::Move(Motion::DocumentEnd),
+			Action::SelectAll,
+		] {
+			let _ = update(&mut app, Message::PasswordEntryNoteAction(action));
+			assert_eq!(*state(&app).password_entry.get_note(), "[ ] Milk\n[ ] Eggs");
+		}
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Checklist));
+		assert_eq!(items(&state(&app).password_entry).len(), 2);
+
+		// A login's revealed note stays revealed, and current, as a Bitcoin
+		// backup and back.
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::ToggleNoteVisibility);
+		type_note(&mut app, "kept");
+		for kind in [EntryKind::Bitcoin, EntryKind::Login] {
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			assert!(state(&app).is_note_visible);
+			assert_eq!(state(&app).note.text().trim_end(), "kept");
+		}
+		assert_eq!(state(&app).password_entry.get_note().trim_end(), "kept");
+	}
+
+	fn numbered(lines: usize) -> String {
+		(0..lines)
+			.map(|line| format!("item {line}"))
+			.collect::<Vec<_>>()
+			.join("\n")
+	}
+
+	#[test]
+	fn a_paste_that_would_pass_the_item_limit_is_declined_whole() {
+		assert_eq!(components::grouped_count(MAX_ITEMS), "5,000");
+		assert_eq!(components::grouped_count(999), "999");
+		assert_eq!(components::grouped_count(1_234_567), "1,234,567");
+
+		let mut app = unlocked();
+		set_new(&mut app, EntryKind::Checklist, "inventory");
+		add_item(&mut app, &numbered(MAX_ITEMS - 1));
+		assert_eq!(items(&stored(&app, "inventory")).len(), MAX_ITEMS - 1);
+
+		// Two more do not fit: neither is added, the text stays in the Add
+		// field, and the status says why.
+		add_item(&mut app, "one\ntwo");
+		assert_eq!(items(&stored(&app, "inventory")).len(), MAX_ITEMS - 1);
+		assert_eq!(state(&app).checklist_add.as_str(), "one\ntwo");
+		assert_eq!(
+			state(&app).status,
+			"Not added: a checklist holds at most 5,000 items, and these 2 do not fit beside its 4,999."
+		);
+		// One does, and then the list is full.
+		add_item(&mut app, "one");
+		assert_eq!(items(&stored(&app, "inventory")).len(), MAX_ITEMS);
+		assert!(state(&app).checklist_add.is_empty());
+		add_item(&mut app, "two");
+		assert_eq!(items(&stored(&app, "inventory")).len(), MAX_ITEMS);
+		assert!(state(&app).status.starts_with("Not added:"));
+		// A full list is still ticked and cleared.
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		assert!(items(&stored(&app, "inventory"))[0].0);
+	}
+
+	/// Presses the paste shortcut in the Add field, holding `typed`, selected
+	/// or not, with `clipboard` on the system clipboard, and gives the screen
+	/// what the field published.
+	fn paste_into_add(app: &mut AppState, typed: &str, clipboard: &str, selected: bool) {
+		let _ = update(
+			app,
+			Message::ChecklistAddInput(Zeroizing::new(typed.into())),
+		);
+		for message in crate::gui::paste_lines::tests::paste(typed, clipboard, true, selected) {
+			let _ = update(app, message);
+		}
+	}
+
+	#[test]
+	fn lines_pasted_into_the_add_field_are_items_and_fit_whole_or_not_at_all() {
+		let mut app = unlocked();
+		set_new(&mut app, EntryKind::Checklist, "shopping");
+		// Through the field itself: two lines are two items, not one run
+		// together, and what was typed stays in the field, selected or not.
+		paste_into_add(&mut app, "Tea", "Milk\r\nEggs\n", false);
+		assert_eq!(
+			items(&stored(&app, "shopping")),
+			[(false, "Milk".to_owned()), (false, "Eggs".to_owned())]
+		);
+		assert_eq!(state(&app).checklist_add.as_str(), "Tea");
+		paste_into_add(&mut app, "Tea", "Bread\nJam", true);
+		assert_eq!(items(&stored(&app, "shopping")).len(), 4);
+		assert_eq!(state(&app).checklist_add.as_str(), "Tea");
+		// One line goes into the field, to be added with Enter.
+		paste_into_add(&mut app, "Oat ", "milk", false);
+		assert_eq!(state(&app).checklist_add.as_str(), "Oat milk");
+		assert_eq!(items(&stored(&app, "shopping")).len(), 4);
+		let _ = update(&mut app, Message::ChecklistAdd);
+		assert_eq!(items(&stored(&app, "shopping"))[4].1, "Oat milk");
+
+		// At one item short of the limit, two pasted lines are declined
+		// whole, with the notice: neither is added, none is joined, and the
+		// typed text is still in the field, selected or not.
+		add_item(&mut app, &numbered(MAX_ITEMS - 6));
+		assert_eq!(items(&stored(&app, "shopping")).len(), MAX_ITEMS - 1);
+		for selected in [false, true] {
+			paste_into_add(&mut app, "Tea", "Milk\nEggs", selected);
+			assert_eq!(items(&stored(&app, "shopping")).len(), MAX_ITEMS - 1);
+			assert_eq!(
+				state(&app).status,
+				"Not added: a checklist holds at most 5,000 items, and these 2 do not fit beside its 4,999."
+			);
+			assert_eq!(state(&app).checklist_add.as_str(), "Tea");
+		}
+		// A paste that fits exactly is added.
+		paste_into_add(&mut app, "", "Milk\n\n", false);
+		let full = items(&stored(&app, "shopping"));
+		assert_eq!(full.len(), MAX_ITEMS);
+		assert_eq!(full[MAX_ITEMS - 1].1, "Milk");
+		// A typed item at a full list stays in the field.
+		add_item(&mut app, "Tea");
+		assert_eq!(state(&app).checklist_add.as_str(), "Tea");
+		assert_eq!(items(&stored(&app, "shopping")).len(), MAX_ITEMS);
+
+		// Pasted lines mean nothing on another kind.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		let _ = update(
+			&mut app,
+			Message::ChecklistPaste(Zeroizing::new("a\nb".into())),
+		);
+		assert!(!state(&app).draft);
+		assert_eq!(*stored(&app, "example").get_note(), "private note");
+	}
+
+	#[test]
+	fn a_checklist_over_the_item_limit_is_shown_and_never_changed() {
+		let db = crate::storage::test_database();
+		let body = numbered(MAX_ITEMS + 2);
+		let mut entry = PasswordEntry::new();
+		entry.set_name("inventory");
+		entry.set_kind(EntryKind::Checklist);
+		entry.set_note(&body);
+		assert!(db.set_password_entry(entry));
+		let mut app = new();
+		let _ = update(
+			&mut app,
+			Message::UnlockResult(Ok(OpenedVault::for_test(db))),
+		);
+		let _ = update(&mut app, Message::OpenEntry("inventory".into()));
+		let _ = view(&app);
+		let note = "This checklist has more than 5,000 items. It is shown read-only, its first 5,000 items only, and is kept exactly as it is.";
+		assert_eq!(components::oversized_note(), note);
+		for message in [
+			Message::ChecklistToggle(0),
+			Message::ChecklistRemove(0),
+			Message::ChecklistAdd,
+			Message::ChecklistClearChecked,
+			Message::ChecklistClearChecked,
+		] {
+			if matches!(message, Message::ChecklistAdd) {
+				let _ = update(
+					&mut app,
+					Message::ChecklistAddInput(Zeroizing::new("more".into())),
+				);
+			}
+			let _ = update(&mut app, message);
+			let after = state(&app);
+			assert!(!after.draft && !after.unsaved);
+			assert_eq!(*stored(&app, "inventory").get_note(), body);
+			assert_eq!(*after.password_entry.get_note(), body);
+		}
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		assert_eq!(state(&app).status, note);
+
+		// Its name and tags are still set, with the whole body kept.
+		let _ = update(&mut app, Message::PasswordEntryTagsInput("stock".into()));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let kept = stored(&app, "inventory");
+		assert_eq!(kept.get_tags(), "stock");
+		assert_eq!(*kept.get_note(), body, "not one line is lost");
 	}
 
 	#[test]

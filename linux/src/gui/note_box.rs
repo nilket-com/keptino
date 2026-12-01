@@ -11,6 +11,7 @@
 
 use crate::gui::colors;
 use crate::gui::messages::Message;
+use crate::gui::timed_copy::{Redirect, Sink, timed_clipboard};
 use iced::advanced::clipboard::Clipboard;
 use iced::advanced::text::highlighter::PlainText;
 use iced::advanced::widget::{Operation, Tree, tree};
@@ -34,12 +35,24 @@ const CLIP_SLACK: f32 = 0.01;
 
 pub struct NoteBox<'a> {
 	editor: Element<'a, Message>,
+	/// Where the editor's own copy and cut go: the timed clipboard
+	/// (ADR 0078).
+	sink: Sink,
 }
 
 /// Boxes an editor that has no padding, background or border of its own.
 pub fn note_box<'a>(editor: TextEditor<'a, PlainText, Message>) -> NoteBox<'a> {
 	NoteBox {
 		editor: editor.into(),
+		sink: timed_clipboard,
+	}
+}
+
+#[cfg(test)]
+impl NoteBox<'_> {
+	pub fn sink(mut self, sink: Sink) -> Self {
+		self.sink = sink;
+		self
 	}
 }
 
@@ -51,11 +64,17 @@ fn inner(layout: Layout<'_>) -> Layout<'_> {
 /// The pointer as the editor sees it: a press on the space around the text
 /// counts as a press on the nearest text, so the whole box takes the click.
 fn pointer(cursor: mouse::Cursor, layout: Layout<'_>) -> mouse::Cursor {
-	let text = inner(layout).bounds();
-	match cursor.position_over(layout.bounds()) {
+	nearest(cursor, layout.bounds(), inner(layout).bounds())
+}
+
+/// A pointer over `outer` but not over `text`, moved to the nearest point
+/// of `text`. A text area collapsed to under a pixel has no such point
+/// apart from its corner, which is where the pointer then goes.
+fn nearest(cursor: mouse::Cursor, outer: Rectangle, text: Rectangle) -> mouse::Cursor {
+	match cursor.position_over(outer) {
 		Some(point) if !text.contains(point) => mouse::Cursor::Available(Point::new(
-			point.x.clamp(text.x, text.x + text.width - 1.0),
-			point.y.clamp(text.y, text.y + text.height - 1.0),
+			point.x.min(text.x + text.width - 1.0).max(text.x),
+			point.y.min(text.y + text.height - 1.0).max(text.y),
 		)),
 		_ => cursor,
 	}
@@ -177,16 +196,20 @@ impl Widget<Message, Theme, Renderer> for NoteBox<'_> {
 		shell: &mut Shell<'_, Message>,
 		viewport: &Rectangle,
 	) {
+		let mut redirect = Redirect::new(clipboard, self.sink);
 		self.editor.as_widget_mut().update(
 			tree,
 			event,
 			inner(layout),
 			pointer(cursor, layout),
 			renderer,
-			clipboard,
+			&mut redirect,
 			shell,
 			viewport,
 		);
+		if redirect.copied {
+			shell.publish(Message::SelectionCopied);
+		}
 	}
 
 	fn mouse_interaction(
@@ -347,6 +370,61 @@ mod tests {
 				.iter()
 				.any(|row| row.contains(&white)),
 			"no text in the box"
+		);
+	}
+
+	#[test]
+	fn a_box_too_small_for_text_still_takes_the_pointer() {
+		// A window dragged nearly shut leaves the text area under a pixel
+		// wide or high, or none at all. The pointer over the padding then
+		// goes to the area's corner; clamping to an empty range panicked.
+		let outer = Rectangle::new(Point::new(10.0, 10.0), Size::new(24.5, 18.5));
+		for (width, height) in [(0.5, 0.5), (0.0, 0.0), (0.5, 40.0), (40.0, 0.0)] {
+			let text = Rectangle::new(Point::new(22.0, 19.0), Size::new(width, height));
+			let moved = nearest(
+				mouse::Cursor::Available(Point::new(11.0, 11.0)),
+				outer,
+				text,
+			);
+			assert_eq!(
+				moved,
+				mouse::Cursor::Available(text.position()),
+				"{width} by {height}"
+			);
+		}
+		// With room, the pointer goes to the nearest point of the text, and
+		// one already on the text or off the box is left alone.
+		let text = Rectangle::new(Point::new(22.0, 19.0), Size::new(100.0, 50.0));
+		let outer = Rectangle::new(Point::new(10.0, 10.0), Size::new(124.0, 68.0));
+		assert_eq!(
+			nearest(
+				mouse::Cursor::Available(Point::new(133.0, 77.0)),
+				outer,
+				text
+			),
+			mouse::Cursor::Available(Point::new(121.0, 68.0))
+		);
+		for point in [Point::new(30.0, 30.0), Point::new(500.0, 500.0)] {
+			let cursor = mouse::Cursor::Available(point);
+			assert_eq!(nearest(cursor, outer, text), cursor);
+		}
+
+		// The whole widget, laid out with no room at all, takes a press.
+		let renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+		let content = Content::with_text("text");
+		let mut element = editor(&content, true);
+		let mut tree = Tree::new(element.as_widget());
+		let limits = layout::Limits::new(Size::ZERO, Size::new(24.5, 18.5));
+		let node = element
+			.as_widget_mut()
+			.layout(&mut tree, &renderer, &limits);
+		let cursor = mouse::Cursor::Available(Point::new(1.0, 1.0));
+		let _ = element.as_widget().mouse_interaction(
+			&tree,
+			Layout::new(&node),
+			cursor,
+			&Rectangle::with_size(Size::new(24.5, 18.5)),
+			&renderer,
 		);
 	}
 
