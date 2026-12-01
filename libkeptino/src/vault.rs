@@ -325,32 +325,31 @@ impl EntryKind {
 	pub fn has_password(self) -> bool {
 		self == Self::Login
 	}
-
-	/// Whether a stored entry of this kind may be set again as `to`: as
-	/// itself, or between a login and a Bitcoin backup, which share their
-	/// secret fields (ADR 0054). An unknown kind converts to nothing.
-	pub fn converts_to(self, to: Self) -> bool {
-		match (self, to) {
-			(Self::Unknown, _) | (_, Self::Unknown) => false,
-			(Self::Login, Self::Bitcoin) | (Self::Bitcoin, Self::Login) => true,
-			(from, to) => from == to,
-		}
-	}
 }
 
 /// What storing an entry under a name would do to the vault (ADR 0074).
-/// The heads ask before they store, and share one answer.
+/// The heads ask before they store, and share one answer. A stored entry
+/// keeps its kind (ADR 0083): the store takes an entry under a free name or
+/// over one of its own kind, and nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Replace {
 	/// No entry has the name.
 	New,
-	/// An entry of the same kind has the name.
+	/// An entry of the same kind has the name. Whether to replace it is
+	/// the head's question to its user.
 	SameKind,
-	/// An entry of another kind has the name.
+	/// An entry of another kind has the name. Nothing is stored.
 	CrossKind,
 	/// The stored entry, or the one offered, is of an unknown kind. Nothing
 	/// is stored.
 	Unknown,
+}
+
+impl Replace {
+	/// Whether the store takes the entry.
+	pub fn is_stored(self) -> bool {
+		matches!(self, Self::New | Self::SameKind)
+	}
 }
 
 /// The fields of an unknown kind that stay in the clear: what a head shows.
@@ -802,8 +801,9 @@ impl<K: KeyStore> Store<K> {
 	}
 
 	/// What storing an entry of `kind` under `name` would do. Whether a
-	/// same-kind or cross-kind replacement goes ahead is the head's
-	/// question to its user; an unknown kind is never stored over or stored.
+	/// same-kind replacement goes ahead is the head's question to its user.
+	/// An entry is never stored over one of another kind, and an unknown
+	/// kind is never stored over or stored.
 	pub fn replaces(&self, name: &str, kind: EntryKind) -> Replace {
 		match self.entry_kind(name) {
 			_ if kind == EntryKind::Unknown => Replace::Unknown,
@@ -814,14 +814,17 @@ impl<K: KeyStore> Store<K> {
 		}
 	}
 
-	/// Stores an entry under its name, replacing one of the same name. Tags
-	/// are reindexed on every store, so an edited tag list is found at once.
-	/// Nothing is stored, and `false` is returned, when `replaces` answers
-	/// `Unknown`: the record of a later kind is written back as it was read.
+	/// Stores an entry under its name, replacing one of the same name and
+	/// kind. Tags are reindexed on every store, so an edited tag list is
+	/// found at once. Nothing is stored, and `false` is returned, when
+	/// `replaces` answers `CrossKind` or `Unknown`: an entry keeps the kind
+	/// it was stored with (ADR 0083), and the record of a later kind is
+	/// written back as it was read. To put an entry of another kind under a
+	/// name, the stored one is deleted first.
 	pub fn set_password_entry(&mut self, entry: PasswordEntry<K>) -> bool {
 		let name = entry.get_name().to_owned();
 		let kind = entry.kind();
-		if self.replaces(&name, kind) == Replace::Unknown {
+		if !self.replaces(&name, kind).is_stored() {
 			return false;
 		}
 		let tags = entry.get_tags().to_owned();
@@ -1128,8 +1131,9 @@ impl<K: KeyStore> Database<K> {
 		self.store.write().unwrap_or_else(|e| e.into_inner())
 	}
 
-	/// Stores an entry; `false`, with nothing stored, when an unknown kind
-	/// is involved. See [`Store::set_password_entry`].
+	/// Stores an entry; `false`, with nothing stored, over an entry of
+	/// another kind or when an unknown kind is involved. See
+	/// [`Store::set_password_entry`].
 	pub fn set_password_entry(&self, entry: PasswordEntry<K>) -> bool {
 		self.write().set_password_entry(entry)
 	}
@@ -2507,24 +2511,6 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn only_a_login_and_a_bitcoin_backup_convert_into_each_other() {
-		use EntryKind::*;
-		let kinds = [Login, Bitcoin, Note, Checklist, Unknown];
-		for from in kinds {
-			for to in kinds {
-				let allowed = matches!(
-					(from, to),
-					(Login, Login | Bitcoin)
-						| (Bitcoin, Bitcoin | Login)
-						| (Note, Note)
-						| (Checklist, Checklist)
-				);
-				assert_eq!(from.converts_to(to), allowed, "{from:?} -> {to:?}");
-			}
-		}
-	}
-
-	#[test]
 	fn a_note_and_a_checklist_keep_their_kind_and_seal_their_body() {
 		let mut store = Store::<HeapKey>::try_new().unwrap();
 		for (name, kind, body) in [
@@ -2836,11 +2822,78 @@ pub(crate) mod tests {
 			assert_eq!(store.replaces("wifi", kind), Replace::CrossKind, "{kind:?}");
 		}
 		assert_eq!(store.replaces("other", EntryKind::Login), Replace::New);
-		// The answer is advice to the head: a known kind is stored when asked.
-		let mut login = Entry::new();
-		login.set_name("wifi");
+		assert!(Replace::New.is_stored() && Replace::SameKind.is_stored());
+		assert!(!Replace::CrossKind.is_stored() && !Replace::Unknown.is_stored());
+	}
+
+	#[test]
+	fn a_stored_entry_keeps_its_kind_whatever_is_set_over_it() {
+		use EntryKind::*;
+		// One stored entry of each kind, each with a secret of its own.
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		let kinds = [Login, Bitcoin, Note, Checklist];
+		let name = |kind: EntryKind| format!("{kind:?}");
+		for kind in kinds {
+			let mut entry = Entry::new();
+			entry.set_name(&name(kind));
+			assert!(entry.set_kind(kind));
+			entry.set_password(&format!("secret of {kind:?}"));
+			entry.set_note("[ ] kept");
+			assert!(store.set_password_entry(entry));
+		}
+		let written = store.serialize();
+
+		// An entry of any other kind offered under that name is refused, and
+		// the vault's bytes do not change: neither a fresh entry, nor the
+		// stored one itself with its kind changed, which is what a
+		// conversion was. A login over a Bitcoin backup and a Bitcoin backup
+		// over a login are among the pairs.
+		for stored in kinds {
+			for offered in kinds.into_iter().filter(|kind| *kind != stored) {
+				assert_eq!(store.replaces(&name(stored), offered), Replace::CrossKind);
+				let mut fresh = Entry::new();
+				fresh.set_name(&name(stored));
+				assert!(fresh.set_kind(offered));
+				fresh.set_password("intruder");
+				assert!(
+					!store.set_password_entry(fresh),
+					"{offered:?} over {stored:?}"
+				);
+				let mut converted = store.get_password_entry_by_name(&name(stored)).unwrap();
+				assert!(converted.set_kind(offered));
+				assert!(
+					!store.set_password_entry(converted),
+					"{stored:?} as {offered:?}"
+				);
+				assert_eq!(*store.serialize(), *written, "{offered:?} over {stored:?}");
+			}
+			let kept = store.get_password_entry_by_name(&name(stored)).unwrap();
+			assert_eq!(kept.kind(), stored);
+			assert_eq!(*kept.get_password(), format!("secret of {stored:?}"));
+		}
+
+		// The same kind is still stored over it, and a free name takes any.
+		let mut login = store.get_password_entry_by_name("Login").unwrap();
+		login.set_password("changed");
 		assert!(store.set_password_entry(login));
-		assert_eq!(store.entry_kind("wifi"), Some(EntryKind::Login));
+		assert_eq!(
+			*store
+				.get_password_entry_by_name("Login")
+				.unwrap()
+				.get_password(),
+			"changed"
+		);
+		let mut copy = store.get_password_entry_by_name("Bitcoin").unwrap();
+		copy.set_name("Bitcoin 2");
+		assert!(store.set_password_entry(copy));
+		assert_eq!(store.entry_kind("Bitcoin 2"), Some(Bitcoin));
+
+		// A name is free again once its entry is deleted.
+		assert!(store.delete_password_entry("Note"));
+		let mut login = Entry::new();
+		login.set_name("Note");
+		assert!(store.set_password_entry(login));
+		assert_eq!(store.entry_kind("Note"), Some(Login));
 	}
 
 	#[test]
