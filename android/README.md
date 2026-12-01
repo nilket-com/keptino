@@ -25,8 +25,20 @@ import it and use **Save** with sync configured to upload it under the new key.
 
 ## Install or update over ADB
 
-Everyday installs use a non-debuggable release signed by your own key. For
-the first install, create the key on your trusted build host. Keep the key
+To install a published release over USB, download its APK and run this from
+the repository root. A previously signed local APK works the same way.
+
+```sh
+./android/setup.sh --apk ~/Downloads/keptino-0.4.0.apk
+```
+
+This uses ADB, the SDK build tools, Java and Python. It skips the build and
+the signing password prompt. Setup checks the APK against your configured
+`release.sha256` if present, otherwise against the publisher's certificate.
+It checks the signing lineage, refuses downgrades, and verifies the installed
+bytes. Use `--serial` and `--user` as described below to select the target.
+
+To build and sign releases yourself, create a key on your trusted host. Keep the key
 and its password in separate backups you can recover without opening Keptino.
 These commands prompt for the password. Use JDK 21's `keytool`.
 
