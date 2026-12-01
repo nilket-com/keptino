@@ -13,6 +13,15 @@ pub enum ListFilter {
 	Weak,
 }
 
+/// A field of the entry that Inspect can fill from the derived view
+/// (ADR 0070).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectField {
+	Fingerprint,
+	Path,
+	Descriptor,
+}
+
 #[derive(Clone)]
 pub enum Message {
 	AttemptUnlock,
@@ -90,6 +99,18 @@ pub enum Message {
 	WordPicked(&'static str),
 	WordPickerSubmit,
 	RemoveLastWord,
+	/// Generate under the recovery phrase (ADR 0070): opening its strip, and
+	/// making a phrase of that many words.
+	TogglePhraseGenerator,
+	GeneratePhrase(usize),
+	/// Inspect (ADR 0070): the derived public view in place of the editor,
+	/// its details, filling an empty field from it, and copying a receive
+	/// address by its index.
+	ShowInspect,
+	HideInspect,
+	InspectToggleDetails,
+	InspectFill(InspectField),
+	CopyAddress(usize),
 	QueryInput(String),
 	QuerySubmit,
 	Save,

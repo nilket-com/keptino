@@ -6,8 +6,8 @@
 use crate::gui::keypad::{self, Keypad, Layer, Target};
 use crate::gui::no_copy::no_copy;
 use crate::gui::{
-	messages::{ListFilter, Message},
-	state::{GeneratorChoice, KeysScreen, StrengthForm},
+	messages::{InspectField, ListFilter, Message},
+	state::{GeneratorChoice, Inspect, KeysScreen, StoredFingerprint, StrengthForm},
 };
 use crate::storage::KdfParams;
 use crate::{gui::colors, storage::PasswordEntry};
@@ -22,6 +22,7 @@ use iced::{
 		tooltip,
 	},
 };
+use libkeptino::bitcoin_view::{DescriptorMatch, Network, Script};
 use libkeptino::roaming::UvMode;
 use libkeptino::{bitcoin, generator, health};
 use zeroize::Zeroizing;
@@ -484,6 +485,9 @@ pub struct EditorView<'a> {
 	pub unsaved: Option<String>,
 	pub list: Option<ListView<'a>>,
 	pub generator: Option<GeneratorView<'a>>,
+	/// The Generate strip under the recovery phrase is open; true when the
+	/// entry already holds a backup, so the phrase goes into a new entry.
+	pub phrase_generator: Option<bool>,
 	pub status: &'a str,
 }
 
@@ -920,6 +924,32 @@ fn word_picker<'a>(prefix: &'a str) -> Element<'a, Message> {
 	.into()
 }
 
+/// The caveat every generated recovery phrase carries (ADR 0070).
+pub const GENERATED_CAVEAT: &str = "This device makes the recovery phrase. Generate it on your hardware wallet if you want it to originate there.";
+
+/// Where a generated phrase goes when the entry already holds a backup.
+pub const GENERATED_ELSEWHERE: &str = "This entry already holds a backup. A new recovery phrase is another wallet, so it goes into a new entry.";
+
+/// The Generate strip under the recovery phrase: the caveat, then one
+/// button per length.
+fn phrase_generator<'a>(holds_backup: bool) -> Element<'a, Message> {
+	let mut lines = column![text(GENERATED_CAVEAT).size(13).color(colors::MUTED)].spacing(6);
+	if holds_backup {
+		lines = lines.push(text(GENERATED_ELSEWHERE).size(13).color(colors::AMBER));
+	}
+	let mut lengths = row![].spacing(6);
+	for words in bitcoin::GENERATED_LENGTHS {
+		lengths = lengths.push(pill(
+			if words == 12 { "12 words" } else { "24 words" },
+			false,
+			Message::GeneratePhrase(words),
+		));
+	}
+	container(lines.push(lengths))
+		.padding(Padding::ZERO.left(LABEL_WIDTH as f32 + 12.0))
+		.into()
+}
+
 /// A hidden secret's input: editable only while revealed.
 fn secret_input<'a>(
 	placeholder: &'a str,
@@ -973,6 +1003,14 @@ fn bitcoin_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 					revealed.password,
 					Message::PasswordEntryPasswordInput
 				)),
+				hint(
+					toggle_icon_button(
+						DIE,
+						view.phrase_generator.is_some(),
+						Message::TogglePhraseGenerator
+					),
+					"Generate a recovery phrase"
+				),
 				keypad_button(Target::EntryPassword),
 				visibility_button(revealed.password, Message::TogglePasswordVisibility),
 			]
@@ -980,6 +1018,9 @@ fn bitcoin_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 		),
 	]
 	.spacing(FIELD_SPACING);
+	if let Some(holds_backup) = view.phrase_generator {
+		fields = fields.push(phrase_generator(holds_backup));
+	}
 	if revealed.password {
 		if let Some((line, ok)) = phrase_check(&phrase) {
 			fields = fields.push(check_line(line, ok));
@@ -1218,7 +1259,7 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	} else {
 		view.unsaved.clone().unwrap_or_default()
 	};
-	row![
+	let mut left = row![
 		outline_button(
 			"New",
 			Message::PasswordEntryNew,
@@ -1231,6 +1272,22 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			colors::COBALT,
 			colors::TEXT
 		),
+	]
+	.spacing(10)
+	.align_y(Center);
+	if view.entry.is_bitcoin() {
+		left = left.push(hint(
+			outline_button(
+				"Inspect",
+				Message::ShowInspect,
+				colors::COBALT,
+				colors::TEXT,
+			),
+			"Derive the fingerprint and receive addresses",
+		));
+	}
+	row![
+		left,
 		space::horizontal(),
 		text(marker).size(13).color(colors::AMBER),
 		outline_button_maybe(
@@ -1707,6 +1764,270 @@ fn pin_row(keys: &KeysScreen) -> Element<'_, Message> {
 			.font(Font::MONOSPACE)
 			.on_input(|value| Message::KeysPinInput(Zeroizing::new(value))),
 	)
+}
+
+/// The account a view was derived for, in words.
+fn account_words(inspect: &Inspect) -> String {
+	let account = inspect.view.account;
+	format!(
+		"{}, {}, account {}",
+		match account.script {
+			Script::NativeSegwit => "native SegWit (BIP84)",
+			Script::Taproot => "Taproot (BIP86)",
+		},
+		match account.network {
+			Network::Mainnet => "mainnet",
+			Network::Testnet => "testnet",
+		},
+		account.index
+	)
+}
+
+/// The path as wallets usually print it, with `'` for hardened steps.
+fn ticked(path: &str) -> String {
+	path.replace('h', "'")
+}
+
+/// An address in blocks of four characters, for comparing by eye.
+pub fn grouped(address: &str) -> String {
+	address
+		.as_bytes()
+		.chunks(4)
+		.map(|block| String::from_utf8_lossy(block).into_owned())
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
+/// What Inspect says about the stored fingerprint, and whether it is a
+/// warning. Nothing when the entry stores none.
+fn fingerprint_note(stored: &StoredFingerprint) -> Option<(String, bool)> {
+	match stored {
+		StoredFingerprint::Empty => None,
+		StoredFingerprint::Match => Some(("matches the entry".into(), false)),
+		StoredFingerprint::Differs(other) => Some((format!("the entry stores {other}"), true)),
+	}
+}
+
+/// What Inspect says about the stored descriptor, and whether it is a
+/// warning. Nothing when the entry stores none.
+fn descriptor_note(stored: Option<DescriptorMatch>) -> Option<(&'static str, bool)> {
+	Some(match stored? {
+		DescriptorMatch::Match => ("matches the entry's descriptor", false),
+		DescriptorMatch::Mismatch => (
+			"the entry's descriptor is for another wallet: its fingerprint or account key differs",
+			true,
+		),
+		DescriptorMatch::OtherAccount => (
+			"the entry's descriptor is for another script or account path",
+			true,
+		),
+		DescriptorMatch::Unsupported => (
+			"the entry's descriptor cannot be compared here: only single-key wpkh and tr descriptors with a key origin are read",
+			false,
+		),
+	})
+}
+
+const INSPECT_PROOF: &str = "Compare these with the addresses your hardware wallet shows on its own screen. That check proves the backup. A match with the entry's own fields below only shows the entry agrees with itself.";
+
+const INSPECT_ZPUB: &str = "A wallet that shows a zpub or vpub has this key under another prefix.";
+
+/// One thing the Inspect screen shows, top to bottom.
+pub enum InspectItem {
+	Heading(&'static str),
+	/// A labeled value, and the button after it if it has one.
+	Value {
+		label: &'static str,
+		value: String,
+		monospace: bool,
+		action: Option<InspectAction>,
+	},
+	/// A line under a value; amber when it warns.
+	Note {
+		text: String,
+		warning: bool,
+	},
+}
+
+/// The button after an Inspect value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectAction {
+	/// Fills the entry's empty field with the value.
+	Fill(InspectField),
+	/// Copies the receive address of that index.
+	Copy(usize),
+}
+
+/// Everything the Inspect screen shows, in its one order. The screen draws
+/// exactly these items.
+pub fn inspect_items(inspect: &Inspect) -> Vec<InspectItem> {
+	let view = &inspect.view;
+	let value = |label, value: String, monospace, action| InspectItem::Value {
+		label,
+		value,
+		monospace,
+		action,
+	};
+	let note = |text: &str, warning| InspectItem::Note {
+		text: text.to_owned(),
+		warning,
+	};
+	let mut items = vec![
+		value(
+			"Source",
+			format!(
+				"recovery phrase{}",
+				if inspect.with_passphrase {
+					" with its BIP39 passphrase"
+				} else {
+					", no BIP39 passphrase"
+				}
+			),
+			false,
+			None,
+		),
+		value("Account", account_words(inspect), false, None),
+		value(
+			"Path",
+			ticked(&view.path),
+			true,
+			(!inspect.path_stored).then_some(InspectAction::Fill(InspectField::Path)),
+		),
+	];
+	if !inspect.path_stored {
+		items.push(note("assumed: the entry stores no path", false));
+	}
+	items.push(InspectItem::Heading("Receive addresses"));
+	for (index, address) in view.receive.iter().enumerate() {
+		items.push(value(
+			["0", "1", "2"].get(index).copied().unwrap_or(""),
+			grouped(address),
+			true,
+			Some(InspectAction::Copy(index)),
+		));
+	}
+	items.push(note(INSPECT_PROOF, false));
+	items.push(InspectItem::Heading("Against the entry"));
+	items.push(value(
+		"Fingerprint",
+		view.fingerprint.clone(),
+		true,
+		(inspect.fingerprint == StoredFingerprint::Empty)
+			.then_some(InspectAction::Fill(InspectField::Fingerprint)),
+	));
+	if let Some((text, warning)) = fingerprint_note(&inspect.fingerprint) {
+		items.push(note(&text, warning));
+	}
+	if inspect.details {
+		items.push(value("Account key", view.account_key.clone(), true, None));
+		items.push(note(INSPECT_ZPUB, false));
+		items.push(value(
+			"Descriptor",
+			view.descriptor.clone(),
+			true,
+			inspect
+				.descriptor
+				.is_none()
+				.then_some(InspectAction::Fill(InspectField::Descriptor)),
+		));
+		if let Some((text, warning)) = descriptor_note(inspect.descriptor) {
+			items.push(note(text, warning));
+		}
+		items.push(value("Master key", view.master_key.clone(), true, None));
+	}
+	items
+}
+
+/// Fits "Account key" and "Fingerprint" on one line.
+const INSPECT_LABEL_WIDTH: u32 = 96;
+
+/// The Inspect screen in place of the editor (ADR 0070): what the backup
+/// derives, public values only, and the way back.
+pub fn inspect_screen<'a>(inspect: &'a Inspect, status: &'a str) -> Element<'a, Message> {
+	let title = if inspect.name.is_empty() {
+		"Inspect".to_owned()
+	} else {
+		format!("Inspect {}", inspect.name)
+	};
+	let mut lines = column![text(title).size(22).font(BOLD).color(colors::TEXT)].spacing(8);
+	for item in inspect_items(inspect) {
+		lines = lines.push(match item {
+			InspectItem::Heading(title) => section_heading(title),
+			InspectItem::Value {
+				label,
+				value,
+				monospace,
+				action,
+			} => {
+				// A key or a descriptor has no spaces: break it anywhere, or
+				// it runs off the window and under its button.
+				let mut value = text(value)
+					.size(15)
+					.color(colors::TEXT)
+					.width(Fill)
+					.wrapping(text::Wrapping::WordOrGlyph);
+				if monospace {
+					value = value.font(Font::MONOSPACE);
+				}
+				let mut line = row![
+					container(text(label).size(13).color(colors::MUTED))
+						.width(INSPECT_LABEL_WIDTH)
+						.align_x(Alignment::End),
+					value,
+				]
+				.spacing(12)
+				.align_y(Center);
+				match action {
+					Some(InspectAction::Fill(field)) => {
+						line = line.push(hint(
+							pill("Fill", false, Message::InspectFill(field)),
+							"Put this into the entry's empty field",
+						));
+					}
+					Some(InspectAction::Copy(index)) => {
+						line = line.push(hint(
+							icon_button(CLIPBOARD, Message::CopyAddress(index)),
+							"Copy this address",
+						));
+					}
+					None => {}
+				}
+				line.into()
+			}
+			InspectItem::Note {
+				text: note,
+				warning,
+			} => container(text(note).size(13).color(if warning {
+				colors::AMBER
+			} else {
+				colors::MUTED
+			}))
+			.padding(Padding::ZERO.left(INSPECT_LABEL_WIDTH as f32 + 12.0))
+			.into(),
+		});
+	}
+	let body = container(scrollable(lines.padding(Padding::ZERO.right(14))).height(Fill))
+		.padding([16, 16])
+		.width(Fill)
+		.height(Fill);
+	let button_bar = row![
+		outline_button("Back", Message::HideInspect, colors::COBALT, colors::TEXT),
+		outline_button(
+			if inspect.details {
+				"Hide details"
+			} else {
+				"Details"
+			},
+			Message::InspectToggleDetails,
+			colors::COBALT,
+			colors::TEXT
+		),
+		space::horizontal(),
+	]
+	.spacing(10)
+	.padding([12, 16])
+	.align_y(Center);
+	column![title_bar(None), body, button_bar, status_line(status, &[])].into()
 }
 
 /// The health report in place of the editor: four lists, names and figures

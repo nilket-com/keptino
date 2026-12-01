@@ -1,7 +1,7 @@
 use crate::gui::keypad::{self, Keypad};
 use crate::gui::{
 	clipboard, components,
-	messages::{ListFilter, Message},
+	messages::{InspectField, ListFilter, Message},
 	session_lock,
 };
 use crate::storage::KdfParams;
@@ -19,6 +19,7 @@ use iced::{
 	},
 	window,
 };
+use libkeptino::bitcoin_view::{self, DescriptorMatch, PublicView, ViewError};
 use libkeptino::generator::{self, Classes, Kind};
 use libkeptino::{bitcoin, health};
 use std::collections::BTreeMap;
@@ -141,6 +142,89 @@ impl StrengthForm {
 			return Task::none();
 		}
 		Task::perform(async { strength::calibrate() }, Message::StrengthRate)
+	}
+}
+
+/// The account Inspect derives when the entry stores no path.
+pub const DEFAULT_PATH: &str = "m/84'/0'/0'";
+
+/// How the entry's stored fingerprint stands against the derived one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredFingerprint {
+	Empty,
+	Match,
+	/// What the entry stores instead.
+	Differs(String),
+}
+
+/// The Inspect screen (ADR 0070): the public view of the Bitcoin entry on
+/// screen, and how the entry's stored fields stand against it. Public
+/// values only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inspect {
+	/// The entry's name, or nothing for an entry not named yet.
+	pub name: String,
+	pub view: PublicView,
+	/// The entry holds a BIP39 passphrase, and the view was derived with it.
+	pub with_passphrase: bool,
+	/// The entry stores a path. Without one the view is of `DEFAULT_PATH`.
+	pub path_stored: bool,
+	pub fingerprint: StoredFingerprint,
+	/// How the stored descriptor compares, or `None` if the entry has none.
+	pub descriptor: Option<DescriptorMatch>,
+	/// The account key, descriptor and master key are shown.
+	pub details: bool,
+}
+
+impl Inspect {
+	/// Derives the view of an entry as it is on screen, or says why not.
+	fn of(entry: &PasswordEntry) -> std::result::Result<Self, String> {
+		let phrase = entry.get_password();
+		if phrase.trim().is_empty() {
+			return Err("Inspect needs the recovery phrase: this entry has none.".into());
+		}
+		let passphrase = entry.get_pin();
+		let stored_path = entry.get_derivation_path().trim();
+		let path = if stored_path.is_empty() {
+			DEFAULT_PATH
+		} else {
+			stored_path
+		};
+		let view = bitcoin_view::derive(&phrase, &passphrase, path).map_err(|err| match err {
+			ViewError::Phrase(problem) => format!(
+				"Inspect needs a valid recovery phrase: {}.",
+				health::BitcoinProblem::Phrase(problem)
+			),
+			ViewError::UnsupportedPath => "Inspect reads single-key account paths only: m/84'/0'/0' for native SegWit or m/86'/0'/0' for Taproot, with coin 0 or 1 and any account.".into(),
+			ViewError::InvalidKey => "This recovery phrase derives no valid key at that path.".into(),
+		})?;
+		let mut inspect = Self {
+			name: entry.get_name().to_owned(),
+			view,
+			with_passphrase: !passphrase.is_empty(),
+			path_stored: !stored_path.is_empty(),
+			fingerprint: StoredFingerprint::Empty,
+			descriptor: None,
+			details: false,
+		};
+		inspect.compare(entry);
+		Ok(inspect)
+	}
+
+	/// Compares the entry's stored fields with the view again, after a fill.
+	fn compare(&mut self, entry: &PasswordEntry) {
+		let stored = entry.get_fingerprint().trim();
+		self.fingerprint = if stored.is_empty() {
+			StoredFingerprint::Empty
+		} else if bitcoin_view::fingerprint_matches(stored, &self.view) {
+			StoredFingerprint::Match
+		} else {
+			StoredFingerprint::Differs(stored.to_owned())
+		};
+		let descriptor = entry.get_descriptor();
+		self.descriptor = (!descriptor.trim().is_empty())
+			.then(|| bitcoin_view::compare_descriptor(&descriptor, &self.view));
+		self.path_stored = !entry.get_derivation_path().trim().is_empty();
 	}
 }
 
@@ -325,6 +409,10 @@ struct UnlockedState {
 	generator_open: bool,
 	preview: Option<Zeroizing<String>>,
 	preview_revealed: bool,
+	/// The Generate strip under a Bitcoin entry's recovery phrase is open.
+	phrase_generator_open: bool,
+	/// The Inspect screen in place of the editor, if any.
+	inspect: Option<Box<Inspect>>,
 	/// The results float under find.
 	list_open: bool,
 	/// The result row the arrow keys and Enter act on.
@@ -368,6 +456,8 @@ impl UnlockedState {
 			generator_open: false,
 			preview: None,
 			preview_revealed: false,
+			phrase_generator_open: false,
+			inspect: None,
 			list_open: false,
 			list_cursor: None,
 		}
@@ -445,12 +535,79 @@ impl UnlockedState {
 		self.note = text_editor::Content::new();
 		self.opened = entry.as_ref().map(|entry| entry.get_name().to_owned());
 		self.password_entry = entry.unwrap_or_default();
+		self.inspect = None;
 		self.close_generator();
 		if std::mem::take(&mut self.draft) {
 			" Unset edits were discarded."
 		} else {
 			""
 		}
+	}
+
+	/// Whether the entry on screen already holds a wallet's backup: a
+	/// recovery phrase, a descriptor or a fingerprint. A new recovery phrase
+	/// is another wallet, so it never goes beside them.
+	fn holds_backup(&self) -> bool {
+		let entry = &self.password_entry;
+		!entry.get_password().trim().is_empty()
+			|| !entry.get_descriptor().trim().is_empty()
+			|| !entry.get_fingerprint().trim().is_empty()
+	}
+
+	/// Makes a recovery phrase (ADR 0070): into this entry while it holds no
+	/// backup, else into a new Bitcoin entry, leaving this one as stored.
+	fn generate_phrase(&mut self, words: usize) {
+		let holds = self.holds_backup();
+		if holds && self.draft {
+			self.status = "Set or revert this entry's edits first: the new recovery phrase goes into a new entry.".into();
+			return;
+		}
+		let phrase = match bitcoin::generate_phrase(words) {
+			Ok(phrase) => phrase,
+			Err(_) => {
+				self.status =
+					"No recovery phrase was made: the system's random source failed.".into();
+				return;
+			}
+		};
+		if holds {
+			self.show(None);
+			self.password_entry.set_bitcoin(true);
+		}
+		self.password_entry.set_password(&phrase);
+		self.is_password_visible = true;
+		self.draft = true;
+		self.close_generator();
+		self.status = format!(
+			"Recovery phrase generated{}: {words} words. Write it down, then Set entry to keep it.",
+			if holds { " in a new entry" } else { "" }
+		);
+	}
+
+	/// Puts a derived value into the entry's field if that field is empty.
+	fn inspect_fill(&mut self, field: InspectField) {
+		let Some(inspect) = self.inspect.as_mut() else {
+			return;
+		};
+		let entry = &mut self.password_entry;
+		let filled = match field {
+			InspectField::Fingerprint if entry.get_fingerprint().trim().is_empty() => {
+				entry.set_fingerprint(&inspect.view.fingerprint);
+				"Fingerprint"
+			}
+			InspectField::Path if entry.get_derivation_path().trim().is_empty() => {
+				entry.set_derivation_path(&inspect.view.path.replace('h', "'"));
+				"Derivation path"
+			}
+			InspectField::Descriptor if entry.get_descriptor().trim().is_empty() => {
+				entry.set_descriptor(&inspect.view.descriptor);
+				"Descriptor"
+			}
+			_ => return,
+		};
+		inspect.compare(entry);
+		self.draft = true;
+		self.status = format!("{filled} filled in. Set the entry to keep it.");
 	}
 
 	/// Adds a word to the end of the revealed recovery phrase.
@@ -471,6 +628,7 @@ impl UnlockedState {
 	}
 
 	fn close_generator(&mut self) {
+		self.phrase_generator_open = false;
 		self.generator_open = false;
 		self.preview = None;
 		self.preview_revealed = false;
@@ -541,6 +699,7 @@ impl UnlockedState {
 				opened: self.opened.as_deref(),
 				finding: !self.query.trim().is_empty(),
 			}),
+			phrase_generator: self.phrase_generator_open.then(|| self.holds_backup()),
 			generator: self.generator_open.then_some(components::GeneratorView {
 				choice: &self.generator,
 				preview: self.preview.as_ref().map(|secret| secret.as_str()),
@@ -701,6 +860,7 @@ impl UnlockedState {
 			Message::Escape => {
 				self.close_list();
 				self.close_generator();
+				self.inspect = None;
 			}
 			Message::NavigatePrevious | Message::NavigateNext => {
 				let forward = matches!(message, Message::NavigateNext);
@@ -909,6 +1069,55 @@ impl UnlockedState {
 						self.password_entry.set_password(kept.trim_end());
 						self.draft = true;
 					}
+				}
+			}
+			Message::TogglePhraseGenerator => {
+				if self.phrase_generator_open {
+					self.close_generator();
+				} else if self.password_entry.is_bitcoin() {
+					self.close_list();
+					self.close_generator();
+					self.phrase_generator_open = true;
+				}
+			}
+			Message::GeneratePhrase(words) => {
+				if self.password_entry.is_bitcoin() {
+					self.generate_phrase(*words);
+				}
+			}
+			Message::ShowInspect => {
+				if self.password_entry.is_bitcoin() {
+					self.close_list();
+					self.close_generator();
+					self.keypad = None;
+					match Inspect::of(&self.password_entry) {
+						Ok(inspect) => {
+							self.status = "Compare the receive addresses with your hardware wallet's own screen.".into();
+							self.inspect = Some(Box::new(inspect));
+						}
+						Err(why) => self.status = why,
+					}
+				}
+			}
+			Message::HideInspect => {
+				self.inspect = None;
+				self.status = String::new();
+			}
+			Message::InspectToggleDetails => {
+				if let Some(inspect) = self.inspect.as_mut() {
+					inspect.details = !inspect.details;
+				}
+			}
+			Message::InspectFill(field) => self.inspect_fill(*field),
+			Message::CopyAddress(index) => {
+				if let Some(address) = self
+					.inspect
+					.as_ref()
+					.and_then(|inspect| inspect.view.receive.get(*index))
+				{
+					self.last_copy_time = Some(Instant::now());
+					self.status = format!("Receive address {index} copied.");
+					clipboard::copy(Zeroizing::new(address.clone()), COPY_TIMEOUT);
 				}
 			}
 			Message::PasswordEntryNoteAction(action) => {
@@ -1196,10 +1405,11 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 			components::with_keypad(screen, keypad.as_deref())
 		}
 		AppState::Unlocked(state) => {
-			let screen = match (&state.health, &state.keys) {
-				(Some(report), _) => components::health_screen(report, &state.status),
-				(None, Some(keys)) => components::keys_screen(keys, &state.status),
-				(None, None) => components::editor_screen(state.editor_view()),
+			let screen = match (&state.health, &state.keys, &state.inspect) {
+				(Some(report), _, _) => components::health_screen(report, &state.status),
+				(None, Some(keys), _) => components::keys_screen(keys, &state.status),
+				(None, None, Some(inspect)) => components::inspect_screen(inspect, &state.status),
+				(None, None, None) => components::editor_screen(state.editor_view()),
 			};
 			components::with_keypad(screen, state.keypad.as_deref())
 		}
@@ -3834,5 +4044,320 @@ mod tests {
 		// Locked, there is nothing to lose.
 		let mut locked = new();
 		assert!(update(&mut locked, Message::CloseWindow).units() > 0);
+	}
+	/// A new Bitcoin entry with nothing in it.
+	fn empty_bitcoin_entry(app: &mut AppState) {
+		let _ = update(app, Message::PasswordEntryNew);
+		let _ = update(app, Message::EntryKindChosen(true));
+	}
+
+	#[test]
+	fn generate_fills_an_empty_bitcoin_entry_and_reveals_the_phrase() {
+		for words in bitcoin::GENERATED_LENGTHS {
+			let mut app = unlocked();
+			empty_bitcoin_entry(&mut app);
+			let _ = update(&mut app, Message::TogglePhraseGenerator);
+			assert_eq!(state(&app).editor_view().phrase_generator, Some(false));
+			let _ = update(&mut app, Message::GeneratePhrase(words));
+			let state = state(&app);
+			let phrase = state.password_entry.get_password();
+			assert_eq!(phrase.split(' ').count(), words);
+			assert_eq!(bitcoin::check_phrase(&phrase), Ok(()));
+			assert!(state.is_password_visible && state.draft);
+			assert!(!state.phrase_generator_open);
+			assert!(state.status.contains("Write it down"), "{}", state.status);
+			// The status names the length, never a word.
+			assert!(
+				phrase
+					.split(' ')
+					.all(|word| !state.status.contains(&format!(" {word} ")))
+			);
+		}
+	}
+
+	#[test]
+	fn generate_is_for_bitcoin_entries_and_takes_only_the_two_lengths() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::TogglePhraseGenerator);
+		assert!(!state(&app).phrase_generator_open);
+		let _ = update(&mut app, Message::GeneratePhrase(12));
+		assert!(state(&app).password_entry.get_password().is_empty());
+		empty_bitcoin_entry(&mut app);
+		let _ = update(&mut app, Message::GeneratePhrase(15));
+		assert!(state(&app).password_entry.get_password().is_empty());
+		// Escape closes the strip.
+		let _ = update(&mut app, Message::TogglePhraseGenerator);
+		assert!(state(&app).phrase_generator_open);
+		let _ = update(&mut app, Message::Escape);
+		assert!(!state(&app).phrase_generator_open);
+	}
+
+	#[test]
+	fn generate_never_replaces_a_backup() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		// Edits not set: nothing is generated, nothing is lost.
+		let _ = update(&mut app, Message::TogglePhraseGenerator);
+		assert_eq!(state(&app).editor_view().phrase_generator, Some(true));
+		let _ = update(&mut app, Message::GeneratePhrase(12));
+		assert!(state(&app).status.starts_with("Set or revert"));
+		assert_eq!(*state(&app).password_entry.get_password(), *PHRASE);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		// Stored and open: the phrase goes into a new Bitcoin entry.
+		let _ = update(&mut app, Message::GeneratePhrase(24));
+		let after = state(&app);
+		assert!(after.opened.is_none() && after.password_entry.is_bitcoin());
+		assert!(after.password_entry.get_name().is_empty());
+		assert!(after.password_entry.get_fingerprint().is_empty());
+		assert!(after.password_entry.get_descriptor().is_empty());
+		let fresh = after.password_entry.get_password();
+		assert_eq!(fresh.split(' ').count(), 24);
+		assert_ne!(*fresh, *PHRASE);
+		assert!(after.status.contains("in a new entry"));
+		assert_eq!(*stored(&app, "cold").get_password(), *PHRASE);
+		// A fingerprint or a descriptor alone is a backup too.
+		let mut app = unlocked();
+		empty_bitcoin_entry(&mut app);
+		let _ = update(
+			&mut app,
+			Message::BitcoinFingerprintInput("73c5da0a".into()),
+		);
+		let _ = update(&mut app, Message::GeneratePhrase(12));
+		assert!(state(&app).status.starts_with("Set or revert"));
+		assert!(state(&app).password_entry.get_password().is_empty());
+	}
+
+	fn inspect(app: &AppState) -> &Inspect {
+		state(app).inspect.as_deref().expect("Inspect on screen")
+	}
+
+	/// The Inspect screen's items as text: `Label: value (note)`, with a
+	/// note joined to the value above it.
+	fn inspect_lines(inspect: &Inspect) -> Vec<String> {
+		let mut lines: Vec<String> = Vec::new();
+		for item in components::inspect_items(inspect) {
+			match item {
+				components::InspectItem::Heading(title) => lines.push(title.to_owned()),
+				components::InspectItem::Value { label, value, .. } => {
+					lines.push(format!("{label}: {value}"));
+				}
+				components::InspectItem::Note { text, .. } => {
+					let last = lines.last_mut().expect("a note follows a value");
+					*last = format!("{last} ({text})");
+				}
+			}
+		}
+		lines
+	}
+
+	/// The buttons the Inspect screen offers.
+	fn inspect_actions(inspect: &Inspect) -> Vec<components::InspectAction> {
+		components::inspect_items(inspect)
+			.into_iter()
+			.filter_map(|item| match item {
+				components::InspectItem::Value { action, .. } => action,
+				_ => None,
+			})
+			.collect()
+	}
+
+	#[test]
+	fn inspect_shows_the_published_bip84_view_and_no_secret() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::ShowInspect);
+		let shown = inspect(&app);
+		assert_eq!(shown.name, "cold");
+		assert_eq!(shown.view.fingerprint, "73c5da0a");
+		assert_eq!(
+			shown.view.receive[0],
+			"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+		);
+		assert!(!shown.with_passphrase && shown.path_stored);
+		assert_eq!(shown.fingerprint, StoredFingerprint::Match);
+		// The test entry's descriptor is not a single-key one.
+		assert_eq!(shown.descriptor, Some(DescriptorMatch::Unsupported));
+		let lines = inspect_lines(shown);
+		assert!(lines.contains(&"Source: recovery phrase, no BIP39 passphrase".to_string()));
+		assert!(lines.contains(&"Account: native SegWit (BIP84), mainnet, account 0".to_string()));
+		assert!(lines.contains(&"Path: m/84'/0'/0'".to_string()));
+		assert!(
+			lines.contains(&"0: bc1q cr8t e4kr 609g cawu tmrz a0j4 xv80 jy8z 306f yu".to_string())
+		);
+		assert!(lines.contains(&"Fingerprint: 73c5da0a (matches the entry)".to_string()));
+		assert!(!lines.iter().any(|line| line.starts_with("Account key")));
+		let _ = update(&mut app, Message::InspectToggleDetails);
+		let lines = inspect_lines(inspect(&app));
+		assert!(
+			lines
+				.iter()
+				.any(|line| line.starts_with("Account key: xpub"))
+		);
+		assert!(lines.iter().any(|line| {
+			line.starts_with("Descriptor: wpkh([73c5da0a/84h/0h/0h]xpub")
+				&& line.contains("cannot be compared")
+		}));
+		assert!(lines.iter().any(|line| line.starts_with("Master key: 0")));
+		// No word of the phrase is on the screen or in the status.
+		let all = format!("{} {}", lines.join(" "), state(&app).status);
+		assert!(!all.contains("abandon") && !all.contains("about"));
+		// Inspect changed nothing in the entry.
+		assert_eq!(*state(&app).password_entry.get_password(), *PHRASE);
+		// Back, and Escape, return to the editor.
+		let _ = update(&mut app, Message::HideInspect);
+		assert!(state(&app).inspect.is_none());
+		let _ = update(&mut app, Message::ShowInspect);
+		let _ = update(&mut app, Message::Escape);
+		assert!(state(&app).inspect.is_none());
+		// Another entry takes the screen away.
+		let _ = update(&mut app, Message::ShowInspect);
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		assert!(state(&app).inspect.is_none());
+	}
+
+	#[test]
+	fn inspect_uses_the_passphrase_and_names_a_stored_mismatch() {
+		let mut app = unlocked();
+		new_bitcoin_entry(&mut app, "cold");
+		let _ = update(&mut app, Message::TogglePinVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPinInput(Zeroizing::new("TREZOR".into())),
+		);
+		let _ = update(&mut app, Message::BitcoinPathInput("m/86'/1'/2'".into()));
+		let _ = update(&mut app, Message::ShowInspect);
+		let shown = inspect(&app);
+		assert!(shown.with_passphrase);
+		assert_ne!(shown.view.fingerprint, "73c5da0a");
+		assert_eq!(
+			shown.fingerprint,
+			StoredFingerprint::Differs("73c5da0a".into())
+		);
+		assert!(shown.view.receive.iter().all(|a| a.starts_with("tb1p")));
+		let lines = inspect_lines(shown);
+		assert!(lines.contains(&"Source: recovery phrase with its BIP39 passphrase".to_string()));
+		assert!(lines.contains(&"Account: Taproot (BIP86), testnet, account 2".to_string()));
+		assert!(
+			lines
+				.iter()
+				.any(|line| line.ends_with("(the entry stores 73c5da0a)"))
+		);
+		// A filled field is never overwritten.
+		let _ = update(&mut app, Message::InspectFill(InspectField::Fingerprint));
+		assert_eq!(state(&app).password_entry.get_fingerprint(), "73c5da0a");
+		assert!(!lines.join(" ").contains("TREZOR"));
+	}
+
+	#[test]
+	fn inspect_fills_only_empty_fields_as_unset_edits() {
+		let mut app = unlocked();
+		empty_bitcoin_entry(&mut app);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("fresh".into()));
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new(PHRASE.into())),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(!state(&app).draft);
+		let _ = update(&mut app, Message::ShowInspect);
+		let shown = inspect(&app);
+		// No path stored: the default account, said so.
+		assert!(!shown.path_stored);
+		assert_eq!(shown.fingerprint, StoredFingerprint::Empty);
+		assert_eq!(shown.descriptor, None);
+		let _ = update(&mut app, Message::InspectToggleDetails);
+		use components::InspectAction::{Copy, Fill};
+		assert_eq!(
+			inspect_actions(inspect(&app)),
+			[
+				Fill(InspectField::Path),
+				Copy(0),
+				Copy(1),
+				Copy(2),
+				Fill(InspectField::Fingerprint),
+				Fill(InspectField::Descriptor),
+			]
+		);
+		let shown = inspect(&app);
+		assert!(
+			inspect_lines(shown)
+				.contains(&"Path: m/84'/0'/0' (assumed: the entry stores no path)".to_string())
+		);
+		for field in [
+			InspectField::Fingerprint,
+			InspectField::Path,
+			InspectField::Descriptor,
+		] {
+			let _ = update(&mut app, Message::InspectFill(field));
+		}
+		let shown = inspect(&app);
+		assert_eq!(shown.fingerprint, StoredFingerprint::Match);
+		assert_eq!(shown.descriptor, Some(DescriptorMatch::Match));
+		assert!(shown.path_stored);
+		// Filled fields offer no Fill.
+		assert_eq!(inspect_actions(shown), [Copy(0), Copy(1), Copy(2)]);
+		let state = state(&app);
+		assert!(state.draft, "a fill is an unset edit");
+		let entry = &state.password_entry;
+		assert_eq!(entry.get_fingerprint(), "73c5da0a");
+		assert_eq!(entry.get_derivation_path(), "m/84'/0'/0'");
+		assert_eq!(*entry.get_descriptor(), shown.view.descriptor);
+		assert_eq!(bitcoin::check_descriptor(&entry.get_descriptor()), Ok(()));
+		// Nothing is stored until Set entry.
+		assert!(stored(&app, "fresh").get_fingerprint().is_empty());
+		// An address index that does not exist copies nothing.
+		let _ = update(&mut app, Message::CopyAddress(3));
+		assert!(self::state(&app).last_copy_time.is_none());
+	}
+
+	#[test]
+	fn inspect_says_why_it_cannot_derive() {
+		let mut app = unlocked();
+		// A login has no Inspect.
+		let _ = update(&mut app, Message::ShowInspect);
+		assert!(state(&app).inspect.is_none());
+		empty_bitcoin_entry(&mut app);
+		let _ = update(&mut app, Message::ShowInspect);
+		assert!(state(&app).status.contains("this entry has none"));
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new(PHRASE.replace("about", "abandon"))),
+		);
+		let _ = update(&mut app, Message::ShowInspect);
+		assert!(
+			state(&app).status.contains("fails its BIP39 checksum"),
+			"{}",
+			state(&app).status
+		);
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryPasswordInput(Zeroizing::new(PHRASE.into())),
+		);
+		for path in ["m/44'/0'/0'", "m/48'/0'/0'/2'", "m/84'/0'/0'/0", "nonsense"] {
+			let _ = update(&mut app, Message::BitcoinPathInput(path.into()));
+			let _ = update(&mut app, Message::ShowInspect);
+			assert!(state(&app).inspect.is_none(), "{path}");
+			assert!(
+				state(&app)
+					.status
+					.starts_with("Inspect reads single-key account paths only"),
+				"{path}"
+			);
+		}
+		let _ = update(&mut app, Message::BitcoinPathInput("m/84h/0h/0h".into()));
+		let _ = update(&mut app, Message::ShowInspect);
+		assert_eq!(inspect(&app).view.fingerprint, "73c5da0a");
+		// Locking drops the screen with everything else.
+		let _ = update(&mut app, Message::Lock);
+		assert!(matches!(app, AppState::Locked(_)));
+	}
+
+	#[test]
+	fn addresses_group_in_fours() {
+		assert_eq!(components::grouped("bc1qcr8te4"), "bc1q cr8t e4");
+		assert_eq!(components::grouped(""), "");
 	}
 }
