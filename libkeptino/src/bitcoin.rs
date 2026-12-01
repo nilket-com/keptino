@@ -11,7 +11,6 @@
 
 use crate::bip39_english::WORDS;
 use crate::format::field;
-use sha2::digest::generic_array::GenericArray;
 use zeroize::Zeroizing;
 
 /// The value of the kind field that marks a Bitcoin entry.
@@ -192,10 +191,7 @@ fn sha256_one_block(data: &[u8], digest: &mut [u8; 32]) {
 	block[data.len()] = 0x80;
 	block[56..].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
 	let mut state = Zeroizing::new(SHA256_IV);
-	sha2::compress256(
-		&mut state,
-		std::slice::from_ref(GenericArray::from_slice(&block[..])),
-	);
+	sha2::block_api::compress256(&mut state, std::slice::from_ref(&*block));
 	for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state.iter()) {
 		out.copy_from_slice(&word.to_be_bytes());
 	}

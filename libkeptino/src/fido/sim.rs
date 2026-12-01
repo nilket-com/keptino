@@ -11,7 +11,7 @@ use crate::fido::ceremony::{Ceremony, Input, Step};
 use crate::fido::ctap::{self, FLAG_AT, FLAG_ED, FLAG_UP, FLAG_UV, HMAC_SECRET};
 use crate::fido::pin::{self, Point, Protocol, SharedSecret};
 use crate::fido::{hid, nfc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use p256::{PublicKey, Sec1Point, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;

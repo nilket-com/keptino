@@ -3,7 +3,7 @@
 //! single percent encoding, no path normalization and the payload's SHA-256
 //! as the content hash. No I/O: a head hands the headers to its HTTP client.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use zeroize::Zeroizing;
