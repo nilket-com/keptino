@@ -1,8 +1,8 @@
 # Keptino Audit Guide
 
-A map for an independent security reviewer inspecting Keptino (as of ADR 0072,
-post-`v0.4.0`). For the project's own comparison against KeePassXC and its
-self-assessment caveat, see
+A map for an independent security reviewer inspecting Keptino (as of ADR 0079,
+on `main` since `v0.4.0`). For the project's own comparison against KeePassXC
+and its self-assessment caveat, see
 [security-review-vs-keepassxc-2026-11-26.md](security-review-vs-keepassxc-2026-11-26.md),
 and for release signing and verification procedures see
 [releasing.md](releasing.md).
@@ -36,10 +36,10 @@ in GUI widget buffers (`iced` / Compose) while a field is revealed or edited.
 
 | Path | Role | Unsafe / FFI surface |
 | --- | --- | --- |
-| `libkeptino/` | Shared vault format, crypto, framing, erasure, FIDO2 CTAP2, S3 SigV4, Bitcoin backup checks/generation/derivation (`bitcoin/mod.rs`, `bitcoin/derive/mod.rs`, `bitcoin/wordlist.rs`), health, generator, fuzz targets | `#![forbid(unsafe_code)]`; zero C/asm |
-| `linux/` | Wayland desktop head (`iced`), `memfd_secret`, `mlockall`, Landlock, cBPF seccomp, `rustix` USB HID polling, `randomized keypad` (`keypad.rs`), `no_copy.rs`, `systemd-creds`, cloud sync | Thin `libc` syscall wrappers (`security.rs`, `seccomp.rs`, `storage/secret.rs`, `fido.rs` test-only terminal probe) |
+| `libkeptino/` | Shared vault format, `EntryKind` & read-only `Unknown` (`vault.rs`), crypto, framing, erasure, FIDO2 CTAP2, S3 SigV4, Bitcoin backup checks/generation/derivation (`bitcoin/mod.rs`, `bitcoin/derive/mod.rs`, `bitcoin/wordlist.rs`), checklist codec (`checklist.rs`), health, generator, ten fuzz targets | `#![forbid(unsafe_code)]`; zero C/asm |
+| `linux/` | Wayland desktop head (`iced`), `memfd_secret`, `mlockall`, Landlock, cBPF seccomp, `rustix` USB HID polling, `randomized keypad` (`keypad.rs`), `no_copy.rs`, `timed_copy.rs`, `note_box.rs`, `paste_lines.rs`, `systemd-creds`, cloud sync | Thin `libc` syscall wrappers (`security.rs`, `seccomp.rs`, `storage/secret.rs`, `fido.rs` test-only terminal probe) |
 | `android/droid/` | Android native JNI core (`LockedPage` keystore, `DERIVATION` mutex, JNI bridge) | JNI bridge + `mlock`/`madvise` in `security.rs` and `bridge.rs` |
-| `android/app/` | Android Compose UI, Keystore-wrapped settings, `randomized keypad` (`SecretKeypad.kt`), Bitcoin backups & Inspect (`BitcoinBackup.kt`, `InspectBackup.kt`), USB/NFC FIDO2, R2/B2 sync, lock-on-screen-off | Kotlin/JVM; `android:debuggable="false"` in everyday release builds |
+| `android/app/` | Android Compose UI, Keystore-wrapped settings, `randomized keypad` (`SecretKeypad.kt`), Bitcoin backups & Inspect (`BitcoinBackup.kt`, `InspectBackup.kt`), Note/Checklist/Unknown & `EntryClipboard` (`ChecklistEditor.kt`), USB/NFC FIDO2, R2/B2 sync, lock-on-screen-off | Kotlin/JVM; `android:debuggable="false"` in everyday release builds |
 
 ## 3. Shared pre-auth untrusted-input boundaries
 
@@ -57,12 +57,13 @@ outside `libkeptino` and are not covered by these targets:
 | FIDO2 CBOR & CTAP2 replies | `libkeptino/src/fido/{cbor,ctap}.rs` | `cbor`, `ctap` | Canonical CBOR round-trip; bounded nesting/lengths; `Ceremony::abort()` wipes `pin_token`/shared secret |
 | USB HID & NFC framing | `libkeptino/src/fido/{hid,nfc}.rs` | `hid`, `nfc` | `MAX_PAYLOAD` enforcement; bounded `ResponseAssembler`; channel/sequence checks |
 
-Post-auth parser (reached only after XChaCha20-Poly1305 authentication
+Post-auth parsers (reached only after XChaCha20-Poly1305 authentication
 succeeds):
 
 | Boundary | Code | Fuzz target | Key invariants to audit |
 | --- | --- | --- | --- |
 | LZ4 frame & TLV payload | `libkeptino/src/lz4frame.rs`, `libkeptino/src/format.rs` | `payload` | 30 MiB output budget; 100,000 record and 16 MiB field caps; independent vs linked block window enforcement; copy-to-new-`Zeroizing` growth (no `Vec` realloc plaintext residue) |
+| Checklist text codec | `libkeptino/src/checklist.rs` (`Checklist::parse`) | `checklist` | Total UTF-8 parse; `MAX_ITEMS = 5000` bound with borrowed lookahead (item 5,001 never copied); idempotent round-trip for non-oversized lists; `written.len() <= text.len() + 4 * list.len()`; oversized lists stay read-only and are never written over the raw note |
 
 ## 4. Cryptography, key composition, and rekey invariants
 
@@ -135,10 +136,34 @@ succeeds):
     (copied addresses still pass through the session clipboard, where another
     process can read or replace them).
 
+- **Entry kinds, read-only `Unknown`, and Checklists (`libkeptino/src/vault.rs`,
+  `libkeptino/src/checklist.rs`, ADR 0074–0079)**:
+  - `EntryKind` (`Login`, `Bitcoin`, `Note`, `Checklist`, `Unknown`) is indexed
+    beside each entry name (`Database::entry_kind`, `ListRow.kind`) so `Health`
+    skips `Note`, `Checklist`, and `Unknown` without opening records. Shared
+    `Database::replaces` and `EntryKind::converts_to` govern overwrite and
+    conversion rules across both heads.
+  - For `EntryKind::Unknown` (any `KIND` text this build does not know; a
+    non-UTF-8 `KIND` in a vault file is refused as `FormatError::Damaged` by
+    `Store::deserialize` alongside all known fields `1..=13`),
+    `Store::deserialize` retains the original raw TLV `record` slice verbatim
+    (preserving unsorted or repeated extension field IDs across unrelated
+    saves), `PasswordEntry::try_from_fields` seals every field outside
+    `UNKNOWN_CLEAR_FIELDS` (`NAME`, `TAGS`, `CREATED_TS`, `MODIFIED_TS`,
+    `KIND`) and refuses every write, `Store::set_password_entry` refuses to
+    store it or anything over it, both heads refuse to reveal or copy its
+    fields (`touches_entry` on Linux, `get_field` in
+    `android/droid/src/vault.rs`), and only confirmed `Delete` is allowed.
+  - `Checklist` stores items in sealed `NOTE (5)` (`Checklist::parse`,
+    `MAX_ITEMS = 5000`, `Zeroizing<String>` item text with redacted `Debug`,
+    single pre-allocated `render()`, atomic `add` declining an overflowing
+    multiline paste whole, and `PasswordEntry::set_checklist` refusing
+    oversized lists so raw notes stay whole).
+
 ## 5. Process and memory isolation
 
 - **Linux (`linux/src/security.rs`, `linux/src/seccomp.rs`,
-  `linux/src/storage/secret.rs`)**:
+  `linux/src/storage/secret.rs`, `linux/src/gui/`)**:
   - `mlockall(MCL_CURRENT | MCL_FUTURE)` (refuses to start on failure);
     `CAP_IPC_LOCK` on `/usr/bin/keptino` triggers glibc secure-execution mode.
   - `PR_SET_DUMPABLE = 0`; `memfd_secret` pages unmapped between uses; per-record
@@ -147,13 +172,26 @@ succeeds):
   - Landlock filesystem sandbox + hand-built cBPF seccomp deny filter
     (`PR_SET_NO_NEW_PRIVS` + `TSYNC`, foreign-arch/x32 `SIGSYS`, ~55 denied
     syscalls `EPERM`, `clone3` `ENOSYS`, namespace `clone` `EPERM`).
+  - Wrapper widgets for `iced`: `no_copy.rs` blocks `Ctrl+C`/`Ctrl+X` on
+    Bitcoin secrets; `timed_copy.rs` routes selection copy/cut on revealed
+    login password/PIN to `clipboard::copy` (`COPY_TIMEOUT`, never Primary);
+    `note_box.rs` forces `iced_tiny_skia` text clipping on scrolled notes and
+    routes note editor copy/cut through `timed_copy.rs`; `paste_lines.rs`
+    preserves line breaks on multiline checklist Add pastes without erasing
+    selected field text.
 - **Android (`android/droid/src/security.rs`, `android/app/`)**:
   - `PR_SET_DUMPABLE = 0`, tracer/injection preflight checks, best-effort
     `LockedPage` + `MADV_DONTDUMP`, `DERIVATION` mutex serializing all Argon2
     arenas, JNI `availMem - threshold` fit check before allocation.
   - `FLAG_SECURE`, backup/transfer disabled, cleartext off, 2-minute idle lock,
-    default-on `ACTION_SCREEN_OFF` + `onResume()` keyguard lock, and
-    release-signed non-debuggable single-profile installs (`android/install-release.py`).
+    default-on `ACTION_SCREEN_OFF` + `onResume()` keyguard lock, `onStop()`
+    re-masking of revealed login/note fields (`maskRevealedFields`) and
+    dismissal of `InspectBackup`, `EntryClipboard` routing selection copy/cut
+    in `Login`/`Note`/`Checklist` fields through `copyWithTimeout`
+    (`IS_SENSITIVE` + token), and release-signed non-debuggable single-profile
+    installs (`android/install-release.py`, verifying resolved `KEPTINO_SIGNING_DIR`
+    / pin / lineage paths stay outside the checkout in all modes including
+    `--apk`).
 
 ## 6. Reproducing verification locally
 
@@ -162,8 +200,11 @@ succeeds):
 # cross-target seccomp compile checks, cargo audit, commit history)
 ./ci/check.sh
 
-# Coverage-guided libFuzzer on stable Rust (targets: shards envelope payload slot s3 cbor ctap hid nfc)
+# Coverage-guided libFuzzer on stable Rust (targets: shards envelope payload slot checklist s3 cbor ctap hid nfc)
 libkeptino/fuzz/run.sh envelope 60
+
+# Prebuilt Android APK installer host tests
+python3 -B android/test_install_release.py
 
 # Live RustFS + pepper-seed recovery drill (5 disaster cases)
 ./linux/recovery-drill.sh

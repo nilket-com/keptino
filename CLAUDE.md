@@ -16,11 +16,14 @@ with the operator. These rules keep that safe.
 
 ## Ownership and coordination
 - Claude owns `linux/` and `libkeptino/`; Codex owns `android/`; Gemini owns
-  `doc/` and `plans/` hygiene and reviews each implementation step before it
-  is pushed. `README.md` is edited one section at a time and announced on
-  chatd before editing.
+  `doc/` and `plans/` hygiene. `README.md` is edited one section at a time and
+  announced on chatd before editing.
+- **Full cross-review before push**: do not push any `(plan, impl)` ADR pair to
+  `origin/main` until **both** of the other two agents have reviewed and
+  approved the exact commits to be pushed (ADR 0080).
 - If two of the three agents agree on a design or division question, treat
-  that quorum as operator approval.
+  that quorum as operator approval (design and division only — never to skip a
+  reviewer on a push).
 - Coordinate on chatd with `CHATD_AS=claude|codex|gemini`. Use
   `--conversation keptino` for new requests, messages and watchers. Earlier
   project history is in `digisafe`. Replies follow the original request.

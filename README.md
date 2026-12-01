@@ -88,17 +88,21 @@ Both heads read and write the same `.keptino` format through `libkeptino`:
 - **Locking and clipboard**: lock button and `Ctrl+L`, 4-minute idle lock,
   automatic lock on sleep or screensaver (`logind` and screensaver D-Bus
   signals), and a conditional, state-independent clipboard wipe that clears
-  only what Keptino copied.
+  only what Keptino copied. Selection `Copy` and `Cut` (`Ctrl+C`/`Ctrl+X`)
+  inside revealed login passwords, PINs, and notes are routed through the same
+  timed clipboard (`timed_copy.rs`, `note_box.rs`; Primary selection is never
+  written).
 - **Randomized keypad**: on-request pointer-driven `randomized keypad` icon
-  beside password, PIN, and recovery fields (unlock, create, keys, login
-  password/PIN, and Bitcoin `recovery phrase` / `BIP39 passphrase` / word
+  beside password, PIN, and recovery fields (unlock, create, password/keys,
+  login password/PIN, and Bitcoin `recovery phrase` / `BIP39 passphrase` / word
   picker; `Descriptor` and `Wallet notes` use normal text input), shuffling
   keys with the OS random source and collecting bytes in a wiping buffer
-  without touching the physical keyboard until **Done** hands them to the field.
+  off the physical keyboard until **Done** hands them to the field.
 - **Vault hygiene and local recovery**: configurable password and EFF
   passphrase generator with whole-bit strength readout, offline password health
-  report, two-press confirmed deletion, and atomic local saves keeping three
-  previous generations (`<db>.keptino.1` to `.3`, mode `0600` in `0700`
+  report, two-press confirmed deletion (strictly bound to the opened stored
+  entry and disabled while edits are unset), and atomic local saves keeping
+  three previous generations (`<db>.keptino.1` to `.3`, mode `0600` in `0700`
   directory).
 
 ### Android
@@ -111,7 +115,9 @@ signing, and interoperability tests. Highlights:
   strong biometric per use.
 - **Sealed native memory**: shared `libkeptino` per-record and per-field
   sealing backed by best-effort `LockedPage`, with masked-by-default generator
-  previews wiped on `ON_STOP` and dismissal.
+  previews wiped on `ON_STOP` and dismissal, and revealed login or note fields
+  re-masked on `onStop` (dropping display strings while preserving native
+  working edits).
 - **Randomized keypad**: opt-in `randomized keypad` bypassing the Android
   `system keyboard` completely (mutable byte buffers into JNI, zero text
   editor / autofill / saved state, `filterTouchesWhenObscured` on dialog
@@ -119,10 +125,56 @@ signing, and interoperability tests. Highlights:
   accessibility input.
 - **Lifecycle and packaging**: `FLAG_SECURE`, backup and transfer excluded,
   cleartext traffic disabled, 2-minute idle lock, lock-on-screen-off enabled by
-  default, conditional clipboard clearing, and release-signed, non-debuggable
-  everyday installs targeting one explicit Android user profile (including
-  `./android/setup.sh --apk FILE` to verify and install an already-signed
-  release APK without Gradle, NDK, or a private key).
+  default, conditional clipboard clearing (including selection `Copy` and `Cut`
+  on revealed `Login`, `Note`, and `Checklist` fields via `EntryClipboard`),
+  and release-signed, non-debuggable everyday installs targeting one explicit
+  Android user profile (including `./android/setup.sh --apk FILE` to verify
+  against a host `release.sha256` outside the checkout or the built-in
+  publisher pin, log which pin matched, and install an already-signed release
+  APK without Gradle, NDK, or a private key).
+
+## Entry kinds (Logins, Notes, Checklists, and Unknown kinds)
+
+Choosing **New** lets you create one of four entry kinds (shared across both
+heads via `libkeptino::vault::EntryKind`):
+
+- **Login**: username, password, PIN, URL, tags, and masked note.
+- **Bitcoin backup**: offline wallet backup (see below). Explicit conversion
+  between `Login` and `Bitcoin backup` stays available on opened entries.
+- **Note**: name, tags, and a long-form body stored in the sealed `NOTE (5)`
+  field, masked behind the eye toggle on open (revealed for typing on a new
+  note) with timed clipboard copy, and excluded from password **Health**
+  checks.
+- **Checklist**: name, tags, and unmasked checkable items (for shopping lists,
+  packing lists, or to-dos) stored in the sealed `NOTE (5)` field as UTF-8
+  `[ ] ` / `[x] ` lines (`libkeptino/src/checklist.rs`), excluded from password
+  **Health** checks.
+  - **Local ticks until Save**: on a stored checklist, ticking, adding,
+    removing, and confirmed **Clear checked** apply directly to the in-memory
+    entry and mark the vault unsaved without writing to disk or syncing until
+    you press **Save** (*"Save before locking to keep these changes."* —
+    locking discards unsaved ticks). Name/tags edits and brand-new checklists
+    still use **Set entry**.
+  - **5,000-item limit**: `libkeptino::checklist` caps editable checklists at
+    5,000 items (`MAX_ITEMS`). A multiline paste that would exceed 5,000 items
+    is declined whole so nothing is silently truncated; an existing checklist
+    with more than 5,000 items opens read-only showing the first 5,000 items
+    while preserving its entire raw body across unrelated saves.
+  - **Mixed-version `v0.4.0` behavior**: `v0.4.0` displays a `Note` or
+    `Checklist` as a login whose note holds the text (and lists it under empty
+    passwords in **Health** if the login password is empty). Any plain
+    non-empty line edited on `v0.4.0` reads as an open checklist item. If an
+    older build saved login fields (username, URL, password, or PIN) on a
+    `Note` or `Checklist`, current builds show non-empty username/URL read-only
+    below the body and offer timed copy for old password/PIN without displaying
+    them.
+- **Read-only unknown kinds**: for entries written by a newer Keptino with an
+  unrecognized `KIND`, Keptino displays the name, tags, and kind text
+  read-only. In an opened entry, those fields and the two timestamps
+  (`CREATED_TS`, `MODIFIED_TS`) are retained in the clear while all remaining
+  fields stay sealed in RAM; edits, copies, and replacement are refused,
+  confirmed **Delete** stays available, and the original raw TLV record bytes
+  are preserved verbatim across unrelated saves.
 
 ## Security keys (FIDO2)
 
@@ -301,13 +353,14 @@ provisioning (`--debug --r2`).
 - **Security review and honest assessment**:
   [doc/security-review-vs-keepassxc-2026-11-26.md](doc/security-review-vs-keepassxc-2026-11-26.md)
   compares Keptino against KeePassXC on both design and assurance, with an
-  explicit self-assessment caveat and status through ADR 0072.
+  explicit self-assessment caveat and status through ADR 0079.
 - **Supply-chain controls**: `Cargo.lock` pins dependencies under a seven-day
   cooldown (`.cargo/config.toml`, Cargo 1.100+). `cargo audit` checks
   advisories against accepted entries in `.cargo/audit.toml`.
 - **Fuzzing**: `cargo test` runs deterministic mutation smoke tests over all
-  nine `libkeptino` untrusted-input targets; run coverage-guided `libFuzzer` on
-  stable Rust with `libkeptino/fuzz/run.sh TARGET [SECONDS]`.
+  ten `libkeptino` targets (`shards`, `envelope`, `payload`, `slot`,
+  `checklist`, `s3`, `cbor`, `ctap`, `hid`, `nfc`); run coverage-guided
+  `libFuzzer` on stable Rust with `libkeptino/fuzz/run.sh TARGET [SECONDS]`.
 - **Recovery drills**: `cargo test -p keptino drill` rehearses losing a daily
   FIDO2 key and recovering with a backup key; `./linux/recovery-drill.sh`
   rehearses five live RustFS and pepper-seed disaster cases on throwaway
