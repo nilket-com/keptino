@@ -1,8 +1,8 @@
 //! Checks for Bitcoin wallet backups kept as entries (ADR 0054): BIP39
 //! recovery phrases, BIP380 output descriptors, fingerprints and derivation
-//! paths. Nothing here derives a key, makes a recovery phrase or touches the
-//! network. A check says whether a backup is well formed, not whether it
-//! belongs to the user's wallet.
+//! paths, and makes new recovery phrases (ADR 0067). Nothing here derives a
+//! key or touches the network. A check says whether a backup is well
+//! formed, not whether it belongs to the user's wallet.
 //!
 //! A Bitcoin entry is a password entry whose kind is `bitcoin`. Its recovery
 //! phrase is the password field, its BIP39 passphrase the PIN field and its
@@ -26,6 +26,12 @@ pub const WALLET_NOTES: u8 = field::NOTE;
 
 /// The recovery phrase lengths BIP39 defines.
 pub const PHRASE_LENGTHS: [usize; 5] = [12, 15, 18, 21, 24];
+
+/// The recovery phrase lengths Keptino makes.
+pub const GENERATED_LENGTHS: [usize; 2] = [12, 24];
+
+/// The longest word in the English list.
+const LONGEST_WORD: usize = 8;
 
 /// Why a recovery phrase is not a valid BIP39 English phrase. A word is
 /// named by its position, counting from one, never by its text.
@@ -111,6 +117,63 @@ pub fn check_phrase(phrase: &str) -> Result<(), PhraseError> {
 	} else {
 		Err(PhraseError::Checksum)
 	}
+}
+
+/// Why no recovery phrase was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerateError {
+	/// Only 12 and 24 words are made.
+	Length(usize),
+	/// The operating system's generator failed.
+	Randomness,
+}
+
+/// Makes a BIP39 English recovery phrase of 12 or 24 words from the
+/// operating system's generator, words separated by single spaces. Fails
+/// closed: a generator error returns no phrase.
+pub fn generate_phrase(words: usize) -> Result<Zeroizing<String>, GenerateError> {
+	if !GENERATED_LENGTHS.contains(&words) {
+		return Err(GenerateError::Length(words));
+	}
+	let mut entropy = Zeroizing::new([0u8; 32]);
+	let entropy = &mut entropy[..words * 4 / 3];
+	getrandom::fill(entropy).map_err(|_| GenerateError::Randomness)?;
+	Ok(phrase_from_entropy(entropy))
+}
+
+/// Encodes 16, 20, 24, 28 or 32 bytes of entropy as a phrase: the entropy,
+/// then the first bit of its SHA-256 for every 32 bits of entropy, read 11
+/// bits to a word.
+fn phrase_from_entropy(entropy: &[u8]) -> Zeroizing<String> {
+	assert!(
+		matches!(entropy.len(), 16 | 20 | 24 | 28 | 32),
+		"entropy of a BIP39 length"
+	);
+	let entropy_bits = entropy.len() * 8;
+	let words = (entropy_bits + entropy_bits / 32) / 11;
+	let mut digest = Zeroizing::new([0u8; 32]);
+	sha256_one_block(entropy, &mut digest);
+	// The capacity covers every word at its longest, so no push reallocates
+	// and leaves an unwiped copy.
+	let mut phrase = Zeroizing::new(String::with_capacity(words * (LONGEST_WORD + 1)));
+	let mut index = Zeroizing::new(0usize);
+	for word in 0..words {
+		*index = 0;
+		for i in word * 11..word * 11 + 11 {
+			let bit = if i < entropy_bits {
+				entropy[i / 8] >> (7 - i % 8)
+			} else {
+				let i = i - entropy_bits;
+				digest[i / 8] >> (7 - i % 8)
+			};
+			*index = *index << 1 | (bit & 1) as usize;
+		}
+		if word > 0 {
+			phrase.push(' ');
+		}
+		phrase.push_str(WORDS[*index]);
+	}
+	phrase
 }
 
 /// SHA-256's initial state.
@@ -270,29 +333,11 @@ mod tests {
 		assert_eq!(digest[..4], [0xe3, 0xb0, 0xc4, 0x42]);
 	}
 
-	/// Encodes entropy as a phrase, the other direction, for the vectors.
-	fn phrase_of(entropy: &[u8]) -> String {
-		let digest = Sha256::digest(entropy);
-		let entropy_bits = entropy.len() * 8;
-		let checksum_bits = entropy_bits / 32;
-		let bit = |i: usize| {
-			if i < entropy_bits {
-				(entropy[i / 8] >> (7 - i % 8)) & 1
-			} else {
-				let i = i - entropy_bits;
-				(digest[i / 8] >> (7 - i % 8)) & 1
-			}
-		};
-		(0..(entropy_bits + checksum_bits) / 11)
-			.map(|w| WORDS[(0..11).fold(0usize, |n, b| n << 1 | bit(w * 11 + b) as usize)])
-			.collect::<Vec<_>>()
-			.join(" ")
-	}
-
 	#[test]
 	fn the_wordlist_is_the_published_bip39_english_list() {
 		assert_eq!(WORDS.len(), 2048);
 		assert!(WORDS.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
+		assert_eq!(WORDS.iter().map(|w| w.len()).max(), Some(LONGEST_WORD));
 		let mut file = WORDS.join("\n");
 		file.push('\n');
 		let digest: String = Sha256::digest(file.as_bytes())
@@ -340,20 +385,67 @@ mod tests {
 		] {
 			assert_eq!(check_phrase(&phrase), Ok(()), "{phrase}");
 		}
-		assert_eq!(phrase_of(&[0; 16]), abandon(12, "about"));
-		assert_eq!(phrase_of(&[0; 32]), abandon(24, "art"));
+		assert_eq!(phrase_from_entropy(&[0; 16]).as_str(), abandon(12, "about"));
+		assert_eq!(phrase_from_entropy(&[0; 32]).as_str(), abandon(24, "art"));
 		assert_eq!(
-			phrase_of(&[0x7f; 16]),
+			phrase_from_entropy(&[0x7f; 16]).as_str(),
 			"legal winner thank year wave sausage worth useful legal winner thank yellow"
 		);
-		assert_eq!(phrase_of(&[0; 20]), abandon(15, "address"));
-		assert_eq!(phrase_of(&[0; 24]), abandon(18, "agent"));
-		assert_eq!(phrase_of(&[0; 28]), abandon(21, "admit"));
+		assert_eq!(
+			phrase_from_entropy(&[0; 20]).as_str(),
+			abandon(15, "address")
+		);
+		assert_eq!(phrase_from_entropy(&[0; 24]).as_str(), abandon(18, "agent"));
+		assert_eq!(phrase_from_entropy(&[0; 28]).as_str(), abandon(21, "admit"));
 		for bytes in [16, 20, 24, 28, 32] {
 			let entropy: Vec<u8> = (0..bytes as u8)
 				.map(|b| b.wrapping_mul(37) ^ 0xa5)
 				.collect();
-			assert_eq!(check_phrase(&phrase_of(&entropy)), Ok(()));
+			assert_eq!(check_phrase(&phrase_from_entropy(&entropy)), Ok(()));
+		}
+	}
+
+	#[test]
+	fn entropy_encodes_to_the_published_phrases() {
+		// Trezor's BIP39 vectors, entropy to phrase.
+		for (entropy, phrase) in [
+			(
+				"9e885d952ad362caeb4efe34a8e91bd2",
+				"ozone drill grab fiber curtain grace pudding thank cruise elder eight picnic",
+			),
+			(
+				"0460ef47585604c5660618db2e6a7e7f",
+				"afford alter spike radar gate glance object seek swamp infant panel yellow",
+			),
+			(
+				"68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c",
+				"hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length",
+			),
+			(
+				"f585c11aec520db57dd353c69554b21a89b20fb0650966fa0a9d6f74fd989d8f",
+				"void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold",
+			),
+		] {
+			let entropy = hex::decode(entropy).unwrap();
+			assert_eq!(phrase_from_entropy(&entropy).as_str(), phrase);
+			assert_eq!(check_phrase(phrase), Ok(()));
+		}
+	}
+
+	#[test]
+	fn generated_phrases_are_valid_and_differ() {
+		for words in GENERATED_LENGTHS {
+			let first = generate_phrase(words).unwrap();
+			let second = generate_phrase(words).unwrap();
+			for phrase in [&first, &second] {
+				assert_eq!(phrase.split(' ').count(), words);
+				assert!(phrase.split(' ').all(|w| word_index(w).is_some()));
+				assert_eq!(check_phrase(phrase), Ok(()));
+			}
+			assert_ne!(first, second);
+		}
+		for words in [0, 11, 15, 18, 21, 25] {
+			assert_eq!(generate_phrase(words), Err(GenerateError::Length(words)));
 		}
 	}
 
