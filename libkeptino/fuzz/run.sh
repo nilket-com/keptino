@@ -3,7 +3,7 @@
 # the flags cargo-fuzz passes with `-s none`, built for the host target so
 # build scripts stay uninstrumented, run under ci/heavy when present.
 #   libkeptino/fuzz/run.sh TARGET [SECONDS]
-# Targets: shards envelope payload slot s3 cbor ctap hid nfc.
+# Targets: shards envelope payload slot checklist s3 cbor ctap hid nfc.
 # A crash is saved under artifacts/TARGET/; rerun it by passing the file.
 set -eu
 target=${1:?target}

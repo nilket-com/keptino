@@ -4,6 +4,7 @@
 //! libFuzzer crate in `fuzz/` calls these, and the smoke test below runs
 //! them over seeds and deterministic mutations in every `cargo test`.
 
+use crate::checklist::Checklist;
 use crate::crypto;
 use crate::format::{self, Envelope, FieldAtlas, KdfParams};
 use crate::roaming::KeySlot;
@@ -72,6 +73,28 @@ pub fn slot(data: &[u8]) {
 		let again = KeySlot::decode(&encoded).expect("reencoded slot");
 		assert_eq!(again.encode(), encoded);
 	}
+}
+
+/// The note of a checklist entry (ADR 0075), which any build may have
+/// edited as free text. Every text reads; what is written reads back as the
+/// same items and grows by no more than a mark for each item.
+pub fn checklist(data: &[u8]) {
+	let Ok(text) = std::str::from_utf8(data) else {
+		return;
+	};
+	let list = Checklist::parse(text);
+	for item in list.items() {
+		assert!(!item.text.is_empty(), "no empty item");
+		assert_eq!(item.text.trim(), item.text.as_str(), "no outer whitespace");
+		assert!(!item.text.contains(['\n', '\r']), "one line");
+	}
+	let written = list.render();
+	assert!(
+		written.len() <= text.len() + 4 * list.len(),
+		"a mark an item"
+	);
+	assert_eq!(Checklist::parse(&written), list);
+	assert_eq!(*Checklist::parse(&written).render(), *written);
 }
 
 /// What an S3 store answers, and the endpoint and bucket a user types.
@@ -170,6 +193,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("envelope", envelope),
 	("payload", payload),
 	("slot", slot),
+	("checklist", checklist),
 	#[cfg(feature = "s3")]
 	("s3", s3),
 	#[cfg(feature = "fido")]
@@ -274,6 +298,12 @@ mod tests {
 					.concat(),
 				)
 				.into_bytes(),
+			],
+			"checklist" => vec![
+				b"[ ] Milk\n[x] Eggs\n[X] Bread".to_vec(),
+				"Milk\r\n\r\n  [x]   Eggs  \n[ ]\n[x]ray film\n- [ ] \u{8cb7}\u{3044}\u{7269}\n"
+					.as_bytes()
+					.to_vec(),
 			],
 			"s3" => vec![
 				b"<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code></Error>".to_vec(),

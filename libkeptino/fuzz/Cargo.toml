@@ -48,6 +48,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "checklist"
+path = "fuzz_targets/checklist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "s3"
 path = "fuzz_targets/s3.rs"
 test = false

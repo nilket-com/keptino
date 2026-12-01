@@ -6,6 +6,7 @@
 //! [`KeyStore`]: `memfd_secret` pages on Linux, locked pages on Android.
 
 use crate::{
+	checklist::Checklist,
 	crypto::{self, KEY_SIZE, NONCE_SIZE},
 	format::{
 		self, AAD_FORMAT, Envelope, FieldAtlas, FormatError, KdfParams, TAG_META, TAG_PASSWORD,
@@ -549,6 +550,15 @@ impl<K: KeyStore> PasswordEntry<K> {
 	}
 	pub fn get_note(&self) -> Zeroizing<String> {
 		self.open_secret(field::NOTE)
+	}
+	/// The items of a checklist entry (ADR 0075), read from its note. Any
+	/// note reads as items, so this never fails.
+	pub fn checklist(&self) -> Checklist {
+		Checklist::parse(&self.get_note())
+	}
+	/// Stores the items of a checklist entry as its note.
+	pub fn set_checklist(&mut self, items: &Checklist) {
+		self.set_note(&items.render());
 	}
 	/// What the entry holds.
 	pub fn kind(&self) -> EntryKind {
@@ -2545,6 +2555,44 @@ pub(crate) mod tests {
 		let mut store = reopened;
 		assert!(store.delete_password_entry("wifi"));
 		assert_eq!(store.entry_kind("wifi"), None);
+	}
+
+	#[test]
+	fn a_checklist_entry_keeps_its_items_in_the_sealed_note() {
+		let mut entry = Entry::new();
+		entry.set_name("shopping");
+		assert!(entry.set_kind(EntryKind::Checklist));
+		assert!(entry.checklist().is_empty());
+		let mut items = entry.checklist();
+		assert_eq!(items.add("Milk\nEggs"), 2);
+		assert!(items.toggle(1));
+		entry.set_checklist(&items);
+		assert_eq!(*entry.get_note(), "[ ] Milk\n[x] Eggs");
+		assert!(
+			entry.fields.get(field::NOTE).is_none(),
+			"the items are sealed"
+		);
+
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		assert!(store.set_password_entry(entry));
+		let reopened = Store::<HeapKey>::deserialize(&store.serialize()).unwrap();
+		let mut entry = reopened.get_password_entry_by_name("shopping").unwrap();
+		assert_eq!(entry.checklist(), items);
+
+		// A note an older build edited as free text opens as items, and is
+		// written in the one form on the next set.
+		entry.set_note("Milk\r\n\r\n[x] Eggs\nbread");
+		let items = entry.checklist();
+		assert_eq!((items.len(), items.checked()), (3, 1));
+		entry.set_checklist(&items);
+		assert_eq!(*entry.get_note(), "[ ] Milk\n[x] Eggs\n[ ] bread");
+
+		// An unknown kind is not changed by it either.
+		let mut later = later_kind_store()
+			.get_password_entry_by_name("passport")
+			.unwrap();
+		later.set_checklist(&items);
+		assert_eq!(*later.serialize(), *later_kind_record().serialize());
 	}
 
 	#[test]

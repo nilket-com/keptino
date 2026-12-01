@@ -4065,12 +4065,13 @@ mod tests {
 			assert_eq!(bitcoin::check_phrase(&phrase), Ok(()));
 			assert!(state.is_password_visible && state.draft);
 			assert!(!state.phrase_generator_open);
-			assert!(state.status.contains("Write it down"), "{}", state.status);
-			// The status names the length, never a word.
-			assert!(
-				phrase
-					.split(' ')
-					.all(|word| !state.status.contains(&format!(" {word} ")))
+			// The status names the length, never a word: it is this fixed
+			// sentence whatever the phrase.
+			assert_eq!(
+				state.status,
+				format!(
+					"Recovery phrase generated: {words} words. Write it down, then Set entry to keep it."
+				)
 			);
 		}
 	}

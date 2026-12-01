@@ -4,11 +4,13 @@
 //! the caller passes in. There is no I/O, no system call and no network; the
 //! Linux and Android heads supply those and consume this. Security keys live
 //! behind the `fido` feature and S3 signing behind `s3`, so a head links only
-//! what it uses. Bitcoin wallet backups are checked in `bitcoin`.
+//! what it uses. Bitcoin wallet backups are checked in `bitcoin`, and the
+//! items of a checklist are read and written in `checklist`.
 
 #![forbid(unsafe_code)]
 
 pub mod bitcoin;
+pub mod checklist;
 pub mod crypto;
 pub mod erasure;
 #[cfg(feature = "fido")]
