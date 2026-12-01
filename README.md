@@ -135,12 +135,13 @@ signing, and interoperability tests. Highlights:
 
 ## Entry kinds (Logins, Notes, Checklists, and Unknown kinds)
 
-Choosing **New** lets you create one of four entry kinds (shared across both
-heads via `libkeptino::vault::EntryKind`):
+Choosing **New** lets you pick one of four entry kinds (shared across both
+heads via `libkeptino::vault::EntryKind`). The first **Set entry** fixes the
+entry's kind; a stored entry keeps its kind and cannot be converted to another
+(delete the stored entry first to reuse its name for another kind):
 
 - **Login**: username, password, PIN, URL, tags, and masked note.
-- **Bitcoin backup**: offline wallet backup (see below). Explicit conversion
-  between `Login` and `Bitcoin backup` stays available on opened entries.
+- **Bitcoin backup**: offline wallet backup (see below).
 - **Note**: name, tags, and a long-form body stored in the sealed `NOTE (5)`
   field, masked behind the eye toggle on open (revealed for typing on a new
   note) with timed clipboard copy, and excluded from password **Health**
@@ -244,19 +245,29 @@ blockchain network queries):
   `Descriptor` to block `Ctrl+C`/`Ctrl+X`; Android renders revealed phrases in
   a non-selectable `TextView`). Both heads offer a BIP39 English word picker
   with a `randomized keypad`.
-- **Cross-kind protection**: saving a new or renamed entry refuses to
-  overwrite an existing entry of the other kind; an opened entry can be
-  converted explicitly between login and Bitcoin backup.
+- **Fixed entry kind and cross-kind protection**: a stored entry keeps its kind
+  on both heads and in the core (`libkeptino`). Storing an entry over an
+  existing entry of another kind is refused for every pair of kinds (Linux
+  names the existing kind; Android reports that the name belongs to another
+  entry kind), and stored Bitcoin backups cannot be converted into logins (so a
+  stored backup's `recovery phrase` and `BIP39 passphrase` cannot be copied
+  from the backup editor). Delete the existing entry first to store another
+  kind under the same name. `v0.4.0` still offers conversion; current builds
+  read whatever kind `v0.4.0` wrote and keep it.
 - **Mixed-version `v0.3.0` warning**: update **every** device that shares a
   vault before storing Bitcoin wallet backups. A device still running `v0.3.0`
   displays a `recovery phrase` in its ordinary Password field with a **Copy**
   button, holds the `Descriptor` unsealed in memory, and drops `kind`,
   `Descriptor`, `Fingerprint`, and `Derivation path` on the new copy if it
-  saves under a new name (the original entry stays until deleted, and the new
-  copy keeps the `recovery phrase`, `BIP39 passphrase`, and notes in the sealed
-  slots and can be converted back on an updated device; converting the copy
-  cannot restore the missing metadata — retrieve it from the original entry or
-  a known-good backup, especially for multisig descriptors).
+  saves under a new name. The original backup stays intact until deleted; the
+  new copy opens on current builds as a `Login` where Password holds the
+  `recovery phrase` (and can still be copied from that login), PIN holds any
+  `BIP39 passphrase`, and Note holds `Wallet notes`. Because stored entries no
+  longer convert between kinds, recover the full backup — including the
+  dropped `Descriptor`, `Fingerprint`, and `Derivation path`, especially for
+  multisig descriptors — from the original entry or an independent backup; if
+  you rebuild a new Bitcoin backup from those fields, delete the login copy
+  only after saving and verifying the complete replacement.
 
 ## Cloud sync
 
@@ -353,7 +364,7 @@ provisioning (`--debug --r2`).
 - **Security review and honest assessment**:
   [doc/security-review-vs-keepassxc-2026-11-26.md](doc/security-review-vs-keepassxc-2026-11-26.md)
   compares Keptino against KeePassXC on both design and assurance, with an
-  explicit self-assessment caveat and status through ADR 0079.
+  explicit self-assessment caveat and status through ADR 0083.
 - **Supply-chain controls**: `Cargo.lock` pins dependencies under a seven-day
   cooldown (`.cargo/config.toml`, Cargo 1.100+). `cargo audit` checks
   advisories against accepted entries in `.cargo/audit.toml`.

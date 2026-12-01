@@ -1,6 +1,6 @@
 # Keptino Audit Guide
 
-A map for an independent security reviewer inspecting Keptino (as of ADR 0079,
+A map for an independent security reviewer inspecting Keptino (as of ADR 0083,
 on `main` since `v0.4.0`). For the project's own comparison against KeePassXC
 and its self-assessment caveat, see
 [security-review-vs-keepassxc-2026-11-26.md](security-review-vs-keepassxc-2026-11-26.md),
@@ -136,13 +136,28 @@ succeeds):
     (copied addresses still pass through the session clipboard, where another
     process can read or replace them).
 
-- **Entry kinds, read-only `Unknown`, and Checklists (`libkeptino/src/vault.rs`,
-  `libkeptino/src/checklist.rs`, ADR 0074–0079)**:
+- **Entry kinds, immutable stored kinds, read-only `Unknown`, and Checklists
+  (`libkeptino/src/vault.rs`, `libkeptino/src/checklist.rs`, ADR 0074–0079,
+  ADR 0081–0083)**:
   - `EntryKind` (`Login`, `Bitcoin`, `Note`, `Checklist`, `Unknown`) is indexed
     beside each entry name (`Database::entry_kind`, `ListRow.kind`) so `Health`
     skips `Note`, `Checklist`, and `Unknown` without opening records. Shared
-    `Database::replaces` and `EntryKind::converts_to` govern overwrite and
-    conversion rules across both heads.
+    `Database::replaces` classifies writes as `Replace::{New, SameKind,
+    CrossKind, Unknown}`, and `Replace::is_stored()` is true only for `New` and
+    `SameKind`.
+  - Stored entries keep their kind on both heads and in `libkeptino`:
+    `Store::set_password_entry` (and `Database::set_password_entry`) checks
+    `replaces(&name, kind).is_stored()` before modifying entries, tags, or the
+    index, refusing both `Replace::CrossKind` and `Replace::Unknown` and
+    leaving the stored record intact. Neither head allows changing the kind of
+    an opened entry (`EntryKindChosen` gated on `opened.is_none()` on Linux;
+    `set_field(field::KIND)` gated on `opened_name.is_none()` in
+    `android/droid/src/vault.rs`), and both heads check `replaces` before
+    writing (Linux names the existing kind; Android reports that the name
+    belongs to another entry kind). A stored Bitcoin backup therefore cannot be
+    converted into a login to reach the login password Copy action (a
+    `recovery phrase` saved as a login password, such as a `v0.3.0` rename-copy
+    or a `v0.4.0` conversion, remains copyable from that login).
   - For `EntryKind::Unknown` (any `KIND` text this build does not know; a
     non-UTF-8 `KIND` in a vault file is refused as `FormatError::Damaged` by
     `Store::deserialize` alongside all known fields `1..=13`),
