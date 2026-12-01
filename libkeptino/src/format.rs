@@ -38,7 +38,8 @@ pub mod field {
 	pub const CREATED_TS: u8 = 8;
 	pub const MODIFIED_TS: u8 = 9;
 	/// What the entry holds: absent for a login, `bitcoin` for a wallet
-	/// backup (ADR 0054). A value this build does not know reads as a login.
+	/// backup (ADR 0054), `note` or `checklist` (ADR 0074). An entry with a
+	/// value this build does not know is shown and never changed.
 	pub const KIND: u8 = 10;
 	pub const DESCRIPTOR: u8 = 11;
 	pub const FINGERPRINT: u8 = 12;
@@ -150,6 +151,11 @@ impl FieldAtlas {
 
 	pub fn take(&mut self, id: u8) -> Option<Zeroizing<Vec<u8>>> {
 		self.fields.remove(&id)
+	}
+
+	/// The ids of the fields present, in order.
+	pub fn ids(&self) -> impl Iterator<Item = u8> + '_ {
+		self.fields.keys().copied()
 	}
 }
 

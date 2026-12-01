@@ -267,11 +267,101 @@ fn now_seconds() -> u64 {
 /// Which fields of a password entry are secrets, sealed separately.
 const SECRET_FIELDS: [u8; 4] = [field::PASSWORD, field::PIN, field::NOTE, field::DESCRIPTOR];
 
-/// Whether a kind field value marks a Bitcoin entry. Absent or unknown
-/// values read as a login.
-fn is_bitcoin_kind(kind: Option<&str>) -> bool {
-	kind == Some(crate::bitcoin::KIND)
+/// What an entry holds, as its kind field says (ADR 0074). The kind
+/// decides which fields mean something and which checks apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+	/// A login: no kind field, or an empty one.
+	Login,
+	/// A Bitcoin wallet backup (ADR 0054).
+	Bitcoin,
+	/// A name and a body; the body is the note.
+	Note,
+	/// A list of items to tick; the items are the note.
+	Checklist,
+	/// A kind a later Keptino wrote. This build shows its name, tags and
+	/// kind, and never changes it.
+	Unknown,
 }
+
+impl EntryKind {
+	const NOTE: &str = "note";
+	const CHECKLIST: &str = "checklist";
+
+	/// The kind a kind field's text names. Only the exact texts are known:
+	/// anything else is a later kind, not a login.
+	pub fn parse(text: &str) -> Self {
+		match text {
+			"" => Self::Login,
+			crate::bitcoin::KIND => Self::Bitcoin,
+			Self::NOTE => Self::Note,
+			Self::CHECKLIST => Self::Checklist,
+			_ => Self::Unknown,
+		}
+	}
+
+	fn of(fields: &FieldAtlas) -> Self {
+		match fields.get(field::KIND) {
+			None => Self::Login,
+			// A kind that is not even text is one this build does not know.
+			Some(bytes) => std::str::from_utf8(bytes).map_or(Self::Unknown, Self::parse),
+		}
+	}
+
+	/// The text the kind field holds: `None` for a login, which has no kind
+	/// field, and for an unknown kind, which this build never writes.
+	pub fn text(self) -> Option<&'static str> {
+		match self {
+			Self::Login | Self::Unknown => None,
+			Self::Bitcoin => Some(crate::bitcoin::KIND),
+			Self::Note => Some(Self::NOTE),
+			Self::Checklist => Some(Self::CHECKLIST),
+		}
+	}
+
+	/// Whether the entry's password field holds a password, so the weak,
+	/// reused, stale and empty checks apply. True of a login alone.
+	pub fn has_password(self) -> bool {
+		self == Self::Login
+	}
+
+	/// Whether a stored entry of this kind may be set again as `to`: as
+	/// itself, or between a login and a Bitcoin backup, which share their
+	/// secret fields (ADR 0054). An unknown kind converts to nothing.
+	pub fn converts_to(self, to: Self) -> bool {
+		match (self, to) {
+			(Self::Unknown, _) | (_, Self::Unknown) => false,
+			(Self::Login, Self::Bitcoin) | (Self::Bitcoin, Self::Login) => true,
+			(from, to) => from == to,
+		}
+	}
+}
+
+/// What storing an entry under a name would do to the vault (ADR 0074).
+/// The heads ask before they store, and share one answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replace {
+	/// No entry has the name.
+	New,
+	/// An entry of the same kind has the name.
+	SameKind,
+	/// An entry of another kind has the name.
+	CrossKind,
+	/// The stored entry, or the one offered, is of an unknown kind. Nothing
+	/// is stored.
+	Unknown,
+}
+
+/// The fields of an unknown kind that stay in the clear: what a head shows.
+/// Every other field of such an entry is sealed, since this build cannot
+/// tell which of them are secrets.
+const UNKNOWN_CLEAR_FIELDS: [u8; 5] = [
+	field::NAME,
+	field::TAGS,
+	field::CREATED_TS,
+	field::MODIFIED_TS,
+	field::KIND,
+];
 
 /// The ids a head may set: the login fields and the Bitcoin fields, never
 /// the timestamps.
@@ -283,7 +373,9 @@ fn is_editable(id: u8) -> bool {
 /// One password entry. Name, username, URL, tags, timestamps, kind,
 /// fingerprint and derivation path are held in the clear for display and
 /// indexing; password, PIN, note and descriptor are sealed under a key of
-/// this entry's own and opened only on request.
+/// this entry's own and opened only on request. An entry of an unknown kind
+/// keeps only its name, tags, timestamps and kind in the clear, and no
+/// setter changes it.
 pub struct PasswordEntry<K: KeyStore> {
 	fields: FieldAtlas,
 	secrets: BTreeMap<u8, ProtectedBytes<K>>,
@@ -317,7 +409,15 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn try_from_fields(mut fields: FieldAtlas) -> Result<Self, K::Error> {
 		let key = try_fresh_key()?;
 		let mut secrets = BTreeMap::new();
-		for id in SECRET_FIELDS {
+		let sealed: Vec<u8> = if EntryKind::of(&fields) == EntryKind::Unknown {
+			fields
+				.ids()
+				.filter(|id| !UNKNOWN_CLEAR_FIELDS.contains(id))
+				.collect()
+		} else {
+			SECRET_FIELDS.to_vec()
+		};
+		for id in sealed {
 			if let Some(value) = fields.take(id) {
 				secrets.insert(id, ProtectedBytes::seal(&key, &value, &[id]));
 			}
@@ -348,12 +448,24 @@ impl<K: KeyStore> PasswordEntry<K> {
 			.set(field::MODIFIED_TS, now_seconds().to_string().as_bytes());
 	}
 
+	/// Whether this build may change the entry: not one of an unknown kind,
+	/// whose every setter leaves it as it was read.
+	fn is_writable(&self) -> bool {
+		self.kind() != EntryKind::Unknown
+	}
+
 	fn set_plain(&mut self, id: u8, value: &str) {
+		if !self.is_writable() {
+			return;
+		}
 		self.touch();
 		self.fields.set(id, value.as_bytes());
 	}
 
 	fn set_secret(&mut self, id: u8, value: &str) {
+		if !self.is_writable() {
+			return;
+		}
 		self.touch();
 		self.secrets
 			.insert(id, ProtectedBytes::seal(&self.key, value.as_bytes(), &[id]));
@@ -380,15 +492,28 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn set_note(&mut self, note: &str) {
 		self.set_secret(field::NOTE, note);
 	}
+	/// Makes the entry one of `kind`. Refused, with `false`, when either
+	/// kind is unknown: this build neither writes nor changes one.
+	pub fn set_kind(&mut self, kind: EntryKind) -> bool {
+		if kind == EntryKind::Unknown || !self.is_writable() {
+			return false;
+		}
+		self.touch();
+		match kind.text() {
+			Some(text) => self.fields.set(field::KIND, text.as_bytes()),
+			None => {
+				self.fields.take(field::KIND);
+			}
+		}
+		true
+	}
 	/// Marks the entry as a Bitcoin wallet backup, or as a login with `false`.
 	pub fn set_bitcoin(&mut self, bitcoin: bool) {
-		self.touch();
-		if bitcoin {
-			self.fields
-				.set(field::KIND, crate::bitcoin::KIND.as_bytes());
+		self.set_kind(if bitcoin {
+			EntryKind::Bitcoin
 		} else {
-			self.fields.take(field::KIND);
-		}
+			EntryKind::Login
+		});
 	}
 	pub fn set_descriptor(&mut self, descriptor: &str) {
 		self.set_secret(field::DESCRIPTOR, descriptor);
@@ -425,11 +550,20 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn get_note(&self) -> Zeroizing<String> {
 		self.open_secret(field::NOTE)
 	}
+	/// What the entry holds.
+	pub fn kind(&self) -> EntryKind {
+		EntryKind::of(&self.fields)
+	}
+	/// The kind field as stored, for showing the name of an unknown kind;
+	/// empty for a login.
+	pub fn kind_text(&self) -> &str {
+		self.plain(field::KIND)
+	}
 	/// Whether the entry is a Bitcoin wallet backup (ADR 0054). Its recovery
 	/// phrase is then the password, its BIP39 passphrase the PIN and its
 	/// wallet notes the note.
 	pub fn is_bitcoin(&self) -> bool {
-		is_bitcoin_kind(self.fields.get_str(field::KIND))
+		self.kind() == EntryKind::Bitcoin
 	}
 	pub fn get_descriptor(&self) -> Zeroizing<String> {
 		self.open_secret(field::DESCRIPTOR)
@@ -460,10 +594,14 @@ impl<K: KeyStore> PasswordEntry<K> {
 	}
 
 	/// Sets any editable field by id; timestamps are not editable. The kind
-	/// takes any text; only `bitcoin` means something to this build.
+	/// takes only the text of a kind this build knows, and no field of an
+	/// entry of an unknown kind is editable.
 	pub fn set_field(&mut self, id: u8, value: &str) -> bool {
-		if !is_editable(id) {
+		if !is_editable(id) || !self.is_writable() {
 			return false;
+		}
+		if id == field::KIND {
+			return self.set_kind(EntryKind::parse(value));
 		}
 		if SECRET_FIELDS.contains(&id) {
 			self.set_secret(id, value);
@@ -502,6 +640,9 @@ pub struct Store<K: KeyStore> {
 	entries: EntryAtlas<K>,
 	index_by_name: BTreeMap<String, u32>,
 	index_by_tag: BTreeMap<String, Vec<u32>>,
+	/// The kind of every password entry, so a head can tell what a name
+	/// holds without opening its record.
+	kinds: BTreeMap<u32, EntryKind>,
 	list_rows: BTreeMap<u32, ListRow>,
 }
 
@@ -510,17 +651,26 @@ pub struct ListRow {
 	pub username: Zeroizing<String>,
 	pub tags: Zeroizing<String>,
 	pub weak: bool,
+	pub kind: EntryKind,
 }
 
 impl ListRow {
-	/// A recovery phrase is not a password, so a Bitcoin entry is never weak.
-	fn new(username: &str, tags: &str, password: &str, bitcoin: bool) -> Self {
+	/// Only a login's password is a password, so no other kind is ever
+	/// weak. The username of an unknown kind stays out of the row: what its
+	/// fields mean is not known here.
+	fn new(username: &str, tags: &str, password: &str, kind: EntryKind) -> Self {
+		let username = if kind == EntryKind::Unknown {
+			""
+		} else {
+			username
+		};
 		Self {
 			username: Zeroizing::new(username.to_owned()),
 			tags: Zeroizing::new(tags.to_owned()),
-			weak: !bitcoin
+			weak: kind.has_password()
 				&& !password.is_empty()
 				&& crate::health::estimate_bits(password) < crate::health::WEAK_BITS,
+			kind,
 		}
 	}
 }
@@ -550,6 +700,7 @@ impl<K: KeyStore> Store<K> {
 			entries: EntryAtlas::try_new()?,
 			index_by_name: BTreeMap::new(),
 			index_by_tag: BTreeMap::new(),
+			kinds: BTreeMap::new(),
 			list_rows: BTreeMap::new(),
 		})
 	}
@@ -576,15 +727,16 @@ impl<K: KeyStore> Store<K> {
 					let tags = fields.get_str(field::TAGS).unwrap_or_default().to_owned();
 					// Sealed as parsed: no per-entry key page is touched until
 					// an entry is actually opened.
+					let kind = EntryKind::of(&fields);
 					let row = K::INDEX_LIST_ROWS.then(|| {
 						ListRow::new(
 							fields.get_str(field::USERNAME).unwrap_or_default(),
 							&tags,
 							fields.get_str(field::PASSWORD).unwrap_or_default(),
-							is_bitcoin_kind(fields.get_str(field::KIND)),
+							kind,
 						)
 					});
-					store.store_password_record(&name, &tags, &fields.serialize(), row);
+					store.store_password_record(&name, &tags, kind, &fields.serialize(), row);
 				}
 				_ => return Err(OpenError::Format(FormatError::Damaged)),
 			}
@@ -615,20 +767,41 @@ impl<K: KeyStore> Store<K> {
 		});
 	}
 
+	/// The kind of the entry stored under `name`, read from the index: no
+	/// record is opened.
+	pub fn entry_kind(&self, name: &str) -> Option<EntryKind> {
+		let id = self.index_by_name.get(&password_key(name))?;
+		self.kinds.get(id).copied()
+	}
+
+	/// What storing an entry of `kind` under `name` would do. Whether a
+	/// same-kind or cross-kind replacement goes ahead is the head's
+	/// question to its user; an unknown kind is never stored over or stored.
+	pub fn replaces(&self, name: &str, kind: EntryKind) -> Replace {
+		match self.entry_kind(name) {
+			_ if kind == EntryKind::Unknown => Replace::Unknown,
+			None => Replace::New,
+			Some(EntryKind::Unknown) => Replace::Unknown,
+			Some(stored) if stored == kind => Replace::SameKind,
+			Some(_) => Replace::CrossKind,
+		}
+	}
+
 	/// Stores an entry under its name, replacing one of the same name. Tags
 	/// are reindexed on every store, so an edited tag list is found at once.
-	pub fn set_password_entry(&mut self, entry: PasswordEntry<K>) {
+	/// Nothing is stored, and `false` is returned, when `replaces` answers
+	/// `Unknown`: the record of a later kind is written back as it was read.
+	pub fn set_password_entry(&mut self, entry: PasswordEntry<K>) -> bool {
 		let name = entry.get_name().to_owned();
+		let kind = entry.kind();
+		if self.replaces(&name, kind) == Replace::Unknown {
+			return false;
+		}
 		let tags = entry.get_tags().to_owned();
-		let row = K::INDEX_LIST_ROWS.then(|| {
-			ListRow::new(
-				entry.get_username(),
-				&tags,
-				&entry.get_password(),
-				entry.is_bitcoin(),
-			)
-		});
-		self.store_password_record(&name, &tags, &entry.serialize(), row);
+		let row = K::INDEX_LIST_ROWS
+			.then(|| ListRow::new(entry.get_username(), &tags, &entry.get_password(), kind));
+		self.store_password_record(&name, &tags, kind, &entry.serialize(), row);
+		true
 	}
 
 	/// Indexes a password record by name and tags and seals its bytes.
@@ -636,6 +809,7 @@ impl<K: KeyStore> Store<K> {
 		&mut self,
 		name: &str,
 		tags: &str,
+		kind: EntryKind,
 		record: &[u8],
 		row: Option<ListRow>,
 	) {
@@ -654,6 +828,7 @@ impl<K: KeyStore> Store<K> {
 		if let Some(row) = row {
 			self.list_rows.insert(id, row);
 		}
+		self.kinds.insert(id, kind);
 		self.entries.set(id, TAG_PASSWORD, record);
 	}
 
@@ -678,6 +853,7 @@ impl<K: KeyStore> Store<K> {
 		};
 		self.entries.remove(id);
 		self.unindex_tags(id);
+		self.kinds.remove(&id);
 		self.list_rows.remove(&id);
 		true
 	}
@@ -793,6 +969,7 @@ impl<K: KeyStore> Store<K> {
 
 	pub fn zeroize(&mut self) {
 		self.entries.clear();
+		self.kinds.clear();
 		self.list_rows.clear();
 		for (mut key, _) in mem::take(&mut self.index_by_name) {
 			key.zeroize();
@@ -924,8 +1101,16 @@ impl<K: KeyStore> Database<K> {
 		self.store.write().unwrap_or_else(|e| e.into_inner())
 	}
 
-	pub fn set_password_entry(&self, entry: PasswordEntry<K>) {
-		self.write().set_password_entry(entry);
+	/// Stores an entry; `false`, with nothing stored, when an unknown kind
+	/// is involved. See [`Store::set_password_entry`].
+	pub fn set_password_entry(&self, entry: PasswordEntry<K>) -> bool {
+		self.write().set_password_entry(entry)
+	}
+	pub fn entry_kind(&self, name: &str) -> Option<EntryKind> {
+		self.read().entry_kind(name)
+	}
+	pub fn replaces(&self, name: &str, kind: EntryKind) -> Replace {
+		self.read().replaces(name, kind)
 	}
 	pub fn get_password_entry_by_name(&self, name: &str) -> Option<PasswordEntry<K>> {
 		self.read().get_password_entry_by_name(name)
@@ -2244,8 +2429,7 @@ pub(crate) mod tests {
 		assert_whole_backup(&entry);
 		entry.set_bitcoin(false);
 		assert!(!entry.is_bitcoin());
-		assert!(entry.set_field(field::KIND, "a later kind"));
-		assert!(!entry.is_bitcoin(), "an unknown kind reads as a login");
+		assert_eq!(entry.kind(), EntryKind::Login);
 		assert!(entry.set_field(field::DESCRIPTOR, "raw(deadbeef)#89f8spxm"));
 		assert_eq!(
 			*entry.get_field(field::DESCRIPTOR),
@@ -2257,12 +2441,260 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn a_kind_is_named_by_its_exact_text() {
+		for (text, kind) in [
+			("", EntryKind::Login),
+			("bitcoin", EntryKind::Bitcoin),
+			("note", EntryKind::Note),
+			("checklist", EntryKind::Checklist),
+			("Bitcoin", EntryKind::Unknown),
+			("note ", EntryKind::Unknown),
+			("a later kind", EntryKind::Unknown),
+		] {
+			assert_eq!(EntryKind::parse(text), kind, "{text:?}");
+		}
+		for kind in [EntryKind::Bitcoin, EntryKind::Note, EntryKind::Checklist] {
+			assert_eq!(EntryKind::parse(kind.text().unwrap()), kind);
+		}
+		assert_eq!(EntryKind::Login.text(), None);
+		assert_eq!(EntryKind::Unknown.text(), None);
+
+		// Absent and empty are both a login; a kind that is not text is not.
+		let mut fields = FieldAtlas::default();
+		assert_eq!(EntryKind::of(&fields), EntryKind::Login);
+		fields.set(field::KIND, b"");
+		assert_eq!(EntryKind::of(&fields), EntryKind::Login);
+		fields.set(field::KIND, &[0xff]);
+		assert_eq!(EntryKind::of(&fields), EntryKind::Unknown);
+
+		// Only a login has a password to judge.
+		for kind in [
+			EntryKind::Bitcoin,
+			EntryKind::Note,
+			EntryKind::Checklist,
+			EntryKind::Unknown,
+		] {
+			assert!(!kind.has_password(), "{kind:?}");
+		}
+		assert!(EntryKind::Login.has_password());
+	}
+
+	#[test]
+	fn only_a_login_and_a_bitcoin_backup_convert_into_each_other() {
+		use EntryKind::*;
+		let kinds = [Login, Bitcoin, Note, Checklist, Unknown];
+		for from in kinds {
+			for to in kinds {
+				let allowed = matches!(
+					(from, to),
+					(Login, Login | Bitcoin)
+						| (Bitcoin, Bitcoin | Login)
+						| (Note, Note)
+						| (Checklist, Checklist)
+				);
+				assert_eq!(from.converts_to(to), allowed, "{from:?} -> {to:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_note_and_a_checklist_keep_their_kind_and_seal_their_body() {
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		for (name, kind, body) in [
+			("wifi", EntryKind::Note, "guest network: correct horse"),
+			("shopping", EntryKind::Checklist, "[ ] Milk\n[x] Eggs"),
+		] {
+			let mut entry = Entry::new();
+			entry.set_name(name);
+			assert!(entry.set_kind(kind));
+			entry.set_note(body);
+			assert_eq!(entry.kind(), kind);
+			assert_eq!(entry.kind_text(), kind.text().unwrap());
+			assert!(!entry.is_bitcoin());
+			assert!(
+				entry.fields.get(field::NOTE).is_none(),
+				"the body is sealed"
+			);
+			assert!(store.set_password_entry(entry));
+		}
+		let reopened = Store::<HeapKey>::deserialize(&store.serialize()).unwrap();
+		assert_eq!(*reopened.serialize(), *store.serialize());
+		assert_eq!(reopened.entry_kind("wifi"), Some(EntryKind::Note));
+		assert_eq!(reopened.entry_kind("shopping"), Some(EntryKind::Checklist));
+		assert_eq!(reopened.entry_kind("absent"), None);
+		let note = reopened.get_password_entry_by_name("wifi").unwrap();
+		assert_eq!(note.kind(), EntryKind::Note);
+		assert_eq!(*note.get_note(), "guest network: correct horse");
+
+		// The kind field takes the text of a known kind, or none for a login.
+		let mut entry = reopened.get_password_entry_by_name("shopping").unwrap();
+		assert!(entry.set_field(field::KIND, "note"));
+		assert_eq!(entry.kind(), EntryKind::Note);
+		assert!(!entry.set_field(field::KIND, "a later kind"));
+		assert_eq!(
+			entry.kind(),
+			EntryKind::Note,
+			"a refused kind changes nothing"
+		);
+		assert!(entry.set_field(field::KIND, ""));
+		assert_eq!(entry.kind(), EntryKind::Login);
+		assert!(entry.fields.get(field::KIND).is_none());
+		assert!(!entry.set_kind(EntryKind::Unknown));
+
+		// A deleted entry leaves no kind behind.
+		let mut store = reopened;
+		assert!(store.delete_password_entry("wifi"));
+		assert_eq!(store.entry_kind("wifi"), None);
+	}
+
+	#[test]
+	fn a_list_row_is_weak_only_for_a_login() {
+		assert!(ListRow::new("me", "", "abc", EntryKind::Login).weak);
+		for kind in [
+			EntryKind::Bitcoin,
+			EntryKind::Note,
+			EntryKind::Checklist,
+			EntryKind::Unknown,
+		] {
+			let row = ListRow::new("me", "home", "abc", kind);
+			assert!(!row.weak, "{kind:?}");
+			assert_eq!(row.kind, kind);
+			assert_eq!(*row.tags, "home");
+			assert_eq!(row.username.is_empty(), kind == EntryKind::Unknown);
+		}
+	}
+
+	/// A record as a later Keptino might write it: a kind this build does
+	/// not know, a field id it has never seen, and one that is not text.
+	fn later_kind_record() -> FieldAtlas {
+		let mut fields = FieldAtlas::default();
+		fields.set(field::NAME, b"passport");
+		fields.set(field::USERNAME, b"holder name");
+		fields.set(field::PASSWORD, b"document number");
+		fields.set(field::TAGS, b"travel");
+		fields.set(field::CREATED_TS, b"1700000000");
+		fields.set(field::MODIFIED_TS, b"1700000001");
+		fields.set(field::KIND, b"document");
+		fields.set(40, b"a secret of a later build");
+		fields.set(41, &[0xff, 0x00, 0xfe]);
+		fields
+	}
+
+	fn later_kind_store() -> Store<HeapKey> {
+		let record = later_kind_record().serialize();
+		let data = format::serialize_entries([(TAG_PASSWORD, &record[..])].into_iter());
+		Store::deserialize(&data).unwrap()
+	}
+
+	#[test]
+	fn an_unknown_kind_shows_its_name_tags_and_kind_and_seals_the_rest() {
+		let store = later_kind_store();
+		assert_eq!(store.entry_kind("passport"), Some(EntryKind::Unknown));
+		assert_eq!(store.find("travel"), vec!["passport".to_string()]);
+		let entry = store.get_password_entry_by_name("passport").unwrap();
+		assert_eq!(entry.kind(), EntryKind::Unknown);
+		assert_eq!(entry.kind_text(), "document");
+		assert_eq!(entry.get_name(), "passport");
+		assert_eq!(entry.get_tags(), "travel");
+		assert_eq!(entry.created(), Some(1_700_000_000));
+		// Nothing else is in the clear, whatever a later build means by it.
+		assert_eq!(
+			entry.fields.ids().collect::<Vec<_>>(),
+			UNKNOWN_CLEAR_FIELDS.to_vec()
+		);
+		assert_eq!(entry.get_username(), "");
+		assert!(!entry.is_bitcoin());
+		// It still serializes to exactly the record it was read from.
+		assert_eq!(*entry.serialize(), *later_kind_record().serialize());
+	}
+
+	#[test]
+	fn an_unknown_kind_is_never_changed_and_is_written_back_as_read() {
+		let mut store = later_kind_store();
+		let written = store.serialize();
+		let mut entry = store.get_password_entry_by_name("passport").unwrap();
+
+		// No field of it is editable, and its kind cannot be changed.
+		for id in field::NAME..=field::DERIVATION_PATH {
+			assert!(!entry.set_field(id, "x"), "field {id}");
+		}
+		assert!(!entry.set_kind(EntryKind::Login));
+		entry.set_bitcoin(false);
+		entry.set_name("passport 2");
+		entry.set_tags("");
+		entry.set_password("x");
+		entry.set_note("x");
+		assert_eq!(*entry.serialize(), *later_kind_record().serialize());
+
+		// The store takes neither the entry itself, under its own name or
+		// any other, nor any entry over it.
+		assert!(!store.set_password_entry(entry));
+		for name in ["passport", "passport 2"] {
+			assert_eq!(store.replaces(name, EntryKind::Unknown), Replace::Unknown);
+		}
+		for kind in [EntryKind::Login, EntryKind::Note] {
+			assert_eq!(store.replaces("passport", kind), Replace::Unknown);
+			let mut over = Entry::new();
+			over.set_name("passport");
+			assert!(over.set_kind(kind));
+			assert!(!store.set_password_entry(over));
+		}
+		assert_eq!(store.names(), vec!["passport".to_string()]);
+		assert_eq!(*store.serialize(), *written, "byte for byte");
+
+		// Another entry beside it is stored as usual and leaves it alone.
+		let mut login = Entry::new();
+		login.set_name("bank");
+		login.set_password("hunter2");
+		assert!(store.set_password_entry(login));
+		let reopened = Store::<HeapKey>::deserialize(&store.serialize()).unwrap();
+		assert_eq!(
+			*reopened
+				.get_password_entry_by_name("passport")
+				.unwrap()
+				.serialize(),
+			*later_kind_record().serialize()
+		);
+
+		// Deleting it is the one change allowed.
+		assert!(store.delete_password_entry("passport"));
+		assert_eq!(store.entry_kind("passport"), None);
+		assert_eq!(store.replaces("passport", EntryKind::Login), Replace::New);
+	}
+
+	#[test]
+	fn storing_under_a_taken_name_is_named_by_kind() {
+		let mut store = Store::<HeapKey>::try_new().unwrap();
+		let mut note = Entry::new();
+		note.set_name("wifi");
+		assert!(note.set_kind(EntryKind::Note));
+		assert_eq!(store.replaces("wifi", EntryKind::Note), Replace::New);
+		assert!(store.set_password_entry(note));
+		assert_eq!(store.replaces("wifi", EntryKind::Note), Replace::SameKind);
+		for kind in [EntryKind::Login, EntryKind::Bitcoin, EntryKind::Checklist] {
+			assert_eq!(store.replaces("wifi", kind), Replace::CrossKind, "{kind:?}");
+		}
+		assert_eq!(store.replaces("other", EntryKind::Login), Replace::New);
+		// The answer is advice to the head: a known kind is stored when asked.
+		let mut login = Entry::new();
+		login.set_name("wifi");
+		assert!(store.set_password_entry(login));
+		assert_eq!(store.entry_kind("wifi"), Some(EntryKind::Login));
+	}
+
+	#[test]
 	fn a_bitcoin_field_that_is_not_text_is_refused() {
 		let mut fields = FieldAtlas::default();
 		fields.set(field::NAME, b"cold storage");
 		fields.set(field::FINGERPRINT, &[0xff, 0xfe]);
 		let mut store = Store::<HeapKey>::try_new().unwrap();
-		store.store_password_record("cold storage", "", &fields.serialize(), None);
+		store.store_password_record(
+			"cold storage",
+			"",
+			EntryKind::Login,
+			&fields.serialize(),
+			None,
+		);
 		assert!(matches!(
 			Store::<HeapKey>::deserialize(&store.serialize()),
 			Err(OpenError::Format(FormatError::Damaged))

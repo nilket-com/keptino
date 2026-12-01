@@ -1,12 +1,14 @@
 //! An offline report on the passwords in a vault: reused, weak, stale and
 //! empty, and Bitcoin wallet backups that are not well formed (ADR 0054).
+//! Only a login has a password to judge: notes, checklists and entries of
+//! an unknown kind are counted and never opened (ADR 0074).
 //! The report names entries and gives figures; nothing from a secret
 //! field is in it. Reuse is decided on keyed hashes under a key drawn for the
 //! one report, and each password is opened, hashed and wiped before the next
 //! is read, so no two plaintexts are in memory together.
 
 use crate::bitcoin::{self, DescriptorError, PhraseError};
-use crate::vault::{Database, KeyStore, PasswordEntry};
+use crate::vault::{Database, EntryKind, KeyStore, PasswordEntry};
 use std::collections::BTreeMap;
 use std::fmt;
 use zeroize::Zeroizing;
@@ -87,7 +89,7 @@ pub struct Report {
 	pub reused: Vec<Vec<String>>,
 	pub weak: Vec<Weak>,
 	pub stale: Vec<Stale>,
-	/// Entries with no password; Bitcoin entries with neither a recovery
+	/// Logins with no password; Bitcoin entries with neither a recovery
 	/// phrase nor a descriptor.
 	pub empty: Vec<String>,
 	/// Bitcoin entries that are not well formed, by name, then problem.
@@ -173,11 +175,17 @@ pub fn report<K: KeyStore>(db: &Database<K>, now: u64) -> Report {
 	let mut by_hash: BTreeMap<[u8; 32], Vec<String>> = BTreeMap::new();
 	let mut out = Report::default();
 	for name in db.names() {
-		let Some(entry) = db.get_password_entry_by_name(&name) else {
+		let Some(kind) = db.entry_kind(&name) else {
 			continue;
 		};
 		out.entries += 1;
-		if entry.is_bitcoin() {
+		if !kind.has_password() && kind != EntryKind::Bitcoin {
+			continue;
+		}
+		let Some(entry) = db.get_password_entry_by_name(&name) else {
+			continue;
+		};
+		if kind == EntryKind::Bitcoin {
 			// Neither weak nor stale applies to a recovery phrase.
 			let has_phrase = {
 				let phrase = entry.get_password();
@@ -377,6 +385,45 @@ mod tests {
 		let stale: Vec<&str> = got.stale.iter().map(|s| s.name.as_str()).collect();
 		assert_eq!(stale, vec!["c", "b", "a"]);
 		assert_eq!(got.reused, vec![vec!["a".to_string(), "b".to_string()]]);
+	}
+
+	#[test]
+	fn notes_checklists_and_unknown_kinds_are_counted_and_not_judged() {
+		// Each would be weak, stale and reused as a login. The first two
+		// carry a password a v0.4.0 build could have typed into them.
+		let records: Vec<_> = [
+			("wifi", "note"),
+			("shopping", "checklist"),
+			("passport", "document"),
+		]
+		.into_iter()
+		.map(|(name, kind)| {
+			let mut fields = FieldAtlas::default();
+			fields.set(field::NAME, name.as_bytes());
+			fields.set(field::PASSWORD, b"abc");
+			fields.set(field::KIND, kind.as_bytes());
+			fields.set(field::MODIFIED_TS, (NOW - 800 * DAY).to_string().as_bytes());
+			fields.serialize()
+		})
+		.collect();
+		let data = crate::format::serialize_entries(
+			records
+				.iter()
+				.map(|record| (crate::format::TAG_PASSWORD, &record[..])),
+		);
+		let db = Database::with_store(
+			HeapKey::from_bytes(&[7; crate::crypto::KEY_SIZE]).unwrap(),
+			crate::vault::Store::deserialize(&data).unwrap(),
+		);
+		// An empty note is not an empty password either.
+		let mut blank = PasswordEntry::<HeapKey>::new();
+		blank.set_name("blank note");
+		assert!(blank.set_kind(EntryKind::Note));
+		assert!(db.set_password_entry(blank));
+
+		let got = report(&db, NOW);
+		assert_eq!(got.entries, 4);
+		assert!(got.is_clean(), "{got:?}");
 	}
 
 	#[test]
