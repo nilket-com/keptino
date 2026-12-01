@@ -5,7 +5,7 @@
 use crate::{
 	error::{Error, Result},
 	security,
-	vault::{BackupCheck, Rekey, Vault},
+	vault::{BackupCheck, ChecklistEdit, Rekey, Vault},
 };
 use jni::{
 	JNIEnv,
@@ -926,6 +926,75 @@ pub extern "system" fn Java_com_keptino_app_Core_listRows(
 ) -> jobjectArray {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		string_array(env, with(h, |v| Ok(v.list_rows()))?)
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_checklistItems(
+	mut env: JNIEnv,
+	_: JObject,
+	h: jlong,
+) -> jobjectArray {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let items = with(h, |v| v.checklist())?;
+		let class = env
+			.find_class("com/keptino/app/ChecklistItem")
+			.map_err(jni_error)?;
+		let count =
+			jint::try_from(items.len()).map_err(|_| Error::Invalid("too many checklist items"))?;
+		let array = env
+			.new_object_array(count, &class, JObject::null())
+			.map_err(jni_error)?;
+		for (index, item) in items.items().iter().enumerate() {
+			let label = env.auto_local(env.new_string(item.text.as_str()).map_err(jni_error)?);
+			let row = env
+				.new_object(
+					&class,
+					"(ZLjava/lang/String;)V",
+					&[JValue::Bool(item.done.into()), JValue::Object(&label)],
+				)
+				.map_err(jni_error)?;
+			let row = env.auto_local(row);
+			env.set_object_array_element(&array, index as jint, &row)
+				.map_err(jni_error)?;
+		}
+		Ok(array.into_raw())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_editChecklist<'a>(
+	mut env: JNIEnv<'a>,
+	_: JObject<'a>,
+	h: jlong,
+	action: jint,
+	index: jint,
+	label: JString<'a>,
+) -> jboolean {
+	guard(&mut env, 0, |env| {
+		let label = string(env, &label)?;
+		let index =
+			usize::try_from(index).map_err(|_| Error::Invalid("invalid checklist index"))?;
+		let edit = match action {
+			0 => ChecklistEdit::Toggle(index),
+			1 => ChecklistEdit::Add(&label),
+			2 => ChecklistEdit::Remove(index),
+			3 => ChecklistEdit::ClearChecked,
+			_ => return Err(Error::Invalid("unknown checklist action")),
+		};
+		with(h, |v| Ok(v.edit_checklist(edit)?.into()))
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_hasField(
+	mut env: JNIEnv,
+	_: JObject,
+	h: jlong,
+	id: jint,
+) -> jboolean {
+	guard(&mut env, 0, |_| {
+		with(h, |v| Ok((!v.get_field(field_id(id)?)?.is_empty()).into()))
 	})
 }
 

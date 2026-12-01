@@ -7,7 +7,7 @@
 //! `write` sets the given entries the way the app does and rewrites the
 //! file in place; a missing file is a new database named after it.
 
-use droid::{Commit, Vault, field};
+use droid::{Commit, EntryKind, Vault, field};
 use serde_json::{Map, Value, json};
 use std::{io::Read, path::Path};
 
@@ -23,7 +23,15 @@ const FIELDS: [(&str, u8); 7] = [
 
 fn working_entry(vault: &Vault) -> Value {
 	let mut entry = Map::new();
+	let raw_kind = String::from_utf8(vault.get_field(field::KIND).unwrap().to_vec()).unwrap();
+	let kind = EntryKind::parse(&raw_kind);
+	if kind != EntryKind::Login {
+		entry.insert("kind".into(), json!(raw_kind));
+	}
 	for (key, id) in FIELDS {
+		if kind == EntryKind::Unknown && !matches!(id, field::NAME | field::TAGS) {
+			continue;
+		}
 		let value = vault.get_field(id).unwrap();
 		entry.insert(
 			key.into(),
@@ -93,7 +101,10 @@ fn main() {
 						vault.set_field(id, value.as_bytes()).unwrap();
 					}
 				}
-				assert_ne!(vault.commit(), Commit::EmptyName, "Name cannot be empty.");
+				assert!(
+					matches!(vault.commit(), Commit::Created | Commit::Updated),
+					"Set refused."
+				);
 			}
 			let bytes = vault.save().unwrap();
 			let temporary = path.with_extension("keptino.part");

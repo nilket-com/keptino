@@ -53,6 +53,7 @@ internal fun Readout(value: String, modifier: Modifier = Modifier, color: Color 
 internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit, settings: () -> Unit) {
     BackHandler(onBack = lock)
     var menu by remember { mutableStateOf(false) }
+    var newKind by remember { mutableStateOf(false) }
     val tag = vm.selectedTag
     val weak = vm.weakOnly
     var rows by remember { mutableStateOf<List<EntryRow>?>(null) }
@@ -86,7 +87,6 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             Box {
                 ActionIcon(R.drawable.action_more, "Vault actions", !vm.busy) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("New Bitcoin backup") }, onClick = { menu = false; vm.newEntry(bitcoin = true) })
                     listOf("Health" to vm::showHealth, "Change master password" to vm::showPasswordChange, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Settings" to settings).forEach { (name, action) ->
                         DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; action() })
                     }
@@ -118,7 +118,8 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
                         }
                         Column(Modifier.weight(1f)) {
                             Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                            if (entry.username.isNotBlank()) Text(entry.username, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            val subtitle = entry.username.ifBlank { if (entry.kind == EntryKind.Login) "" else entry.kind.label }
+                            if (subtitle.isNotBlank()) Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 color = N.muted, style = MaterialTheme.typography.bodySmall)
                         }
                         if (entry.name in vm.pendingNames) Readout("set", color = N.amber)
@@ -128,7 +129,11 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             }
             Box(Modifier.align(Alignment.BottomEnd).padding(16.dp).background(N.raised, MaterialTheme.shapes.medium)
                 .border(1.dp, N.cyan, MaterialTheme.shapes.medium)) {
-                ActionIcon(R.drawable.action_plus, "New entry", !vm.busy, click = { vm.newEntry() })
+                ActionIcon(R.drawable.action_plus, "New entry", !vm.busy, click = { newKind = true })
+                DropdownMenu(newKind, onDismissRequest = { newKind = false }) {
+                    for (kind in EntryKind.entries.filter { it.wire != null })
+                        DropdownMenuItem(text = { Text(kind.label) }, onClick = { newKind = false; vm.newEntry(kind) })
+                }
             }
         }
         Column(Modifier.fillMaxWidth().background(N.bar).padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -144,7 +149,7 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
     var replace by remember { mutableIntStateOf(0) }
     var kinds by remember { mutableStateOf(false) }
     var converting by remember { mutableStateOf(false) }
-    var replaceName by remember(vm.fields[0], vm.isBitcoin) { mutableStateOf<String?>(null) }
+    var replaceName by remember(vm.fields[0], vm.entryKind) { mutableStateOf<String?>(null) }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { replaceName = null }
     fun setEntry(confirmedName: String? = null) {
         replaceName = null
@@ -169,33 +174,44 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             }
             if (vm.deletableName != null) ActionIcon(R.drawable.action_delete, "Delete entry", tint = N.rose, click = delete)
         }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+        if (vm.entryKind == EntryKind.Checklist) ChecklistEditor(vm, copy, Modifier.weight(1f))
+        else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (vm.isBitcoin) BitcoinFields(vm) else for ((id, label) in listOf(1 to "Name", 2 to "Username", 3 to "Password", 4 to "PIN", 6 to "URL", 7 to "Tags", 5 to "Note")) {
-                val secret = id in 3..5
-                val visible = !secret || id in vm.revealed
-                OutlinedTextField(value = if (visible) vm.fields[id - 1] else if (id == 5) "Hidden" else "••••••••", onValueChange = { vm.edit(id, it) },
-                    modifier = Modifier.fillMaxWidth().semantics { isSensitiveData = secret }, shape = MaterialTheme.shapes.small,
-                    colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = N.field, focusedContainerColor = N.field),
-                    label = { Text(label) }, readOnly = !visible, singleLine = id != 5, minLines = if (id == 5) 3 else 1,
-                    placeholder = { if (!visible) Text("Hidden", color = N.muted) },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = if (secret) N.mono else null),
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
-                    trailingIcon = if (secret || id == 2) {{
-                        Row {
-                            if (secret) ActionIcon(if (visible) R.drawable.action_eye else R.drawable.action_hidden,
-                                "${if (visible) "Hide" else "Reveal"} $label") { vm.reveal(id) }
-                            if (id != 5) ActionIcon(R.drawable.action_copy, "Copy $label") { copy(id) }
-                            if (id == 3) ActionIcon(R.drawable.action_die, "Generate password") { generator = true }
+            when (vm.entryKind) {
+                EntryKind.Unknown -> UnknownEntry(vm)
+                EntryKind.Bitcoin -> BitcoinFields(vm)
+                else -> {
+                    val note = vm.entryKind == EntryKind.Note
+                    val inputs = if (note) listOf(1 to "Name", 7 to "Tags", 5 to "Note")
+                        else listOf(1 to "Name", 2 to "Username", 3 to "Password", 4 to "PIN", 6 to "URL", 7 to "Tags", 5 to "Note")
+                    for ((id, label) in inputs) {
+                        val secret = id in 3..5
+                        val visible = !secret || id in vm.revealed
+                        OutlinedTextField(value = if (visible) vm.fields[id - 1] else if (id == 5) "Hidden" else "••••••••", onValueChange = { vm.edit(id, it) },
+                            modifier = Modifier.fillMaxWidth().semantics { isSensitiveData = secret }, shape = MaterialTheme.shapes.small,
+                            colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = N.field, focusedContainerColor = N.field),
+                            label = { Text(label) }, readOnly = !visible, singleLine = id != 5, minLines = if (id == 5) 3 else 1,
+                            placeholder = { if (!visible) Text("Hidden", color = N.muted) },
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = if (secret) N.mono else null),
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
+                            trailingIcon = if (secret || id == 2) {{
+                                Row {
+                                    if (secret) ActionIcon(if (visible) R.drawable.action_eye else R.drawable.action_hidden,
+                                        "${if (visible) "Hide" else "Reveal"} $label") { vm.reveal(id) }
+                                    if (id != 5 || note) ActionIcon(R.drawable.action_copy, "Copy $label") { copy(id) }
+                                    if (id == 3) ActionIcon(R.drawable.action_die, "Generate password") { generator = true }
+                                }
+                            }} else null)
+                        if (id == 3 || id == 4) {
+                            TextButton(onClick = {
+                                focus.clearFocus()
+                                keyboard?.hide()
+                                if (visible) vm.reveal(id)
+                                replace = id
+                            }) { Text("Replace ${label.lowercase()} with keypad") }
                         }
-                    }} else null)
-                if (id == 3 || id == 4) {
-                    TextButton(onClick = {
-                        focus.clearFocus()
-                        keyboard?.hide()
-                        if (visible) vm.reveal(id)
-                        replace = id
-                    }) { Text("Replace ${label.lowercase()} with keypad") }
+                    }
+                    if (note) OlderLoginFields(vm, copy)
                 }
             }
         }
@@ -203,7 +219,7 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             verticalAlignment = Alignment.CenterVertically) {
             Readout(vm.status, Modifier.weight(1f), if (vm.editing) N.amber else N.sky)
             OutlinedButton(onClick = vm::revert, enabled = vm.editing, shape = MaterialTheme.shapes.small) { Text("Revert") }
-            Primary("Set entry", Modifier.widthIn(min = 88.dp), vm.fields[0].isNotEmpty()) { setEntry() }
+            Primary("Set entry", Modifier.widthIn(min = 88.dp), vm.entryKind != EntryKind.Unknown && vm.fields[0].isNotEmpty()) { setEntry() }
         }
     }
     replaceName?.let { name ->

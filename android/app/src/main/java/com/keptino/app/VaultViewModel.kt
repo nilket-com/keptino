@@ -31,7 +31,16 @@ internal data class GeneratorOptions(
     val valid: Boolean get() = if (passphrase) (count ?: 0) in 1..32 else (count ?: 0) in 1..256 && classes != 0
 }
 
-internal data class EntryRow(val name: String, val username: String, val tags: List<String>, val weak: Boolean)
+internal enum class EntryKind(val wire: String?, val label: String) {
+    Login("", "Login"), Bitcoin("bitcoin", "Bitcoin backup"), Note("note", "Note"),
+    Checklist("checklist", "Checklist"), Unknown(null, "Unknown kind");
+
+    companion object {
+        fun fromWire(text: String) = entries.firstOrNull { it.wire == text } ?: Unknown
+    }
+}
+
+internal data class EntryRow(val name: String, val username: String, val tags: List<String>, val weak: Boolean, val kind: EntryKind)
 
 internal sealed interface ProtectionChange {
     class Keys(val remove: Int, val touchOnly: Boolean) : ProtectionChange
@@ -83,7 +92,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var selectedTag by mutableStateOf<String?>(null)
     var weakOnly by mutableStateOf(false)
     var fields by mutableStateOf(List(13) { "" }); private set
-    val isBitcoin get() = fields[9] == "bitcoin"
+    internal val entryKind get() = EntryKind.fromWire(fields[9])
+    val isBitcoin get() = entryKind == EntryKind.Bitcoin
+    var checklistItems by mutableStateOf(emptyList<ChecklistItem>()); private set
+    var olderSecretFields by mutableStateOf(emptyList<Int>()); private set
     var revealed by mutableStateOf(setOf<Int>()); private set
     var dirty by mutableStateOf(false); private set
     var healthRows by mutableStateOf<Array<String>?>(null); private set
@@ -107,8 +119,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     internal suspend fun rows(): List<EntryRow> {
         val opened = handle
         return withContext(Dispatchers.Default) {
-            Core.listRows(opened).asList().chunked(4) { (name, user, rawTags, weak) ->
-                EntryRow(name, user, rawTags.split(',').map(String::trim).filter(String::isNotEmpty), weak == "1")
+            Core.listRows(opened).asList().chunked(5) { (name, user, rawTags, weak, kind) ->
+                EntryRow(name, user, rawTags.split(',').map(String::trim).filter(String::isNotEmpty), weak == "1", EntryKind.fromWire(kind))
             }
         }
     }
@@ -320,7 +332,19 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         closeInspect()
         currentEntryName = read(1)
         revealed = emptySet()
-        fields = (1..13).map { if (it in 3..5 || it == 11) "" else read(it) }
+        val rawKind = read(10)
+        val kind = EntryKind.fromWire(rawKind)
+        fields = (1..13).map {
+            when {
+                it == 10 -> rawKind
+                kind == EntryKind.Unknown && it != 1 && it != 7 -> ""
+                it in 3..5 || it == 11 -> ""
+                else -> read(it)
+            }
+        }
+        checklistItems = if (kind == EntryKind.Checklist) Core.checklistItems(handle).asList() else emptyList()
+        olderSecretFields = if (kind == EntryKind.Note || kind == EntryKind.Checklist)
+            listOf(3, 4).filter { Core.hasField(handle, it) } else emptyList()
     }
     private fun read(id: Int): String { val bytes = Core.getField(handle, id); return try { String(bytes, Charsets.UTF_8) } finally { bytes.fill(0) } }
     private fun action(block: () -> Unit) {
@@ -333,14 +357,29 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         editing = false
         inEntry = true
     }
-    fun newEntry(bitcoin: Boolean = false) = action {
+    internal fun newEntry(kind: EntryKind) = action {
+        val wire = requireNotNull(kind.wire)
         Core.clear(handle)
-        if (bitcoin) Core.setField(handle, 10, "bitcoin".toByteArray())
+        Core.setField(handle, 10, wire.toByteArray())
         refresh()
+        if (kind == EntryKind.Note) revealed = setOf(5)
         editing = false
         inEntry = true
         status = "New entry"
     }
+    internal fun editChecklist(change: ChecklistAction, index: Int = 0, label: String = "") = action {
+        if (!Core.editChecklist(handle, change.code, index, label)) return@action
+        dirty = true
+        if (currentEntryName.isEmpty()) {
+            editing = true
+            status = "Unset edits"
+        } else {
+            pendingNames = pendingNames + currentEntryName
+            status = if (editing) "Items set. Name or tags have unset edits." else "Items set. Save to keep them."
+        }
+        checklistItems = Core.checklistItems(handle).asList()
+    }
+
     fun leaveEntry() = action {
         val discarded = editing
         Core.clear(handle)
@@ -471,19 +510,28 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reveal(id: Int) = action {
-        if (isBitcoin) return@action
+        if (entryKind != EntryKind.Login && !(entryKind == EntryKind.Note && id == 5)) return@action
         if (id in revealed) { revealed = revealed - id; fields = fields.toMutableList().also { it[id - 1] = "" } }
         else { fields = fields.toMutableList().also { it[id - 1] = read(id) }; revealed = revealed + id }
     }
     fun revert() = action {
         if (currentEntryName.isEmpty()) {
-            val keepKind = isBitcoin
+            val wire = requireNotNull(entryKind.wire)
             Core.clear(handle)
-            if (keepKind) Core.setField(handle, 10, "bitcoin".toByteArray())
+            Core.setField(handle, 10, wire.toByteArray())
         } else Core.query(handle, currentEntryName)
         editing = false; dirty = pendingNames.isNotEmpty(); refresh(); status = "Working entry edits discarded"
     }
-    fun secret(id: Int): String = if (unlocked && !busy && !isBitcoin && id in 2..4) read(id) else ""
+    fun secret(id: Int): String {
+        if (!unlocked || busy) return ""
+        val allowed = when (entryKind) {
+            EntryKind.Login -> id in 2..4
+            EntryKind.Note -> id == 5 || id in olderSecretFields
+            EntryKind.Checklist -> id in olderSecretFields
+            else -> false
+        }
+        return if (allowed) read(id) else ""
+    }
     fun commit(confirmedName: String?, askReplace: (String) -> Unit) = action {
         val outcome = if (confirmedName == null) Core.commit(handle) else Core.replaceEntry(handle, confirmedName)
         when (outcome) {
@@ -671,6 +719,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
         heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
+        checklistItems = emptyList(); olderSecretFields = emptyList()
         handle = 0; unlocked = false; fields = List(13) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"
     }

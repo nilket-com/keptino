@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
                         accept = { request.complete(true) }, systemKeyboard = { request.complete(false) })
                 }
                 key(handledScreenLock, lockGeneration) {
-                    VaultScreen(vm, ::copySecret, ::copyAddress, ::lockVault, ::authenticate, { AndroidSecurityKey(this) },
+                    VaultScreen(vm, ::copySecret, ::copyWithTimeout, ::copyAddress, ::lockVault, ::authenticate, { AndroidSecurityKey(this) },
                         warnings, requestR2) { requestR2 = false }
                 }
             }
@@ -280,7 +280,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyAddress: (Int) -> Unit, lock: () -> Unit, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey, warnings: List<String>, requestR2: Boolean, handledR2: () -> Unit) {
+private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (String) -> Unit, copyAddress: (Int) -> Unit, lock: () -> Unit, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey, warnings: List<String>, requestR2: Boolean, handledR2: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val password = rememberSecretDraft()
@@ -372,7 +372,9 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyAddress: (I
             return@Surface
         }
         if (vm.unlocked) {
-            if (vm.inEntry) EntryEditor(vm, copy) { confirmDelete = true }
+            if (vm.inEntry && vm.entryKind in listOf(EntryKind.Note, EntryKind.Checklist)) {
+                EntryClipboard(copyText) { EntryEditor(vm, copy) { confirmDelete = true } }
+            } else if (vm.inEntry) EntryEditor(vm, copy) { confirmDelete = true }
             else VaultList(vm, requestLock, { export.launch("${vm.dbName}.keptino") }, openSettings)
             return@Surface
         }

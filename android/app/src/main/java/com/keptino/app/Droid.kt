@@ -14,6 +14,10 @@ interface SecurityKeyIo {
 
 class DifferentVault(message: String) : RuntimeException(message)
 
+class ChecklistItem(val checked: Boolean, val label: String)
+
+internal enum class ChecklistAction(val code: Int) { Toggle(0), Add(1), Remove(2), ClearChecked(3) }
+
 data class BackupCheck(val message: String, val problem: Boolean)
 
 /** Public results for a single account. The recovery phrase and passphrase stay in Rust. */
@@ -50,6 +54,9 @@ object Core {
     @JvmStatic external fun revision(h: Long): Long
     @JvmStatic external fun uploadsPaused(h: Long): Boolean
     @JvmStatic external fun source(h: Long): Int
+    @JvmStatic external fun checklistItems(h: Long): Array<ChecklistItem>
+    @JvmStatic external fun editChecklist(h: Long, action: Int, index: Int, label: String): Boolean
+    @JvmStatic external fun hasField(h: Long, field: Int): Boolean
     @JvmStatic external fun listRows(h: Long): Array<String>
     @JvmStatic external fun findNames(h: Long, query: String): Array<String>
     @JvmStatic external fun generatePreview(h: Long, kind: Int, count: Int, classes: Int): Int

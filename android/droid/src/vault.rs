@@ -6,8 +6,9 @@ use crate::{
 	security::{LockedKey, derive_master_key},
 };
 use libkeptino::bitcoin::derive::{self, DescriptorMatch, PublicView, ViewError};
+use libkeptino::checklist::Checklist;
 use libkeptino::roaming::{self, KeySlot, MAX_SLOTS, UvMode};
-use libkeptino::vault::{KeyStore, MetaEntry};
+use libkeptino::vault::{EntryKind, KeyStore, MetaEntry, Replace};
 use libkeptino::{
 	bitcoin,
 	crypto::PEPPER_SIZE,
@@ -37,6 +38,13 @@ pub enum Commit {
 	DifferentKind = 3,
 	ConfirmReplacement = 4,
 	StaleReplacement = 5,
+}
+
+pub(crate) enum ChecklistEdit<'a> {
+	Toggle(usize),
+	Add(&'a str),
+	Remove(usize),
+	ClearChecked,
 }
 
 pub enum BackupCheck {
@@ -246,6 +254,11 @@ impl Vault {
 				row.username.to_string(),
 				row.tags.to_string(),
 				if row.weak { "1" } else { "0" }.to_owned(),
+				match row.kind {
+					EntryKind::Unknown => "unknown",
+					known => known.text().unwrap_or(""),
+				}
+				.to_owned(),
 			]);
 		});
 		out
@@ -256,6 +269,7 @@ impl Vault {
 	}
 
 	pub fn generate_preview(&mut self, kind: Kind) -> Result<u32> {
+		self.require_login()?;
 		self.preview = None;
 		let password =
 			generator::generate(&kind).ok_or(Error::Invalid("invalid generator options"))?;
@@ -275,6 +289,7 @@ impl Vault {
 	pub fn finish_preview(&mut self, apply: bool) -> Result<()> {
 		let candidate = self.preview.take();
 		if apply {
+			self.require_login()?;
 			let candidate = candidate.ok_or(Error::Invalid("no generated password"))?;
 			self.working.set_password(&candidate.get_password());
 		}
@@ -315,6 +330,7 @@ impl Vault {
 
 	/// Generate into the sealed working entry. Commit and save remain explicit.
 	pub fn generate_password(&mut self, kind: Kind) -> Result<u32> {
+		self.require_login()?;
 		let password =
 			generator::generate(&kind).ok_or(Error::Invalid("invalid generator options"))?;
 		self.working.set_password(&password);
@@ -322,7 +338,9 @@ impl Vault {
 	}
 
 	pub fn delete_selected(&mut self, confirmed_name: &str) -> Result<bool> {
-		if confirmed_name.is_empty() || self.working.get_name() != confirmed_name {
+		if self.opened_name.as_deref().map(String::as_str) != Some(confirmed_name)
+			|| self.working.get_name() != confirmed_name
+		{
 			return Ok(false);
 		}
 		let blank = PasswordEntry::try_new()?;
@@ -335,6 +353,11 @@ impl Vault {
 	}
 
 	pub fn get_field(&self, id: u8) -> Result<Zeroizing<Vec<u8>>> {
+		if self.working.kind() == EntryKind::Unknown
+			&& !matches!(id, field::NAME | field::TAGS | field::KIND)
+		{
+			return Err(Error::Invalid("Unknown entry kind is read-only."));
+		}
 		if !(field::NAME..=field::DERIVATION_PATH).contains(&id) {
 			return Err(Error::Invalid("unknown field"));
 		}
@@ -345,18 +368,73 @@ impl Vault {
 	/// Edits the working entry. Nothing reaches the database before `commit`.
 	pub fn set_field(&mut self, id: u8, value: &[u8]) -> Result<()> {
 		let text = std::str::from_utf8(value).map_err(|_| Error::Invalid("text is not UTF-8"))?;
-		if id == field::KIND && text.is_empty() {
-			self.working.set_bitcoin(false);
-		} else if !self.working.set_field(id, text) {
+		let kind = self.working.kind();
+		let allowed = match id {
+			field::KIND => {
+				let next = EntryKind::parse(text);
+				next != EntryKind::Unknown
+					&& self.opened_name.as_ref().is_none_or(|name| {
+						self.database
+							.entry_kind(name)
+							.is_some_and(|stored| stored.converts_to(next))
+					})
+			}
+			field::NAME | field::TAGS => true,
+			field::NOTE => kind != EntryKind::Checklist,
+			_ => matches!(kind, EntryKind::Login | EntryKind::Bitcoin),
+		};
+		if !allowed || !self.working.set_field(id, text) {
 			return Err(Error::Invalid("field is not editable"));
 		}
 		Ok(())
 	}
 
+	fn require_login(&self) -> Result<()> {
+		self.working
+			.kind()
+			.has_password()
+			.then_some(())
+			.ok_or(Error::Invalid("Select a login."))
+	}
+
+	pub(crate) fn checklist(&self) -> Result<Checklist> {
+		if self.working.kind() != EntryKind::Checklist {
+			return Err(Error::Invalid("Select a checklist."));
+		}
+		Ok(self.working.checklist())
+	}
+
+	pub(crate) fn edit_checklist(&mut self, edit: ChecklistEdit<'_>) -> Result<bool> {
+		let mut items = self.checklist()?;
+		let changed = match edit {
+			ChecklistEdit::Toggle(index) => items.toggle(index),
+			ChecklistEdit::Remove(index) => items.remove(index),
+			ChecklistEdit::Add(text) => items.add(text) > 0,
+			ChecklistEdit::ClearChecked => items.clear_checked() > 0,
+		};
+		if !changed {
+			return Ok(false);
+		}
+		if let Some(name) = &self.opened_name {
+			let mut stored = self
+				.database
+				.get_password_entry_by_name(name)
+				.filter(|entry| entry.kind() == EntryKind::Checklist)
+				.ok_or(Error::Invalid("Checklist no longer exists."))?;
+			stored.set_checklist(&items);
+			if !self.database.set_password_entry(stored) {
+				return Err(Error::Invalid("Checklist is read-only."));
+			}
+		}
+		self.working.set_checklist(&items);
+		Ok(true)
+	}
+
 	pub(crate) fn holds_backup(&self) -> bool {
-		!self.working.get_fingerprint().trim().is_empty()
-			|| !self.working.get_password().trim().is_empty()
-			|| !self.working.get_descriptor().trim().is_empty()
+		self.working.is_bitcoin()
+			&& (!self.working.get_fingerprint().trim().is_empty()
+				|| !self.working.get_password().trim().is_empty()
+				|| !self.working.get_descriptor().trim().is_empty())
 	}
 
 	fn require_bitcoin(&self) -> Result<()> {
@@ -448,6 +526,7 @@ impl Vault {
 	pub fn bitcoin_check(&self, id: u8) -> Result<Option<BackupCheck>> {
 		use BackupCheck::{Problem, Valid};
 		use health::BitcoinProblem;
+		self.require_bitcoin()?;
 		let value = self.working.get_field(id);
 		Ok(match id {
 			field::PASSWORD | field::DESCRIPTOR if value.trim().is_empty() => None,
@@ -496,28 +575,35 @@ impl Vault {
 		if name.is_empty() {
 			return Commit::EmptyName;
 		}
-		let stored = self.database.get_password_entry_by_name(name);
+		let kind = self.working.kind();
 		let opened = self
 			.opened_name
 			.as_ref()
 			.is_some_and(|entry| entry.as_str() == name);
+		let replaces = self.database.replaces(name, kind);
 		if let Some(expected) = replace_name
-			&& (expected != name || opened || stored.is_none())
+			&& (expected != name || opened || replaces == Replace::New)
 		{
 			return Commit::StaleReplacement;
 		}
-		let (mut entry, outcome) = match stored {
-			Some(entry) => {
-				if !opened {
-					if entry.is_bitcoin() != self.working.is_bitcoin() {
-						return Commit::DifferentKind;
-					}
-					if replace_name.is_none() {
-						return Commit::ConfirmReplacement;
-					}
-				}
-				(entry, Commit::Updated)
+		match replaces {
+			Replace::Unknown => return Commit::DifferentKind,
+			Replace::CrossKind
+				if !opened
+					|| !self
+						.database
+						.entry_kind(name)
+						.is_some_and(|from| from.converts_to(kind)) =>
+			{
+				return Commit::DifferentKind;
 			}
+			Replace::SameKind if !opened && replace_name.is_none() => {
+				return Commit::ConfirmReplacement;
+			}
+			_ => {}
+		}
+		let (mut entry, outcome) = match self.database.get_password_entry_by_name(name) {
+			Some(entry) => (entry, Commit::Updated),
 			None => {
 				let mut entry = PasswordEntry::new();
 				entry.set_name(name);
@@ -544,11 +630,15 @@ impl Vault {
 				}
 			}
 		}
-		self.opened_name = Some(Zeroizing::new(name.to_owned()));
-		if outcome == Commit::Created {
-			self.working = entry.clone();
+		let opened = Zeroizing::new(name.to_owned());
+		let created = (outcome == Commit::Created).then(|| entry.clone());
+		if !self.database.set_password_entry(entry) {
+			return Commit::DifferentKind;
 		}
-		self.database.set_password_entry(entry);
+		self.opened_name = Some(opened);
+		if let Some(created) = created {
+			self.working = created;
+		}
 		outcome
 	}
 
@@ -886,6 +976,83 @@ mod tests {
 	}
 
 	#[test]
+	fn edits_v040_checklist_items_independently_of_the_working_name_and_tags() {
+		const FILE: &[u8] = include_bytes!("../tests/fixtures/android-v040-kinds.keptino");
+		assert_eq!(encode_shards(&decode_shards(FILE).unwrap()), FILE);
+		let reopen = |file: &[u8]| {
+			Vault::open(
+				"kinds",
+				b"correct horse battery staple",
+				&fixture_pepper(),
+				Some(file),
+				None,
+				DEBUG_MEM_KIB,
+			)
+			.unwrap()
+		};
+		let mut vault = reopen(FILE);
+		let unknown = |vault: &Vault| {
+			vault
+				.database
+				.get_password_entry_by_name("future")
+				.unwrap()
+				.serialize()
+		};
+		let original = unknown(&vault);
+		assert!(vault.query("future"));
+		assert_eq!(text(&vault, field::KIND), "later-kind");
+		assert!(vault.get_field(field::NOTE).is_err());
+		assert!(vault.set_field(field::KIND, b"").is_err());
+		assert_eq!(vault.commit(), Commit::DifferentKind);
+		assert!(vault.query("shopping"));
+		vault.set_field(field::NAME, b"future").unwrap();
+		assert_eq!(vault.set_entry(Some("future")), Commit::DifferentKind);
+		assert!(!vault.delete_selected("future").unwrap());
+		vault.set_field(field::TAGS, b"draft tags").unwrap();
+		assert!(vault.edit_checklist(ChecklistEdit::Toggle(0)).unwrap());
+		assert!(
+			vault
+				.edit_checklist(ChecklistEdit::Add("Coffee\nTea"))
+				.unwrap()
+		);
+		assert!(vault.edit_checklist(ChecklistEdit::Remove(2)).unwrap());
+		assert_eq!(text(&vault, field::NAME), "future");
+		assert_eq!(text(&vault, field::TAGS), "draft tags");
+		assert!(!vault.edit_checklist(ChecklistEdit::Remove(99)).unwrap());
+		assert!(vault.query("shopping"));
+		assert_eq!(text(&vault, field::TAGS), "sample");
+		assert_eq!(vault.checklist().unwrap().checked(), 2);
+		assert!(vault.edit_checklist(ChecklistEdit::ClearChecked).unwrap());
+		assert!(vault.set_field(field::KIND, b"note").is_err());
+		assert!(vault.query("memo"));
+		vault.set_field(field::NOTE, b"edited on Android").unwrap();
+		assert_eq!(vault.commit(), Commit::Updated);
+		vault.clear();
+		vault.set_field(field::KIND, b"checklist").unwrap();
+		vault
+			.edit_checklist(ChecklistEdit::Add("draft only"))
+			.unwrap();
+		vault.set_field(field::NAME, b"draft").unwrap();
+		let mut saved = reopen(&vault.save().unwrap());
+		assert!(!saved.query("draft"));
+		assert_eq!(*unknown(&saved), *original);
+		assert!(saved.query("shopping"));
+		assert_eq!(text(&saved, field::NOTE), "[ ] Tea");
+		assert_eq!(text(&saved, field::PASSWORD), "older password");
+		assert_eq!(text(&saved, field::PIN), "4217");
+		assert!(saved.query("memo"));
+		assert_eq!(text(&saved, field::NOTE), "edited on Android");
+		assert_eq!(text(&saved, field::USERNAME), "old user");
+		assert_eq!(text(&saved, field::URL), "https://example.invalid");
+		let mut original = reopen(FILE);
+		assert!(original.query("shopping"));
+		assert_eq!(original.checklist().unwrap().checked(), 1);
+		assert!(saved.query("future"));
+		assert!(saved.delete_selected("future").unwrap());
+		assert!(!saved.query("future"));
+	}
+
+	#[test]
 	fn rederivation_requires_password_and_key_and_preserves_both_slots() {
 		use super::fixture_key::{FILE, assert_slots, backup_key};
 		use libkeptino::fido::sim::{Device, HidDevice};
@@ -1208,7 +1375,10 @@ mod tests {
 		vault.set_field(field::USERNAME, b"alice").unwrap();
 		vault.commit();
 		let mut vault = open(Some(&vault.save().unwrap()), None).unwrap();
-		assert_eq!(vault.list_rows(), ["mail", "alice", "work,finance", "1"]);
+		assert_eq!(
+			vault.list_rows(),
+			["mail", "alice", "work,finance", "1", ""]
+		);
 		assert_eq!(vault.find_names("WORK"), Vec::<String>::new());
 		assert_eq!(vault.find_names("AIL"), ["mail"]);
 		assert!(vault.query("mail"));

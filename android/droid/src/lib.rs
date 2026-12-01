@@ -9,4 +9,5 @@ pub mod vault;
 
 pub use error::{Error, Result};
 pub use libkeptino::format::field;
+pub use libkeptino::vault::EntryKind;
 pub use vault::{Commit, Source, Vault};

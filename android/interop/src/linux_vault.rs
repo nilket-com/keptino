@@ -15,7 +15,10 @@ use std::io::Read;
 use zeroize::Zeroizing;
 
 fn entry_json(entry: &PasswordEntry) -> Value {
-	json!({
+	if entry.kind() == droid::EntryKind::Unknown {
+		return json!({"name": entry.get_name(), "tags": entry.get_tags(), "kind": entry.kind_text()});
+	}
+	let mut row = json!({
 		"name": entry.get_name(),
 		"username": entry.get_username(),
 		"password": entry.get_password().as_str(),
@@ -23,7 +26,11 @@ fn entry_json(entry: &PasswordEntry) -> Value {
 		"note": entry.get_note().as_str(),
 		"url": entry.get_url(),
 		"tags": entry.get_tags(),
-	})
+	});
+	if let Some(kind) = entry.kind().text() {
+		row["kind"] = json!(kind);
+	}
+	row
 }
 
 fn read(db: &Database) -> Value {

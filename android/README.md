@@ -167,8 +167,8 @@ credential prompt.
 
 ## Import a Bitcoin wallet backup
 
-Update every device that opens this vault. In the vault list, open **Vault
-actions → New Bitcoin backup**. Enter a name and tap **Pick recovery words**
+Update every device that opens this vault. In the vault list, open **New entry
+(+) → Bitcoin backup**. Enter a name and tap **Pick recovery words**
 to enter the English words on the in-app keypad. Enter a whole three-letter
 word or its first four letters, then tap **Add**. **Use phrase** places the
 words in the current draft. The pencil replaces a field without revealing its current value. The eye shows it.

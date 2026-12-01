@@ -53,6 +53,26 @@
 					"url": "https://mail.example"
 				}
 			]
+		},
+		"android-v040-kinds.keptino": {
+			"mem_kib": 4096,
+			"revision": 1,
+			"db_name": "kinds",
+			"writer": "v0.4.0 (1e64d59), Android",
+			"entries": [
+				{
+					"name": "memo",
+					"kind": "note"
+				},
+				{
+					"name": "shopping",
+					"kind": "checklist"
+				},
+				{
+					"name": "future",
+					"kind": "later-kind"
+				}
+			]
 		}
 	},
 	"entries": [
