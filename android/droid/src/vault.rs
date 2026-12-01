@@ -370,15 +370,7 @@ impl Vault {
 		let text = std::str::from_utf8(value).map_err(|_| Error::Invalid("text is not UTF-8"))?;
 		let kind = self.working.kind();
 		let allowed = match id {
-			field::KIND => {
-				let next = EntryKind::parse(text);
-				next != EntryKind::Unknown
-					&& self.opened_name.as_ref().is_none_or(|name| {
-						self.database
-							.entry_kind(name)
-							.is_some_and(|stored| stored.converts_to(next))
-					})
-			}
+			field::KIND => self.opened_name.is_none(),
 			field::NAME | field::TAGS => true,
 			field::NOTE => kind != EntryKind::Checklist,
 			_ => matches!(kind, EntryKind::Login | EntryKind::Bitcoin),
@@ -599,16 +591,7 @@ impl Vault {
 			return Commit::StaleReplacement;
 		}
 		match replaces {
-			Replace::Unknown => return Commit::DifferentKind,
-			Replace::CrossKind
-				if !opened
-					|| !self
-						.database
-						.entry_kind(name)
-						.is_some_and(|from| from.converts_to(kind)) =>
-			{
-				return Commit::DifferentKind;
-			}
+			Replace::Unknown | Replace::CrossKind => return Commit::DifferentKind,
 			Replace::SameKind if !opened && replace_name.is_none() => {
 				return Commit::ConfirmReplacement;
 			}
@@ -635,11 +618,7 @@ impl Vault {
 		for id in field::KIND..=field::DERIVATION_PATH {
 			let value = self.working.get_field(id);
 			if *value != *entry.get_field(id) {
-				if id == field::KIND && value.is_empty() {
-					entry.set_bitcoin(false);
-				} else {
-					entry.set_field(id, &value);
-				}
+				entry.set_field(id, &value);
 			}
 		}
 		let opened = Zeroizing::new(name.to_owned());
@@ -850,9 +829,7 @@ mod tests {
 		assert_eq!(vault.commit(), Commit::Created);
 		vault.set_field(field::NAME, b"target").unwrap();
 		assert_eq!(vault.commit(), Commit::ConfirmReplacement);
-		vault.set_field(field::KIND, b"bitcoin").unwrap();
-		assert_eq!(vault.set_entry(Some("target")), Commit::DifferentKind);
-		vault.set_field(field::KIND, b"").unwrap();
+		assert!(vault.set_field(field::KIND, b"bitcoin").is_err());
 		assert_eq!(vault.set_entry(Some("target")), Commit::Updated);
 		assert_eq!(vault.set_entry(Some("target")), Commit::StaleReplacement);
 		assert_eq!(vault.commit(), Commit::Updated);
@@ -863,25 +840,32 @@ mod tests {
 	}
 
 	#[test]
-	fn only_the_opened_entry_can_change_its_stored_kind() {
+	fn stored_kinds_survive_kind_edits_and_cross_kind_sets() {
 		let mut vault = open(None, None).unwrap();
-		assert_eq!(add(&mut vault, "wallet", "preserved", ""), Commit::Created);
-		assert_eq!(add(&mut vault, "other", "unrelated", ""), Commit::Created);
-		assert!(vault.query("wallet"));
-		vault.set_field(field::KIND, b"bitcoin").unwrap();
-		vault.set_field(field::NAME, b"other").unwrap();
-		assert_eq!(vault.commit(), Commit::DifferentKind);
-		vault.set_field(field::NAME, b"wallet").unwrap();
-		assert_eq!(vault.commit(), Commit::Updated);
-		vault.clear();
-		vault.set_field(field::NAME, b"wallet").unwrap();
-		assert_eq!(vault.commit(), Commit::DifferentKind);
-		assert!(vault.query("wallet"));
-		assert!(vault.working.is_bitcoin());
-		assert_eq!(text(&vault, field::PASSWORD), "preserved");
-		assert!(vault.query("other"));
-		assert!(!vault.working.is_bitcoin());
-		assert_eq!(text(&vault, field::PASSWORD), "unrelated");
+		for (name, kind, other, secret) in [
+			("login", "", "bitcoin", "password"),
+			("wallet", "bitcoin", "", "recovery phrase"),
+		] {
+			vault.clear();
+			vault.set_field(field::NAME, name.as_bytes()).unwrap();
+			vault.set_field(field::KIND, kind.as_bytes()).unwrap();
+			vault.set_field(field::PASSWORD, secret.as_bytes()).unwrap();
+			assert_eq!(vault.commit(), Commit::Created);
+			assert!(vault.set_field(field::KIND, other.as_bytes()).is_err());
+			assert_eq!(text(&vault, field::KIND), kind);
+
+			// Exercise Set independently of the working entry's kind-write guard.
+			assert!(vault.working.set_kind(EntryKind::parse(other)));
+			assert_eq!(vault.commit(), Commit::DifferentKind);
+			vault.clear();
+			vault.set_field(field::KIND, other.as_bytes()).unwrap();
+			vault.set_field(field::NAME, name.as_bytes()).unwrap();
+			assert_eq!(vault.commit(), Commit::DifferentKind);
+			assert_eq!(vault.set_entry(Some(name)), Commit::DifferentKind);
+			assert!(vault.query(name));
+			assert_eq!(text(&vault, field::KIND), kind);
+			assert_eq!(text(&vault, field::PASSWORD), secret);
+		}
 	}
 
 	#[test]
@@ -947,33 +931,11 @@ mod tests {
 					assert_eq!(text(&reopened, id), *entry.get_field(id));
 				}
 			}
-			if bitcoin {
-				reopened.clear();
-				reopened.set_field(field::NAME, name.as_bytes()).unwrap();
-				assert_eq!(reopened.commit(), Commit::DifferentKind);
-				assert!(reopened.query(name));
-				assert_eq!(text(&reopened, field::DESCRIPTOR), *entry.get_descriptor());
-			} else {
-				// Recover a backup that v0.3.0 copied as a login.
-				assert!(reopened.query(name));
-				reopened.set_field(field::KIND, b"bitcoin").unwrap();
-				assert_eq!(reopened.commit(), Commit::Updated);
-				let saved = reopened.save().unwrap();
-				let mut converted = open(Some(&saved), None).unwrap();
-				assert!(converted.query(name));
-				assert!(converted.working.is_bitcoin());
-				for id in [field::PASSWORD, field::PIN, field::CREATED_TS] {
-					assert_eq!(text(&converted, id), *entry.get_field(id));
-				}
-				assert!(
-					converted
-						.bitcoin_check(field::DESCRIPTOR)
-						.unwrap()
-						.is_none()
-				);
-				assert!(converted.query("mobile copy"));
-				assert!(!converted.working.is_bitcoin());
-			}
+			assert!(reopened.query(name));
+			assert_eq!(text(&reopened, field::CREATED_TS), original_time);
+			let other = if bitcoin { "" } else { "bitcoin" };
+			assert!(reopened.set_field(field::KIND, other.as_bytes()).is_err());
+			assert_eq!(reopened.working.is_bitcoin(), bitcoin);
 		}
 	}
 

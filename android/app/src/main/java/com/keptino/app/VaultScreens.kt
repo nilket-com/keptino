@@ -147,8 +147,6 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
 internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> Unit) {
     var generator by remember { mutableStateOf(false) }
     var replace by remember { mutableIntStateOf(0) }
-    var kinds by remember { mutableStateOf(false) }
-    var converting by remember { mutableStateOf(false) }
     var replaceName by remember(vm.fields[0], vm.entryKind) { mutableStateOf<String?>(null) }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { replaceName = null }
     fun setEntry(confirmedName: String? = null) {
@@ -165,13 +163,6 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             ActionIcon(R.drawable.action_back, "Back to vault", click = vm::leaveEntry)
             Text(vm.fields[0].ifBlank { "New entry" }, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (vm.canConvertEntry) Box {
-                ActionIcon(R.drawable.action_more, "Entry actions") { kinds = true }
-                DropdownMenu(expanded = kinds, onDismissRequest = { kinds = false }) {
-                    DropdownMenuItem(text = { Text(if (vm.isBitcoin) "Convert to login" else "Convert to Bitcoin backup") },
-                        onClick = { kinds = false; converting = true })
-                }
-            }
             if (vm.deletableName != null) ActionIcon(R.drawable.action_delete, "Delete entry", tint = N.rose, click = delete)
         }
         if (vm.entryKind == EntryKind.Checklist) ChecklistEditor(vm, copy, Modifier.weight(1f))
@@ -233,12 +224,6 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             confirmButton = { TextButton(onClick = { setEntry(name) }) { Text("Replace") } },
             dismissButton = { TextButton(onClick = { replaceName = null }) { Text("Cancel") } })
     }
-    if (converting && vm.canConvertEntry) AlertDialog(onDismissRequest = { converting = false },
-        title = { Text(if (vm.isBitcoin) "Convert to login?" else "Convert to Bitcoin backup?") },
-        text = { Text(if (vm.isBitcoin) "The recovery phrase and BIP39 passphrase will appear as a login password and PIN, with copy actions."
-            else "The password becomes the recovery phrase and the PIN becomes its BIP39 passphrase. Anyone who opens this vault can read both.") },
-        confirmButton = { TextButton(onClick = { converting = false; vm.convertEntry() }) { Text("Convert") } },
-        dismissButton = { TextButton(onClick = { converting = false }) { Text("Cancel") } })
     if (replace != 0) {
         KeypadDialog(if (replace == 3) "Replace password" else "Replace PIN", replacement, replace == 4,
             close = { replace = 0 }, accept = {

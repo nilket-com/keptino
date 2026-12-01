@@ -443,18 +443,6 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         refresh()
         status = "Entry '$confirmedName' deleted. Save to persist changes."
     }
-    val canConvertEntry get() = unlocked && !busy && inEntry && currentEntryName.isNotEmpty() &&
-        fields[0] == currentEntryName && (fields[9].isEmpty() || isBitcoin)
-
-    fun convertEntry() = action {
-        check(canConvertEntry) { "Open the stored entry under its own name to convert it." }
-        Core.setField(handle, 10, if (isBitcoin) byteArrayOf() else "bitcoin".toByteArray())
-        refresh()
-        editing = true
-        dirty = true
-        status = "Unset edits"
-    }
-
     fun chooseRecoveryLength(open: (Boolean) -> Unit) = action {
         if (isBitcoin && inEntry) open(Core.holdsBackup(handle))
     }

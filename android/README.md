@@ -173,8 +173,9 @@ to enter the English words on the in-app keypad. Enter a whole three-letter
 word or its first four letters, then tap **Add**. **Use phrase** places the
 words in the current draft. The pencil replaces a field without revealing its current value. The eye shows it.
 
-**Set entry** updates the open vault. **Save** writes it. To convert an existing login, open it under its own name, choose **Entry
-actions → Convert to Bitcoin backup**, then **Set entry** and **Save**.
+**Set entry** fixes the entry's kind in the open vault. **Save** writes it.
+To keep a backup alongside an existing login, create a new Bitcoin backup
+under a different name.
 The editor shows a secret’s check in its reveal dialog. The editor and
 health report check the recovery phrase, descriptor, fingerprint and path.
 A matching checksum helps catch transcription errors. It does not establish
