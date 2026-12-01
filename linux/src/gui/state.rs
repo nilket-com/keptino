@@ -20,7 +20,9 @@ use iced::{
 	window,
 };
 use libkeptino::bitcoin::derive::{DescriptorMatch, PublicView, ViewError};
+use libkeptino::checklist::Checklist;
 use libkeptino::generator::{self, Classes, Kind};
+use libkeptino::vault::{EntryKind, Replace};
 use libkeptino::{bitcoin, health};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -315,6 +317,7 @@ pub struct Row {
 	/// Wiped with the rest of the unlocked state when the vault locks.
 	pub tags: Vec<Zeroizing<String>>,
 	pub weak: bool,
+	pub kind: EntryKind,
 }
 
 fn load_rows(db: &crate::storage::Database) -> Vec<Row> {
@@ -331,6 +334,7 @@ fn load_rows(db: &crate::storage::Database) -> Vec<Row> {
 				.map(|tag| Zeroizing::new(tag.to_owned()))
 				.collect(),
 			weak: row.weak,
+			kind: row.kind,
 		});
 	});
 	rows
@@ -413,6 +417,10 @@ struct UnlockedState {
 	phrase_generator_open: bool,
 	/// The Inspect screen in place of the editor, if any.
 	inspect: Option<Box<Inspect>>,
+	/// The text in a checklist's Add field, not yet an item.
+	checklist_add: Zeroizing<String>,
+	/// Clear checked was pressed once; the next press removes the items.
+	confirm_clear: bool,
 	/// The results float under find.
 	list_open: bool,
 	/// The result row the arrow keys and Enter act on.
@@ -458,6 +466,8 @@ impl UnlockedState {
 			preview_revealed: false,
 			phrase_generator_open: false,
 			inspect: None,
+			checklist_add: Zeroizing::new(String::new()),
+			confirm_clear: false,
 			list_open: false,
 			list_cursor: None,
 		}
@@ -536,6 +546,7 @@ impl UnlockedState {
 		self.opened = entry.as_ref().map(|entry| entry.get_name().to_owned());
 		self.password_entry = entry.unwrap_or_default();
 		self.inspect = None;
+		self.checklist_add.zeroize();
 		self.close_generator();
 		if std::mem::take(&mut self.draft) {
 			" Unset edits were discarded."
@@ -627,6 +638,52 @@ impl UnlockedState {
 		self.draft = true;
 	}
 
+	/// The kind of the stored entry the editor opened, if it opened one.
+	fn stored_kind(&self) -> Option<EntryKind> {
+		let name = self.opened.as_ref()?;
+		self.vault.database.entry_kind(name)
+	}
+
+	/// Changes the items of the checklist on screen (ADR 0076). On a stored
+	/// checklist the change goes into the stored entry at once and the vault
+	/// is unsaved: a tick is not an edit to set. On a new one it is part of
+	/// the draft. Nothing is written to disk either way. Returns whether
+	/// `change` changed anything.
+	fn change_items(&mut self, change: impl FnOnce(&mut Checklist) -> bool) -> bool {
+		if self.password_entry.kind() != EntryKind::Checklist {
+			return false;
+		}
+		let mut items = self.password_entry.checklist();
+		if !change(&mut items) {
+			return false;
+		}
+		self.password_entry.set_checklist(&items);
+		let db = &self.vault.database;
+		let stored = self
+			.opened
+			.clone()
+			.filter(|_| self.stored_kind() == Some(EntryKind::Checklist))
+			.and_then(|name| Some((db.get_password_entry_by_name(&name)?, name)));
+		let keep = match stored {
+			Some((mut stored, name)) => {
+				// The items on screen are the stored ones plus this change:
+				// nothing else edits them.
+				stored.set_checklist(&items);
+				db.set_password_entry(stored);
+				self.set_count += 1;
+				self.set_names.insert(name, self.set_count);
+				self.unsaved = true;
+				"Save to keep it."
+			}
+			None => {
+				self.draft = true;
+				"Set entry to keep it."
+			}
+		};
+		self.status = format!("{} of {} checked. {keep}", items.checked(), items.len());
+		true
+	}
+
 	fn close_generator(&mut self) {
 		self.phrase_generator_open = false;
 		self.generator_open = false;
@@ -678,6 +735,8 @@ impl UnlockedState {
 			find_count: self.find_count(),
 			entry: &self.password_entry,
 			is_stored: self.opened.is_some(),
+			stored_kind: self.stored_kind(),
+			checklist_add: &self.checklist_add,
 			revealed: components::Revealed {
 				password: self.is_password_visible,
 				pin: self.is_pin_visible,
@@ -751,6 +810,7 @@ impl UnlockedState {
 			.map(|row| components::RowView {
 				name: &row.name,
 				username: &row.username,
+				kind: row.kind,
 				flag: if self.set_names.contains_key(&row.name) {
 					Some("set")
 				} else if row.weak {
@@ -909,19 +969,37 @@ impl UnlockedState {
 					return Some(Task::none());
 				}
 				let entry = &self.password_entry;
-				let bitcoin = entry.is_bitcoin();
+				let kind = entry.kind();
+				let bitcoin = kind == EntryKind::Bitcoin;
 				let old = db.get_password_entry_by_name(&name);
 				// The entry on screen is the stored one, opened and set again.
 				let is_opened = self.opened.as_deref() == Some(name.as_str());
-				// A new or renamed entry never merges into a stored entry of
-				// the other kind: a login must not overwrite a recovery
-				// phrase. The opened entry converts on purpose with the pills.
-				if old.as_ref().is_some_and(|old| old.is_bitcoin() != bitcoin) && !is_opened {
-					self.status = format!(
-						"'{name}' is already a {} entry. Choose another name, or open it to convert it.",
-						if bitcoin { "login" } else { "Bitcoin" }
-					);
-					return Some(Task::none());
+				match (db.replaces(&name, kind), db.entry_kind(&name)) {
+					// What a later Keptino wrote is never stored, nor stored
+					// over (ADR 0074).
+					(Replace::Unknown, _) => {
+						self.status = format!("'{name}' {LATER_VERSION}");
+						return Some(Task::none());
+					}
+					// A new or renamed entry never merges into a stored entry
+					// of another kind: a login must not overwrite a recovery
+					// phrase, nor a note a checklist. The opened entry
+					// converts on purpose with the pills, where its kind can.
+					(Replace::CrossKind, Some(stored))
+						if !(is_opened && stored.converts_to(kind)) =>
+					{
+						self.status = format!(
+							"'{name}' is already a {} entry. Choose another name{}.",
+							components::kind_word(stored),
+							if stored.converts_to(kind) {
+								", or open it to convert it"
+							} else {
+								""
+							}
+						);
+						return Some(Task::none());
+					}
+					_ => {}
 				}
 				// A new or renamed entry never replaces another entry of the
 				// same name without a second press (ADR 0059).
@@ -964,17 +1042,19 @@ impl UnlockedState {
 				stored.set_url(entry.get_url());
 				stored.set_tags(entry.get_tags());
 				stored.set_note(&note);
-				// A login stays free of Bitcoin fields; a kind this build does
-				// not know is left as stored.
-				if stored.is_bitcoin() != bitcoin {
-					stored.set_bitcoin(bitcoin);
+				// Only a Bitcoin backup takes the Bitcoin fields.
+				if stored.kind() != kind {
+					stored.set_kind(kind);
 				}
 				if bitcoin {
 					stored.set_descriptor(&entry.get_descriptor());
 					stored.set_fingerprint(entry.get_fingerprint());
 					stored.set_derivation_path(entry.get_derivation_path());
 				}
-				db.set_password_entry(stored.clone());
+				if !db.set_password_entry(stored.clone()) {
+					self.status = format!("'{name}' {LATER_VERSION}");
+					return Some(Task::none());
+				}
 				if is_new {
 					self.password_entry = stored;
 				}
@@ -1026,10 +1106,61 @@ impl UnlockedState {
 					self.password_entry.set_pin(text);
 				}
 			}
-			Message::EntryKindChosen(bitcoin) => {
-				if self.password_entry.is_bitcoin() != *bitcoin {
-					self.password_entry.set_bitcoin(*bitcoin);
+			Message::EntryKindChosen(kind) => {
+				// A new entry takes any kind. A stored one keeps its kind,
+				// but for a login and a Bitcoin backup, which convert into
+				// each other (ADR 0074).
+				let allowed = match self.stored_kind() {
+					Some(stored) => stored.converts_to(*kind),
+					None => *kind != EntryKind::Unknown,
+				};
+				if allowed
+					&& self.password_entry.kind() != *kind
+					&& self.password_entry.set_kind(*kind)
+				{
 					self.draft = true;
+					self.close_generator();
+					self.keypad = None;
+					// A new note has nothing to hide yet: its body opens for
+					// typing.
+					if *kind == EntryKind::Note && self.opened.is_none() && !self.is_note_visible {
+						self.is_note_visible = true;
+						self.note =
+							text_editor::Content::with_text(&self.password_entry.get_note());
+					}
+				}
+			}
+			Message::ChecklistToggle(index) => {
+				let index = *index;
+				self.change_items(|items| items.toggle(index));
+			}
+			Message::ChecklistRemove(index) => {
+				let index = *index;
+				self.change_items(|items| items.remove(index));
+			}
+			Message::ChecklistAddInput(text) => {
+				if self.password_entry.kind() == EntryKind::Checklist {
+					// A new wrapper, so the old text is wiped as it drops.
+					self.checklist_add = text.clone();
+				}
+			}
+			Message::ChecklistAdd => {
+				let text = std::mem::take(&mut self.checklist_add);
+				self.change_items(|items| items.add(&text) > 0);
+			}
+			Message::ChecklistClearChecked => {
+				let checked = self.password_entry.checklist().checked();
+				if self.password_entry.kind() != EntryKind::Checklist || checked == 0 {
+					self.status = "No checked item to clear.".into();
+				} else if !self.confirm_clear {
+					self.confirm_clear = true;
+					self.status = format!(
+						"Remove the {checked} checked {}? Press Clear checked again to confirm.",
+						if checked == 1 { "item" } else { "items" }
+					);
+				} else {
+					self.confirm_clear = false;
+					self.change_items(|items| items.clear_checked() > 0);
 				}
 			}
 			Message::BitcoinDescriptorInput(text) => {
@@ -1250,11 +1381,16 @@ fn keypad_step(
 }
 
 fn update(app_state: &mut AppState, message: Message) -> Task<Message> {
+	// The keypad does not open on an entry a later Keptino wrote: the
+	// message goes on to be refused with the rest (ADR 0074).
+	let refused = touches_entry(&message)
+		&& matches!(app_state, AppState::Unlocked(state)
+			if state.password_entry.kind() == EntryKind::Unknown);
 	let keypad = match app_state {
 		AppState::Locked(state) => &mut state.keypad,
 		AppState::Unlocked(state) => &mut state.keypad,
 	};
-	if let Some(done) = keypad_step(keypad, &message) {
+	if !refused && let Some(done) = keypad_step(keypad, &message) {
 		let Some((target, value)) = done else {
 			if let AppState::Unlocked(state) = app_state {
 				state.last_interaction_time = Some(Instant::now());
@@ -1561,6 +1697,39 @@ fn missing_key_number(err: &str) -> Option<usize> {
 		.ok()
 }
 
+/// What the status says when an entry of an unknown kind is asked to change
+/// or to show more than its name and tags; the entry's name goes before it.
+const LATER_VERSION: &str =
+	"was written by a later Keptino. This version shows it and cannot open or change it.";
+
+/// Whether a message reveals, copies or edits a field of the entry on
+/// screen. Opening, deleting and leaving the entry are not among them.
+fn touches_entry(message: &Message) -> bool {
+	matches!(
+		message,
+		Message::CopyUsername
+			| Message::CopyPassword
+			| Message::CopyPin
+			| Message::CopyNote
+			| Message::TogglePasswordVisibility
+			| Message::TogglePinVisibility
+			| Message::ToggleNoteVisibility
+			| Message::ToggleDescriptorVisibility
+			| Message::ToggleGenerator
+			| Message::UseGenerated
+			| Message::KeypadOpen(keypad::Target::EntryPassword | keypad::Target::EntryPin)
+			| Message::EntryKindChosen(_)
+			| Message::PasswordEntryNameInput(_)
+			| Message::PasswordEntryUsernameInput(_)
+			| Message::PasswordEntryUrlInput(_)
+			| Message::PasswordEntryTagsInput(_)
+			| Message::PasswordEntryPasswordInput(_)
+			| Message::PasswordEntryPinInput(_)
+			| Message::PasswordEntryNoteAction(_)
+			| Message::PasswordEntrySet
+	)
+}
+
 fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> {
 	let AppState::Unlocked(state) = app_state else {
 		unreachable!("update_unlocked called with locked state")
@@ -1575,8 +1744,10 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		confirm_passphrase,
 		confirm_replace,
 		confirm_close,
+		confirm_clear,
 		is_descriptor_visible,
 		draft,
+		password_entry,
 		..
 	} = &mut **state;
 	const IDLE_MESSAGE: &str = "Idle time remaining:";
@@ -1598,7 +1769,16 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			if !matches!(message, Message::CloseWindow) {
 				*confirm_close = false;
 			}
+			if !matches!(message, Message::ChecklistClearChecked) {
+				*confirm_clear = false;
+			}
 		}
+	}
+	// An entry a later Keptino wrote is shown by name, tags and kind. Nothing
+	// of it is revealed, copied or edited here (ADR 0074).
+	if password_entry.kind() == EntryKind::Unknown && touches_entry(&message) {
+		*status = format!("'{}' {LATER_VERSION}", password_entry.get_name());
+		return Task::none();
 	}
 	// Any edit to the entry on screen is a draft until it is set.
 	if matches!(
@@ -2118,9 +2298,13 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		Message::CopyPassword | Message::CopyPin if password_entry.is_bitcoin() => {
 			*status = "Not copied: write a recovery phrase or BIP39 passphrase down, never through the clipboard.".to_string();
 		}
-		copy @ (Message::CopyUsername | Message::CopyPassword | Message::CopyPin) => {
+		copy @ (Message::CopyUsername
+		| Message::CopyPassword
+		| Message::CopyPin
+		| Message::CopyNote) => {
 			*last_copy_time = Some(Instant::now());
 			let (label, value) = match copy {
+				Message::CopyNote => ("Note", password_entry.get_note()),
 				Message::CopyUsername => (
 					"Username",
 					Zeroizing::new(password_entry.get_username().to_owned()),
@@ -3489,7 +3673,7 @@ mod tests {
 	fn new_bitcoin_entry(app: &mut AppState, name: &str) {
 		let _ = update(app, Message::PasswordEntryNew);
 		let _ = update(app, Message::PasswordEntryNameInput(name.into()));
-		let _ = update(app, Message::EntryKindChosen(true));
+		let _ = update(app, Message::EntryKindChosen(EntryKind::Bitcoin));
 		let _ = update(app, Message::TogglePasswordVisibility);
 		let _ = update(
 			app,
@@ -3528,7 +3712,7 @@ mod tests {
 		let _ = view(&app);
 
 		// Switching back to Login drops the kind and keeps the secrets.
-		let _ = update(&mut app, Message::EntryKindChosen(false));
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Login));
 		let _ = update(&mut app, Message::PasswordEntrySet);
 		let saved = stored(&app, "cold");
 		assert!(!saved.is_bitcoin());
@@ -3548,7 +3732,7 @@ mod tests {
 			assert!(fields.get(id).is_none(), "field {id}");
 		}
 		// Kind clicked to what it already is changes nothing.
-		let _ = update(&mut app, Message::EntryKindChosen(false));
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Login));
 		assert!(!state(&app).draft);
 	}
 
@@ -3573,7 +3757,7 @@ mod tests {
 		let mut app = unlocked();
 		let _ = update(&mut app, Message::PasswordEntryNew);
 		let _ = update(&mut app, Message::PasswordEntryNameInput("cold".into()));
-		let _ = update(&mut app, Message::EntryKindChosen(true));
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Bitcoin));
 		// Hidden: the picker takes nothing.
 		let _ = update(&mut app, Message::WordPicked("act"));
 		assert!(state(&app).password_entry.get_password().is_empty());
@@ -3740,7 +3924,7 @@ mod tests {
 		// Opened, an entry converts on purpose.
 		let _ = update(&mut app, Message::QueryInput("example".into()));
 		let _ = update(&mut app, Message::QuerySubmit);
-		let _ = update(&mut app, Message::EntryKindChosen(true));
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Bitcoin));
 		// Its PIN becomes a BIP39 passphrase, which is asked about once.
 		let _ = update(&mut app, Message::PasswordEntrySet);
 		assert!(state(&app).confirm_passphrase);
@@ -3754,7 +3938,7 @@ mod tests {
 		let mut app = unlocked();
 		let _ = update(&mut app, Message::PasswordEntryNew);
 		let _ = update(&mut app, Message::PasswordEntryNameInput("cold".into()));
-		let _ = update(&mut app, Message::EntryKindChosen(true));
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Bitcoin));
 		let _ = update(&mut app, Message::TogglePasswordVisibility);
 		for (letters, phrase) in [
 			("acti", "action"),
@@ -4048,7 +4232,7 @@ mod tests {
 	/// A new Bitcoin entry with nothing in it.
 	fn empty_bitcoin_entry(app: &mut AppState) {
 		let _ = update(app, Message::PasswordEntryNew);
-		let _ = update(app, Message::EntryKindChosen(true));
+		let _ = update(app, Message::EntryKindChosen(EntryKind::Bitcoin));
 	}
 
 	#[test]
@@ -4354,6 +4538,538 @@ mod tests {
 		// Locking drops the screen with everything else.
 		let _ = update(&mut app, Message::Lock);
 		assert!(matches!(app, AppState::Locked(_)));
+	}
+
+	/// Pastes `text` into the revealed note, as typing it would.
+	fn type_note(app: &mut AppState, text: &str) {
+		let _ = update(
+			app,
+			Message::PasswordEntryNoteAction(text_editor::Action::Edit(text_editor::Edit::Paste(
+				std::sync::Arc::new(text.to_owned()),
+			))),
+		);
+	}
+
+	fn add_item(app: &mut AppState, text: &str) {
+		let _ = update(app, Message::ChecklistAddInput(Zeroizing::new(text.into())));
+		let _ = update(app, Message::ChecklistAdd);
+	}
+
+	fn items(entry: &PasswordEntry) -> Vec<(bool, String)> {
+		entry
+			.checklist()
+			.items()
+			.iter()
+			.map(|item| (item.done, item.text.to_string()))
+			.collect()
+	}
+
+	/// A new entry of `kind` named `name`, set.
+	fn set_new(app: &mut AppState, kind: EntryKind, name: &str) {
+		let _ = update(app, Message::PasswordEntryNew);
+		let _ = update(app, Message::EntryKindChosen(kind));
+		let _ = update(app, Message::PasswordEntryNameInput(name.into()));
+		let _ = update(app, Message::PasswordEntrySet);
+		assert_eq!(
+			state(app).opened.as_deref(),
+			Some(name),
+			"{}",
+			state(app).status
+		);
+	}
+
+	#[test]
+	fn a_new_entry_takes_any_kind_and_a_stored_one_keeps_its() {
+		use EntryKind::*;
+		assert_eq!(
+			components::kind_choices(None),
+			[Login, Bitcoin, Note, Checklist]
+		);
+		assert_eq!(components::kind_choices(Some(Login)), [Login, Bitcoin]);
+		assert_eq!(components::kind_choices(Some(Bitcoin)), [Login, Bitcoin]);
+		assert_eq!(components::kind_choices(Some(Note)), [Note]);
+		assert_eq!(components::kind_choices(Some(Checklist)), [Checklist]);
+		assert!(components::kind_choices(Some(Unknown)).is_empty());
+
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		assert_eq!(state(&app).editor_view().stored_kind, None);
+		for kind in [Bitcoin, Note, Checklist, Login, Note] {
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			assert_eq!(state(&app).password_entry.kind(), kind);
+			assert!(state(&app).draft);
+			let _ = view(&app);
+		}
+		// No pill names an unknown kind, and the message makes none.
+		let _ = update(&mut app, Message::EntryKindChosen(Unknown));
+		assert_eq!(state(&app).password_entry.kind(), Note);
+
+		let _ = update(&mut app, Message::PasswordEntryNameInput("wifi".into()));
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(stored(&app, "wifi").kind(), Note);
+		assert_eq!(state(&app).editor_view().stored_kind, Some(Note));
+		// Stored, a note stays a note.
+		for kind in [Login, Bitcoin, Checklist] {
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			assert_eq!(state(&app).password_entry.kind(), Note, "{kind:?}");
+		}
+		assert!(!state(&app).draft);
+
+		// A stored login still converts to a Bitcoin backup and back, and
+		// to nothing else.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		for (kind, becomes) in [
+			(Note, Login),
+			(Checklist, Login),
+			(Bitcoin, Bitcoin),
+			(Login, Login),
+		] {
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			assert_eq!(state(&app).password_entry.kind(), becomes, "{kind:?}");
+		}
+	}
+
+	#[test]
+	fn a_note_opens_hidden_and_its_body_is_set_like_any_edit() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Note));
+		// A new note has nothing to hide: its body takes typing at once.
+		assert!(state(&app).is_note_visible);
+		let _ = update(&mut app, Message::PasswordEntryNameInput("wifi".into()));
+		let _ = update(&mut app, Message::PasswordEntryTagsInput("home".into()));
+		type_note(&mut app, "guest network: correct horse");
+		assert!(state(&app).draft && !state(&app).unsaved);
+		let _ = view(&app);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(state(&app).status, "New entry set. Save to keep it.");
+		let note = stored(&app, "wifi");
+		assert_eq!(note.kind(), EntryKind::Note);
+		assert_eq!(*note.get_note(), "guest network: correct horse");
+		assert_eq!(note.get_tags(), "home");
+		assert!(note.get_password().is_empty() && note.get_username().is_empty());
+
+		// Opened from the list it is hidden, as walking the list shows
+		// every entry; the eye reveals it for reading and editing.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		let _ = update(&mut app, Message::OpenEntry("wifi".into()));
+		let opened = state(&app);
+		assert!(!opened.is_note_visible && opened.note.text().is_empty());
+		type_note(&mut app, "ignored while hidden");
+		assert!(!state(&app).draft);
+		let _ = update(&mut app, Message::ToggleNoteVisibility);
+		assert_eq!(
+			state(&app).note.text().trim_end(),
+			"guest network: correct horse"
+		);
+		let _ = view(&app);
+
+		// Its row says what it is, and it is not a weak password.
+		let row = state(&app)
+			.rows
+			.iter()
+			.find(|row| row.name == "wifi")
+			.unwrap();
+		assert_eq!((row.kind, row.weak), (EntryKind::Note, false));
+		assert_eq!(components::row_subtitle(&row.username, row.kind), "note");
+		assert_eq!(components::row_subtitle("me", EntryKind::Note), "me");
+		assert_eq!(components::row_subtitle("", EntryKind::Login), "");
+		assert_eq!(components::row_subtitle("", EntryKind::Bitcoin), "Bitcoin");
+	}
+
+	#[test]
+	fn a_new_checklist_is_a_draft_until_it_is_set() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Checklist));
+		let _ = update(&mut app, Message::PasswordEntryNameInput("shopping".into()));
+		add_item(&mut app, "Milk");
+		add_item(&mut app, "  ");
+		add_item(&mut app, "Eggs\nBread");
+		let _ = update(&mut app, Message::ChecklistToggle(1));
+		let _ = view(&app);
+		let draft = state(&app);
+		assert_eq!(
+			items(&draft.password_entry),
+			[
+				(false, "Milk".to_owned()),
+				(true, "Eggs".to_owned()),
+				(false, "Bread".to_owned())
+			]
+		);
+		assert!(
+			draft.checklist_add.is_empty(),
+			"Enter empties the Add field"
+		);
+		assert!(draft.draft && !draft.unsaved);
+		assert_eq!(draft.status, "1 of 3 checked. Set entry to keep it.");
+		assert!(
+			draft
+				.vault
+				.database
+				.get_password_entry_by_name("shopping")
+				.is_none(),
+			"nothing is stored before Set entry"
+		);
+		// Leaving a draft drops it, as for any new entry.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		assert!(state(&app).status.ends_with("Unset edits were discarded."));
+		assert_eq!(state(&app).vault.database.entry_kind("shopping"), None);
+	}
+
+	#[test]
+	fn a_stored_checklist_takes_ticks_at_once_and_waits_for_save() {
+		let mut app = unlocked();
+		set_new(&mut app, EntryKind::Checklist, "shopping");
+		{
+			let AppState::Unlocked(state) = &mut app else {
+				panic!()
+			};
+			// As after a save: nothing is pending.
+			state.unsaved = false;
+			state.set_names.clear();
+		}
+		add_item(&mut app, "Milk");
+		add_item(&mut app, "Eggs");
+		add_item(&mut app, "Bread");
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		let _ = update(&mut app, Message::ChecklistToggle(2));
+		let _ = view(&app);
+		let after = state(&app);
+		// Each change is in the stored entry already: no draft, no Set
+		// entry, and the vault is unsaved, with the row flagged.
+		assert_eq!(
+			items(&stored(&app, "shopping")),
+			[
+				(true, "Milk".to_owned()),
+				(false, "Eggs".to_owned()),
+				(true, "Bread".to_owned())
+			]
+		);
+		assert!(!after.draft && after.unsaved && !after.saving);
+		assert!(after.set_names.contains_key("shopping"));
+		assert_eq!(after.status, "2 of 3 checked. Save to keep it.");
+		assert_eq!(
+			after.editor_view().unsaved.as_deref(),
+			Some("1 set, not saved")
+		);
+
+		// Walking away and back keeps the ticks, and Revert has no edit to
+		// undo: a tick is undone by ticking again.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		assert_eq!(state(&app).status, "Entry retrieved.");
+		let _ = update(&mut app, Message::OpenEntry("shopping".into()));
+		assert_eq!(items(&state(&app).password_entry).len(), 3);
+		let _ = update(&mut app, Message::PasswordEntryRevert);
+		assert_eq!(state(&app).status, "Nothing to revert.");
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		assert!(!items(&stored(&app, "shopping"))[0].0);
+
+		// A position with no item changes nothing.
+		let _ = update(&mut app, Message::ChecklistToggle(9));
+		let _ = update(&mut app, Message::ChecklistRemove(9));
+		assert_eq!(items(&stored(&app, "shopping")).len(), 3);
+
+		// Removing one item needs no second press.
+		let _ = update(&mut app, Message::ChecklistRemove(1));
+		assert_eq!(
+			items(&stored(&app, "shopping")),
+			[(false, "Milk".to_owned()), (true, "Bread".to_owned())]
+		);
+
+		// A name edit is still a draft to set; ticks beside it still go to
+		// the stored entry under its stored name.
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryNameInput("groceries".into()),
+		);
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		assert!(state(&app).draft);
+		assert!(items(&stored(&app, "shopping"))[0].0);
+		assert_eq!(state(&app).vault.database.entry_kind("groceries"), None);
+		let _ = update(&mut app, Message::PasswordEntryRevert);
+		assert_eq!(state(&app).password_entry.get_name(), "shopping");
+		assert_eq!(
+			items(&state(&app).password_entry),
+			items(&stored(&app, "shopping")),
+			"a revert keeps the ticks"
+		);
+	}
+
+	#[test]
+	fn clearing_the_checked_items_takes_a_second_press() {
+		let mut app = unlocked();
+		set_new(&mut app, EntryKind::Checklist, "shopping");
+		let _ = update(&mut app, Message::ChecklistClearChecked);
+		assert_eq!(state(&app).status, "No checked item to clear.");
+		for item in ["Milk", "Eggs", "Bread"] {
+			add_item(&mut app, item);
+		}
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		let _ = update(&mut app, Message::ChecklistToggle(1));
+		let _ = update(&mut app, Message::ChecklistClearChecked);
+		assert_eq!(
+			state(&app).status,
+			"Remove the 2 checked items? Press Clear checked again to confirm."
+		);
+		assert_eq!(items(&stored(&app, "shopping")).len(), 3);
+		// Anything else in between cancels it.
+		let _ = update(&mut app, Message::ChecklistToggle(1));
+		let _ = update(&mut app, Message::ChecklistClearChecked);
+		assert_eq!(
+			state(&app).status,
+			"Remove the 1 checked item? Press Clear checked again to confirm."
+		);
+		assert_eq!(items(&stored(&app, "shopping")).len(), 3);
+		let _ = update(&mut app, Message::ChecklistClearChecked);
+		assert_eq!(
+			items(&stored(&app, "shopping")),
+			[(false, "Eggs".to_owned()), (false, "Bread".to_owned())]
+		);
+		assert_eq!(state(&app).status, "0 of 2 checked. Save to keep it.");
+		assert!(state(&app).unsaved);
+
+		// The item messages mean nothing on another kind.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		add_item(&mut app, "stray");
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		assert!(!state(&app).draft && state(&app).checklist_add.is_empty());
+		assert_eq!(*stored(&app, "example").get_note(), "private note");
+	}
+
+	#[test]
+	fn an_entry_never_replaces_one_of_another_kind() {
+		let mut app = unlocked();
+		set_new(&mut app, EntryKind::Note, "wifi");
+		set_new(&mut app, EntryKind::Checklist, "shopping");
+		for (kind, name, refusal) in [
+			(
+				EntryKind::Note,
+				"example",
+				"'example' is already a login entry. Choose another name.",
+			),
+			(
+				EntryKind::Login,
+				"wifi",
+				"'wifi' is already a note entry. Choose another name.",
+			),
+			(
+				EntryKind::Note,
+				"shopping",
+				"'shopping' is already a checklist entry. Choose another name.",
+			),
+			(
+				EntryKind::Bitcoin,
+				"example",
+				"'example' is already a login entry. Choose another name, or open it to convert it.",
+			),
+		] {
+			let _ = update(&mut app, Message::PasswordEntryNew);
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			let _ = update(&mut app, Message::PasswordEntryNameInput(name.into()));
+			// However often it is pressed.
+			for _ in 0..2 {
+				let _ = update(&mut app, Message::PasswordEntrySet);
+				assert_eq!(state(&app).status, refusal);
+			}
+		}
+		assert_eq!(stored(&app, "example").kind(), EntryKind::Login);
+		assert_eq!(*stored(&app, "example").get_password(), "secret");
+		assert_eq!(stored(&app, "wifi").kind(), EntryKind::Note);
+		assert_eq!(stored(&app, "shopping").kind(), EntryKind::Checklist);
+
+		// The same kind replaces after the second press, as before.
+		let _ = update(&mut app, Message::PasswordEntryNew);
+		let _ = update(&mut app, Message::EntryKindChosen(EntryKind::Note));
+		let _ = update(&mut app, Message::PasswordEntryNameInput("wifi".into()));
+		type_note(&mut app, "new body");
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert!(
+			state(&app)
+				.status
+				.starts_with("Replace the stored entry 'wifi'?")
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(*stored(&app, "wifi").get_note(), "new body");
+	}
+
+	#[test]
+	fn fields_an_earlier_version_put_in_a_note_are_listed_not_hidden() {
+		let db = crate::storage::test_database();
+		// As v0.4.0 leaves it: a note it showed as a login and filled in.
+		for (name, kind) in [
+			("wifi", EntryKind::Note),
+			("shopping", EntryKind::Checklist),
+		] {
+			let mut entry = PasswordEntry::new();
+			entry.set_name(name);
+			entry.set_kind(kind);
+			entry.set_username("admin");
+			entry.set_password("hunter2");
+			entry.set_pin("1234");
+			entry.set_url("http://192.168.1.1");
+			entry.set_note("[ ] Milk");
+			assert!(db.set_password_entry(entry));
+		}
+		let mut app = new();
+		let _ = update(
+			&mut app,
+			Message::UnlockResult(Ok(OpenedVault::for_test(db))),
+		);
+		for name in ["wifi", "shopping"] {
+			let _ = update(&mut app, Message::OpenEntry(name.into()));
+			let _ = view(&app);
+			let fields = components::foreign_fields(&state(&app).password_entry);
+			let listed: Vec<_> = fields
+				.iter()
+				.map(|field| (field.label, field.shown.as_deref(), field.copy.is_some()))
+				.collect();
+			assert_eq!(
+				listed,
+				[
+					("Username", Some("admin"), true),
+					// A secret is named and can be copied, and is not drawn.
+					("Password", None, true),
+					("PIN", None, true),
+					("URL", Some("http://192.168.1.1"), false),
+				],
+				"{name}"
+			);
+			// Setting the entry again keeps them.
+			let _ = update(&mut app, Message::PasswordEntryTagsInput("home".into()));
+			let _ = update(&mut app, Message::PasswordEntrySet);
+			let kept = stored(&app, name);
+			assert_eq!(kept.get_tags(), "home");
+			assert_eq!(*kept.get_password(), "hunter2");
+			assert_eq!(kept.get_username(), "admin");
+		}
+		// A login and a Bitcoin backup hold those fields themselves.
+		let mut login = PasswordEntry::new();
+		login.set_username("me");
+		login.set_password("x");
+		assert!(components::foreign_fields(&login).is_empty());
+	}
+
+	/// A vault holding `example` and an entry a later Keptino wrote.
+	fn with_a_later_kind() -> AppState {
+		use libkeptino::format::{self, FieldAtlas, TAG_PASSWORD, field};
+		use libkeptino::vault::{KeyStore, Store};
+		let db = crate::storage::test_database();
+		let mut entry = PasswordEntry::new();
+		entry.set_name("example");
+		entry.set_password("secret");
+		db.set_password_entry(entry);
+		let mut later = FieldAtlas::default();
+		later.set(field::NAME, b"passport");
+		later.set(field::USERNAME, b"holder name");
+		later.set(field::PASSWORD, b"document number");
+		later.set(field::NOTE, b"issued in 2031");
+		later.set(field::TAGS, b"travel");
+		later.set(field::KIND, b"document");
+		later.set(40, b"a field of a later version");
+		let record = later.serialize();
+		let mut data = db.serialize().to_vec();
+		data.extend_from_slice(&format::serialize_entries(
+			[(TAG_PASSWORD, &record[..])].into_iter(),
+		));
+		let key = crate::storage::SecretMemory::from_bytes(&[42; 32]).unwrap();
+		let db = crate::storage::Database::with_store(key, Store::deserialize(&data).unwrap());
+		let mut app = new();
+		let _ = update(
+			&mut app,
+			Message::UnlockResult(Ok(OpenedVault::for_test(db))),
+		);
+		app
+	}
+
+	#[test]
+	fn an_entry_from_a_later_version_is_shown_and_never_changed() {
+		let mut app = with_a_later_kind();
+		let before = state(&app).vault.database.serialize();
+		let _ = update(&mut app, Message::OpenEntry("passport".into()));
+		let _ = view(&app);
+		let shown = state(&app);
+		assert_eq!(shown.password_entry.kind(), EntryKind::Unknown);
+		assert_eq!(shown.password_entry.kind_text(), "document");
+		assert_eq!(shown.password_entry.get_tags(), "travel");
+		assert!(components::kind_choices(shown.editor_view().stored_kind).is_empty());
+		// Its row carries the kind and no username.
+		let row = shown
+			.rows
+			.iter()
+			.find(|row| row.name == "passport")
+			.unwrap();
+		assert_eq!(
+			components::row_subtitle(&row.username, row.kind),
+			"later version"
+		);
+
+		// Nothing of it is revealed, copied or edited, and the status says
+		// why each time.
+		let refusal = "'passport' was written by a later Keptino. This version shows it and cannot open or change it.";
+		for message in [
+			Message::PasswordEntryNameInput("mine".into()),
+			Message::PasswordEntryTagsInput("x".into()),
+			Message::PasswordEntryUsernameInput("x".into()),
+			Message::PasswordEntryPasswordInput(Zeroizing::new("x".into())),
+			Message::TogglePasswordVisibility,
+			Message::TogglePinVisibility,
+			Message::ToggleNoteVisibility,
+			Message::CopyUsername,
+			Message::CopyPassword,
+			Message::CopyPin,
+			Message::CopyNote,
+			Message::ToggleGenerator,
+			Message::KeypadOpen(keypad::Target::EntryPassword),
+			Message::EntryKindChosen(EntryKind::Login),
+			Message::PasswordEntrySet,
+		] {
+			{
+				let AppState::Unlocked(state) = &mut app else {
+					panic!()
+				};
+				state.status.clear();
+			}
+			let _ = update(&mut app, message);
+			let after = state(&app);
+			assert_eq!(after.status, refusal);
+			assert!(!after.draft && !after.unsaved && after.keypad.is_none());
+			assert!(!after.is_password_visible && !after.is_pin_visible && !after.is_note_visible);
+			assert!(after.note.text().is_empty() && !after.generator_open);
+			assert!(after.last_copy_time.is_none());
+			assert_eq!(after.password_entry.get_name(), "passport");
+		}
+		// The checklist messages find no checklist in it.
+		add_item(&mut app, "x");
+		let _ = update(&mut app, Message::ChecklistToggle(0));
+		assert!(!state(&app).draft && !state(&app).unsaved);
+		assert_eq!(*state(&app).vault.database.serialize(), *before);
+
+		// No entry is stored over it either, however often Set is pressed.
+		for kind in [EntryKind::Login, EntryKind::Note] {
+			let _ = update(&mut app, Message::PasswordEntryNew);
+			let _ = update(&mut app, Message::EntryKindChosen(kind));
+			let _ = update(&mut app, Message::PasswordEntryNameInput("passport".into()));
+			for _ in 0..2 {
+				let _ = update(&mut app, Message::PasswordEntrySet);
+				assert_eq!(state(&app).status, refusal);
+			}
+		}
+		assert_eq!(*state(&app).vault.database.serialize(), *before);
+
+		// The entries beside it work as ever, and it can be deleted.
+		let _ = update(&mut app, Message::OpenEntry("example".into()));
+		let _ = update(&mut app, Message::TogglePasswordVisibility);
+		assert!(state(&app).is_password_visible);
+		let _ = update(&mut app, Message::OpenEntry("passport".into()));
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		assert_eq!(
+			state(&app).status,
+			"Delete 'passport'? Press Delete again to confirm."
+		);
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		assert_eq!(state(&app).vault.database.entry_kind("passport"), None);
+		assert!(state(&app).unsaved);
 	}
 
 	#[test]

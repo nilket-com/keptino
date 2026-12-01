@@ -2,6 +2,7 @@ use crate::gui::keypad::{Layer, Target};
 use crate::storage::keys::KeysOutcome;
 use crate::storage::persistence::OpenedVault;
 use iced::widget::text_editor;
+use libkeptino::vault::EntryKind;
 use zeroize::Zeroizing;
 
 /// Which rows the list pane shows besides the find (ADR 0022).
@@ -31,6 +32,7 @@ pub enum Message {
 	CopyUsername,
 	CopyPassword,
 	CopyPin,
+	CopyNote,
 	DbNameChanged(String),
 	DbPasswordChanged(Zeroizing<String>),
 	DbPasswordConfirmChanged(Zeroizing<String>),
@@ -87,8 +89,17 @@ pub enum Message {
 	KeypadShuffle,
 	KeypadCancel,
 	KeypadDone,
-	/// Login (false) or Bitcoin (true) for the entry on screen (ADR 0055).
-	EntryKindChosen(bool),
+	/// The kind of the entry on screen (ADR 0055, ADR 0076): any kind for a
+	/// new entry, a login or a Bitcoin backup for a stored one of the two.
+	EntryKindChosen(EntryKind),
+	/// A checklist's items (ADR 0076), each by its position: ticking one,
+	/// removing one, the Add field's text and its Enter, and removing the
+	/// checked ones.
+	ChecklistToggle(usize),
+	ChecklistRemove(usize),
+	ChecklistAddInput(Zeroizing<String>),
+	ChecklistAdd,
+	ChecklistClearChecked,
 	BitcoinDescriptorInput(Zeroizing<String>),
 	BitcoinFingerprintInput(String),
 	BitcoinPathInput(String),

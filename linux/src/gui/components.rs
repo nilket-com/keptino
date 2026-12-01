@@ -5,6 +5,7 @@
 
 use crate::gui::keypad::{self, Keypad, Layer, Target};
 use crate::gui::no_copy::no_copy;
+use crate::gui::note_box::{self, note_box};
 use crate::gui::{
 	messages::{InspectField, ListFilter, Message},
 	state::{GeneratorChoice, Inspect, KeysScreen, StoredFingerprint, StrengthForm},
@@ -18,12 +19,13 @@ use iced::{
 	theme::{Palette, Theme},
 	widget::{
 		TextEditor, TextInput, button, canvas, center, checkbox, column, container, mouse_area,
-		opaque, progress_bar, row, scrollable, space, stack, svg, text, text_editor, text_input,
-		tooltip,
+		opaque, progress_bar, rich_text, row, scrollable, space, span, stack, svg, text,
+		text_editor, text_input, tooltip,
 	},
 };
 use libkeptino::bitcoin::derive::{DescriptorMatch, Network, Script};
 use libkeptino::roaming::UvMode;
+use libkeptino::vault::EntryKind;
 use libkeptino::{bitcoin, generator, health};
 use zeroize::Zeroizing;
 
@@ -442,6 +444,7 @@ pub struct Chip {
 pub struct RowView<'a> {
 	pub name: &'a str,
 	pub username: &'a str,
+	pub kind: EntryKind,
 	/// `set` or `weak`, in amber, at the row's end.
 	pub flag: Option<&'static str>,
 }
@@ -475,6 +478,10 @@ pub struct EditorView<'a> {
 	pub entry: &'a PasswordEntry,
 	/// The editor shows a stored entry rather than a new one.
 	pub is_stored: bool,
+	/// The kind of that stored entry, which decides the kinds on offer.
+	pub stored_kind: Option<EntryKind>,
+	/// The text in a checklist's Add field.
+	pub checklist_add: &'a str,
 	pub revealed: Revealed,
 	/// The word picker's letters under a revealed recovery phrase.
 	pub word_prefix: &'a str,
@@ -733,7 +740,7 @@ fn list_row<'a>(row_view: &RowView<'a>, cursor: bool, open: bool) -> Element<'a,
 		.width(Length::FillPortion(2))
 		.clip(true),
 		container(
-			text(row_view.username)
+			text(row_subtitle(row_view.username, row_view.kind))
 				.size(14)
 				.color(colors::MUTED)
 				.wrapping(text::Wrapping::None)
@@ -783,21 +790,350 @@ fn list_row<'a>(row_view: &RowView<'a>, cursor: bool, open: bool) -> Element<'a,
 		.into()
 }
 
-/// The name field with the Login | Bitcoin choice beside it (ADR 0055), on
-/// one row so the rows under it keep their height.
-fn name_row<'a>(entry: &'a PasswordEntry) -> Element<'a, Message> {
-	let bitcoin = entry.is_bitcoin();
-	labeled_row(
-		"Name",
-		row![
-			styled_text_input("name", entry.get_name())
-				.on_input(Message::PasswordEntryNameInput)
-				.on_submit(Message::FocusNext),
-			pill("Login", !bitcoin, Message::EntryKindChosen(false)),
-			pill("Bitcoin", bitcoin, Message::EntryKindChosen(true)),
-		]
-		.spacing(6),
+/// What a kind is called in a sentence and in the list.
+pub fn kind_word(kind: EntryKind) -> &'static str {
+	match kind {
+		EntryKind::Login => "login",
+		EntryKind::Bitcoin => "Bitcoin",
+		EntryKind::Note => "note",
+		EntryKind::Checklist => "checklist",
+		EntryKind::Unknown => "later version",
+	}
+}
+
+/// The second column of a list row: the username, or the kind of an entry
+/// that has none and is not a login.
+pub fn row_subtitle(username: &str, kind: EntryKind) -> &str {
+	if username.is_empty() && kind != EntryKind::Login {
+		kind_word(kind)
+	} else {
+		username
+	}
+}
+
+/// The kinds on offer beside the name (ADR 0076): all four for a new entry,
+/// a login and a Bitcoin backup for a stored one of the two, which convert
+/// into each other, and for any other stored entry only its own.
+pub fn kind_choices(stored: Option<EntryKind>) -> &'static [EntryKind] {
+	match stored {
+		None => &[
+			EntryKind::Login,
+			EntryKind::Bitcoin,
+			EntryKind::Note,
+			EntryKind::Checklist,
+		],
+		Some(EntryKind::Login | EntryKind::Bitcoin) => &[EntryKind::Login, EntryKind::Bitcoin],
+		Some(EntryKind::Note) => &[EntryKind::Note],
+		Some(EntryKind::Checklist) => &[EntryKind::Checklist],
+		Some(EntryKind::Unknown) => &[],
+	}
+}
+
+/// The name field with the kinds on offer beside it (ADR 0055, ADR 0076),
+/// on one row so the rows under it keep their height.
+fn name_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	let entry = view.entry;
+	let mut fields = row![
+		styled_text_input("name", entry.get_name())
+			.on_input(Message::PasswordEntryNameInput)
+			.on_submit(Message::FocusNext),
+	]
+	.spacing(6);
+	for &kind in kind_choices(view.stored_kind) {
+		let label = match kind {
+			EntryKind::Login => "Login",
+			EntryKind::Bitcoin => "Bitcoin",
+			EntryKind::Note => "Note",
+			EntryKind::Checklist => "Checklist",
+			EntryKind::Unknown => continue,
+		};
+		fields = fields.push(pill(
+			label,
+			entry.kind() == kind,
+			Message::EntryKindChosen(kind),
+		));
+	}
+	labeled_row("Name", fields)
+}
+
+fn tags_row<'a>(entry: &'a PasswordEntry) -> Element<'a, Message> {
+	labeled(
+		"Tags",
+		styled_text_input("tags, comma separated", entry.get_tags())
+			.on_input(Message::PasswordEntryTagsInput)
+			.on_submit(Message::FocusNext),
 	)
+}
+
+/// A field a note or a checklist does not hold, found in one anyway.
+pub struct ForeignField {
+	pub label: &'static str,
+	/// The value, for a field that is not a secret.
+	pub shown: Option<String>,
+	pub copy: Option<Message>,
+}
+
+/// The login fields a note or a checklist carries (ADR 0076). An earlier
+/// Keptino shows such an entry as a login and lets its user fill them in;
+/// they are listed, never hidden. A password and a PIN are named and can
+/// be copied, and are not drawn.
+pub fn foreign_fields(entry: &PasswordEntry) -> Vec<ForeignField> {
+	if !matches!(entry.kind(), EntryKind::Note | EntryKind::Checklist) {
+		return Vec::new();
+	}
+	let mut fields = Vec::new();
+	if !entry.get_username().is_empty() {
+		fields.push(ForeignField {
+			label: "Username",
+			shown: Some(entry.get_username().to_owned()),
+			copy: Some(Message::CopyUsername),
+		});
+	}
+	if !entry.get_password().is_empty() {
+		fields.push(ForeignField {
+			label: "Password",
+			shown: None,
+			copy: Some(Message::CopyPassword),
+		});
+	}
+	if !entry.get_pin().is_empty() {
+		fields.push(ForeignField {
+			label: "PIN",
+			shown: None,
+			copy: Some(Message::CopyPin),
+		});
+	}
+	if !entry.get_url().is_empty() {
+		fields.push(ForeignField {
+			label: "URL",
+			shown: Some(entry.get_url().to_owned()),
+			copy: None,
+		});
+	}
+	fields
+}
+
+pub const FOREIGN_NOTE: &str = "Also in this entry, filled in by another version of Keptino:";
+
+/// The foreign fields under a note or a checklist, if it has any.
+fn foreign_rows<'a>(entry: &PasswordEntry) -> Option<Element<'a, Message>> {
+	let fields = foreign_fields(entry);
+	if fields.is_empty() {
+		return None;
+	}
+	let mut rows = column![labeled_row(
+		"",
+		row![text(FOREIGN_NOTE).size(13).color(colors::AMBER)]
+	)]
+	.spacing(4);
+	for field in fields {
+		let value = match field.shown {
+			Some(value) => text(value).size(14).color(colors::TEXT),
+			None => text("stored, not shown").size(14).color(colors::MUTED),
+		};
+		let mut line =
+			row![container(value.wrapping(text::Wrapping::WordOrGlyph)).width(Fill)].spacing(6);
+		if let Some(copy) = field.copy {
+			line = line.push(icon_button(CLIPBOARD, copy));
+		}
+		rows = rows.push(labeled_row(field.label, line));
+	}
+	Some(rows.into())
+}
+
+/// A note (ADR 0076): a name, tags and a body. The body is hidden until the
+/// eye, as a login's note is, since walking the list shows every entry.
+fn note_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	let revealed = view.revealed.note;
+	let body = styled_text_editor("note".into(), view.note).placeholder(if revealed {
+		"note"
+	} else {
+		"hidden, reveal to read or edit"
+	});
+	let body = note_box(if revealed {
+		body.on_action(Message::PasswordEntryNoteAction)
+	} else {
+		body
+	});
+	let mut fields = column![
+		name_row(view),
+		tags_row(view.entry),
+		row![
+			container(text("Note").size(13).color(colors::MUTED))
+				.width(LABEL_WIDTH)
+				.align_x(Alignment::End)
+				.padding(Padding::ZERO.top(10)),
+			body,
+			column![
+				visibility_button(revealed, Message::ToggleNoteVisibility),
+				hint(icon_button(CLIPBOARD, Message::CopyNote), "Copy the note"),
+			]
+			.spacing(6),
+		]
+		.spacing(12)
+		.height(Fill),
+	]
+	.spacing(FIELD_SPACING)
+	.height(Fill);
+	if let Some(foreign) = foreign_rows(view.entry) {
+		fields = fields.push(foreign);
+	}
+	fields.into()
+}
+
+const CHECK_SIZE: u32 = 26;
+
+/// The box before a checklist item: lit, with an x, when checked.
+fn check_box<'a>(done: bool, msg: Message) -> Element<'a, Message> {
+	button(
+		text(if done { "x" } else { "" })
+			.size(14)
+			.font(BOLD)
+			.align_x(Center)
+			.align_y(Center),
+	)
+	.width(CHECK_SIZE)
+	.height(CHECK_SIZE)
+	.padding(0)
+	.style(move |_: &Theme, status: button::Status| button::Style {
+		background: Some(Background::Color(if done {
+			colors::TOGGLE_ON
+		} else if matches!(status, button::Status::Hovered) {
+			colors::FIELD_HOVER
+		} else {
+			colors::FIELD
+		})),
+		text_color: colors::TOGGLE_ON_TEXT,
+		border: border::Border {
+			color: if done { colors::CYAN } else { colors::COBALT },
+			width: 1.0,
+			radius: 6.0.into(),
+		},
+		..button::Style::default()
+	})
+	.on_press(msg)
+	.into()
+}
+
+/// A checklist (ADR 0076): a name, tags and items to tick. Nothing here is
+/// hidden: a checklist is read at a glance, and what must stay hidden
+/// belongs in a note. Checked items dim and stay where they are.
+fn checklist_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	let items = view.entry.checklist();
+	let mut rows = column![].spacing(4);
+	if items.is_empty() {
+		rows = rows.push(
+			container(
+				text("No items yet. Type one below and press Enter.")
+					.size(14)
+					.color(colors::MUTED),
+			)
+			.padding([8, 0]),
+		);
+	}
+	for (index, item) in items.items().iter().enumerate() {
+		let label: Element<'a, Message> = rich_text![
+			span(item.text.to_string())
+				.strikethrough(item.done)
+				.color(if item.done {
+					colors::MUTED
+				} else {
+					colors::TEXT
+				})
+		]
+		.size(15)
+		.wrapping(text::Wrapping::WordOrGlyph)
+		.on_link_click(|_: ()| Message::None)
+		.into();
+		rows = rows.push(
+			row![
+				check_box(item.done, Message::ChecklistToggle(index)),
+				container(label).width(Fill),
+				hint(
+					outline_glyph_button("×", false, Message::ChecklistRemove(index)),
+					"Remove this item"
+				),
+			]
+			.spacing(10)
+			.align_y(Center),
+		);
+	}
+	let count = if items.is_empty() {
+		String::new()
+	} else {
+		format!("{} of {}", items.checked(), items.len())
+	};
+	let mut fields = column![
+		name_row(view),
+		tags_row(view.entry),
+		row![
+			container(
+				column![
+					text("Items").size(13).color(colors::MUTED),
+					text(count)
+						.size(12)
+						.font(Font::MONOSPACE)
+						.color(colors::MUTED),
+				]
+				.spacing(4)
+				.align_x(Alignment::End)
+			)
+			.width(LABEL_WIDTH)
+			.align_x(Alignment::End)
+			.padding(Padding::ZERO.top(4)),
+			scrollable(rows.padding(Padding::ZERO.right(12)))
+				.width(Fill)
+				.height(Fill),
+		]
+		.spacing(12)
+		.height(Fill),
+		labeled(
+			"Add",
+			styled_text_input("add an item, Enter to add", view.checklist_add)
+				.id("checklist-add")
+				.on_input(|value| Message::ChecklistAddInput(Zeroizing::new(value)))
+				.on_submit(Message::ChecklistAdd)
+		),
+	]
+	.spacing(FIELD_SPACING)
+	.height(Fill);
+	if let Some(foreign) = foreign_rows(view.entry) {
+		fields = fields.push(foreign);
+	}
+	fields.into()
+}
+
+pub const LATER_VERSION_NOTE: &str = "A later version of Keptino wrote this entry. This version shows its name and tags, keeps it exactly as it is, and cannot open or change it. Delete removes it.";
+
+/// An entry of a kind this build does not know (ADR 0074): its name, tags
+/// and kind, read-only, and why.
+fn unknown_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	let entry = view.entry;
+	column![
+		labeled("Name", styled_text_input("name", entry.get_name())),
+		labeled("Tags", styled_text_input("", entry.get_tags())),
+		labeled_row(
+			"Kind",
+			row![
+				text(entry.kind_text())
+					.size(15)
+					.font(Font::MONOSPACE)
+					.color(colors::TEXT)
+			]
+		),
+		labeled_row(
+			"",
+			row![
+				text(LATER_VERSION_NOTE)
+					.size(14)
+					.color(colors::AMBER)
+					.width(Fill)
+			]
+		),
+	]
+	.spacing(FIELD_SPACING)
+	.height(Fill)
+	.into()
 }
 
 /// A line under a field: what the core's check found.
@@ -993,7 +1329,7 @@ fn bitcoin_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	};
 
 	let mut fields = column![
-		name_row(entry),
+		name_row(view),
 		labeled_row(
 			"Recovery phrase",
 			row![
@@ -1097,17 +1433,17 @@ fn bitcoin_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			.on_submit(Message::FocusNext),
 	));
 	let notes = styled_text_editor("note".into(), view.note)
-		.height(140)
+		.height(140.0 - note_box::PADDING.top - note_box::PADDING.bottom)
 		.placeholder(if revealed.note {
 			"wallet notes"
 		} else {
 			"hidden, reveal to edit"
 		});
-	let notes = if revealed.note {
+	let notes = note_box(if revealed.note {
 		notes.on_action(Message::PasswordEntryNoteAction)
 	} else {
 		notes
-	};
+	});
 	fields = fields.push(
 		row![
 			container(text("Wallet notes").size(13).color(colors::MUTED))
@@ -1126,8 +1462,12 @@ fn bitcoin_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 }
 
 fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
-	if view.entry.is_bitcoin() {
-		return bitcoin_fields(view);
+	match view.entry.kind() {
+		EntryKind::Login => {}
+		EntryKind::Bitcoin => return bitcoin_fields(view),
+		EntryKind::Note => return note_fields(view),
+		EntryKind::Checklist => return checklist_fields(view),
+		EntryKind::Unknown => return unknown_fields(view),
 	}
 	let entry = view.entry;
 	let revealed = view.revealed;
@@ -1178,14 +1518,14 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	} else {
 		"hidden, reveal to edit"
 	});
-	let note_editor = if revealed.note {
+	let note_editor = note_box(if revealed.note {
 		note_editor.on_action(Message::PasswordEntryNoteAction)
 	} else {
 		note_editor
-	};
+	});
 
 	column![
-		name_row(entry),
+		name_row(view),
 		labeled_row(
 			"Username",
 			row![
@@ -1228,12 +1568,7 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 				.on_input(Message::PasswordEntryUrlInput)
 				.on_submit(Message::FocusNext)
 		),
-		labeled(
-			"Tags",
-			styled_text_input("tags, comma separated", entry.get_tags())
-				.on_input(Message::PasswordEntryTagsInput)
-				.on_submit(Message::FocusNext)
-		),
+		tags_row(entry),
 		row![
 			container(text("Note").size(13).color(colors::MUTED))
 				.width(LABEL_WIDTH)
@@ -1275,7 +1610,8 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	]
 	.spacing(10)
 	.align_y(Center);
-	if view.entry.is_bitcoin() {
+	let kind = view.entry.kind();
+	if kind == EntryKind::Bitcoin {
 		left = left.push(hint(
 			outline_button(
 				"Inspect",
@@ -1284,6 +1620,17 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 				colors::TEXT,
 			),
 			"Derive the fingerprint and receive addresses",
+		));
+	}
+	if kind == EntryKind::Checklist {
+		left = left.push(hint(
+			outline_button_maybe(
+				"Clear checked",
+				(view.entry.checklist().checked() > 0).then_some(Message::ChecklistClearChecked),
+				colors::COBALT,
+				colors::TEXT,
+			),
+			"Remove the checked items",
 		));
 	}
 	row![
@@ -1296,9 +1643,9 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			colors::COBALT,
 			colors::TEXT
 		),
-		outline_button(
+		outline_button_maybe(
 			"Set entry",
-			Message::PasswordEntrySet,
+			(kind != EntryKind::Unknown).then_some(Message::PasswordEntrySet),
 			colors::COBALT,
 			colors::TEXT
 		),
@@ -2489,6 +2836,8 @@ pub fn styled_query_input<'a, Message: Clone + 'a>(
 		.style(field_style(colors::GREEN, colors::GREEN, colors::GREEN))
 }
 
+/// A note editor without a box of its own: `note_box` draws the box and
+/// cuts the text off at its padding.
 pub fn styled_text_editor<'a>(
 	id: String,
 	content: &'a text_editor::Content,
@@ -2496,27 +2845,18 @@ pub fn styled_text_editor<'a>(
 	text_editor(content)
 		.id(id)
 		.size(16)
-		.padding([9, 12])
+		.padding(0)
 		.height(Fill)
 		.wrapping(text::Wrapping::Word)
-		.style(|_theme: &Theme, status: text_editor::Status| {
-			let (background, color, width) = match status {
-				text_editor::Status::Focused { .. } => (colors::FIELD, colors::CYAN, 2.0),
-				text_editor::Status::Hovered => (colors::FIELD_HOVER, colors::COBALT_HOVER, 1.0),
-				_ => (colors::FIELD, colors::COBALT, 1.0),
-			};
-			text_editor::Style {
-				background: Background::Color(background),
-				border: border::Border {
-					color,
-					width,
-					radius: RADIUS.into(),
-				},
+		.style(
+			|_theme: &Theme, _status: text_editor::Status| text_editor::Style {
+				background: Background::Color(Color::TRANSPARENT),
+				border: border::Border::default(),
 				placeholder: colors::PLACEHOLDER,
 				value: colors::TEXT,
 				selection: colors::SELECTION,
-			}
-		})
+			},
+		)
 }
 
 /// The entry's two times for the right of the status line, in the local

@@ -4,6 +4,7 @@ mod components;
 mod keypad;
 mod messages;
 mod no_copy;
+mod note_box;
 mod session_lock;
 mod state;
 
