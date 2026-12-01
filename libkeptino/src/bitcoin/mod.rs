@@ -1,17 +1,22 @@
 //! Checks for Bitcoin wallet backups kept as entries (ADR 0054): BIP39
 //! recovery phrases, BIP380 output descriptors, fingerprints and derivation
-//! paths, and makes new recovery phrases (ADR 0067). Nothing here derives a
-//! key or touches the network. A check says whether a backup is well
-//! formed, not whether it belongs to the user's wallet.
+//! paths, and makes new recovery phrases (ADR 0067). Nothing in this file
+//! derives a key, and nothing touches the network. A check says whether a
+//! backup is well formed, not whether it belongs to the user's wallet. The
+//! [`derive`] submodule derives what a backup stands for (ADR 0069), and
+//! is the only place that handles a seed or a private key.
 //!
 //! A Bitcoin entry is a password entry whose kind is `bitcoin`. Its recovery
 //! phrase is the password field, its BIP39 passphrase the PIN field and its
 //! wallet notes the note field, so every head since v0.3.0 seals and keeps
 //! them.
 
-use crate::bip39_english::WORDS;
 use crate::format::field;
+use wordlist::WORDS;
 use zeroize::Zeroizing;
+
+pub mod derive;
+mod wordlist;
 
 /// The value of the kind field that marks a Bitcoin entry.
 pub const KIND: &str = "bitcoin";

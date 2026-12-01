@@ -156,7 +156,7 @@ pub fn parse_account_path(path: &str) -> Result<Account, ViewError> {
 /// [`bitcoin::check_phrase`]; its words are read in lowercase, separated
 /// by single spaces. The passphrase is used exactly as stored, after
 /// Unicode NFKD normalization as BIP39 requires.
-pub fn derive(phrase: &str, passphrase: &str, path: &str) -> Result<PublicView, ViewError> {
+pub fn public_view(phrase: &str, passphrase: &str, path: &str) -> Result<PublicView, ViewError> {
 	bitcoin::check_phrase(phrase).map_err(ViewError::Phrase)?;
 	let account = parse_account_path(path)?;
 	let seed = seed(phrase, passphrase);

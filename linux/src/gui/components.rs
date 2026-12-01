@@ -22,7 +22,7 @@ use iced::{
 		tooltip,
 	},
 };
-use libkeptino::bitcoin_view::{DescriptorMatch, Network, Script};
+use libkeptino::bitcoin::derive::{DescriptorMatch, Network, Script};
 use libkeptino::roaming::UvMode;
 use libkeptino::{bitcoin, generator, health};
 use zeroize::Zeroizing;

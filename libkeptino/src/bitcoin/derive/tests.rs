@@ -58,7 +58,7 @@ fn the_passphrase_is_normalized_and_otherwise_kept() {
 
 #[test]
 fn bip84_derives_its_published_account_and_addresses() {
-	let view = derive(&abandon(), "", "m/84'/0'/0'").unwrap();
+	let view = public_view(&abandon(), "", "m/84'/0'/0'").unwrap();
 	assert_eq!(view.fingerprint, "73c5da0a");
 	assert_eq!(view.path, "m/84h/0h/0h");
 	// BIP84 publishes the account key as a zpub: the same key under
@@ -93,7 +93,7 @@ fn bip84_derives_its_published_account_and_addresses() {
 
 #[test]
 fn bip86_derives_its_published_account_and_addresses() {
-	let view = derive(&abandon(), "", "m/86h/0h/0h").unwrap();
+	let view = public_view(&abandon(), "", "m/86h/0h/0h").unwrap();
 	assert_eq!(view.account.script, Script::Taproot);
 	assert_eq!(view.fingerprint, "73c5da0a");
 	assert_eq!(
@@ -116,25 +116,25 @@ fn bip86_derives_its_published_account_and_addresses() {
 
 #[test]
 fn testnet_uses_tpub_and_tb1() {
-	let segwit = derive(&abandon(), "", "m/84'/1'/0'").unwrap();
+	let segwit = public_view(&abandon(), "", "m/84'/1'/0'").unwrap();
 	assert_eq!(segwit.account.network, Network::Testnet);
 	assert!(segwit.account_key.starts_with("tpub"));
 	assert!(segwit.receive.iter().all(|a| a.starts_with("tb1q")));
-	let taproot = derive(&abandon(), "", "m/86'/1'/0'").unwrap();
+	let taproot = public_view(&abandon(), "", "m/86'/1'/0'").unwrap();
 	assert!(taproot.receive.iter().all(|a| a.starts_with("tb1p")));
 	// Coin type 1 is another branch of the same master key.
-	let main = derive(&abandon(), "", "m/84'/0'/0'").unwrap();
+	let main = public_view(&abandon(), "", "m/84'/0'/0'").unwrap();
 	assert_eq!(main.fingerprint, segwit.fingerprint);
 	assert_ne!(main.receive, segwit.receive);
 }
 
 #[test]
 fn a_passphrase_makes_another_wallet() {
-	let plain = derive(&abandon(), "", "m/84'/0'/0'").unwrap();
-	let with = derive(&abandon(), "TREZOR", "m/84'/0'/0'").unwrap();
+	let plain = public_view(&abandon(), "", "m/84'/0'/0'").unwrap();
+	let with = public_view(&abandon(), "TREZOR", "m/84'/0'/0'").unwrap();
 	assert_ne!(plain.fingerprint, with.fingerprint);
 	assert_ne!(plain.receive, with.receive);
-	let account = derive(&abandon(), "", "m/84'/0'/1'").unwrap();
+	let account = public_view(&abandon(), "", "m/84'/0'/1'").unwrap();
 	assert_eq!(account.fingerprint, plain.fingerprint);
 	assert_ne!(account.receive, plain.receive);
 }
@@ -174,18 +174,18 @@ fn only_single_key_account_paths_are_derived() {
 		);
 	}
 	assert_eq!(
-		derive(&abandon(), "", "m/44'/0'/0'"),
+		public_view(&abandon(), "", "m/44'/0'/0'"),
 		Err(ViewError::UnsupportedPath)
 	);
 	assert_eq!(
-		derive(&abandon().replace("about", "abandon"), "", "m/84'/0'/0'"),
+		public_view(&abandon().replace("about", "abandon"), "", "m/84'/0'/0'"),
 		Err(ViewError::Phrase(PhraseError::Checksum))
 	);
 }
 
 #[test]
 fn descriptors_compare_by_meaning() {
-	let view = derive(&abandon(), "", "m/84'/0'/0'").unwrap();
+	let view = public_view(&abandon(), "", "m/84'/0'/0'").unwrap();
 	let key = &view.account_key;
 	let body = |text: String| {
 		let sum = bitcoin::descriptor_checksum(&text).unwrap();
@@ -204,7 +204,7 @@ fn descriptors_compare_by_meaning() {
 			"{same}"
 		);
 	}
-	let other = derive(&abandon(), "TREZOR", "m/84'/0'/0'").unwrap();
+	let other = public_view(&abandon(), "TREZOR", "m/84'/0'/0'").unwrap();
 	assert_eq!(
 		compare_descriptor(&other.descriptor, &view),
 		DescriptorMatch::Mismatch
@@ -213,12 +213,12 @@ fn descriptors_compare_by_meaning() {
 		compare_descriptor(&format!("wpkh([deadbeef/84h/0h/0h]{key}/<0;1>/*)"), &view),
 		DescriptorMatch::Mismatch
 	);
-	let taproot = derive(&abandon(), "", "m/86'/0'/0'").unwrap();
+	let taproot = public_view(&abandon(), "", "m/86'/0'/0'").unwrap();
 	assert_eq!(
 		compare_descriptor(&taproot.descriptor, &view),
 		DescriptorMatch::OtherAccount
 	);
-	let second = derive(&abandon(), "", "m/84'/0'/1'").unwrap();
+	let second = public_view(&abandon(), "", "m/84'/0'/1'").unwrap();
 	assert_eq!(
 		compare_descriptor(&second.descriptor, &view),
 		DescriptorMatch::OtherAccount
@@ -246,7 +246,7 @@ fn descriptors_compare_by_meaning() {
 
 #[test]
 fn fingerprints_compare_in_either_case() {
-	let view = derive(&abandon(), "", "m/84'/0'/0'").unwrap();
+	let view = public_view(&abandon(), "", "m/84'/0'/0'").unwrap();
 	assert!(fingerprint_matches("73C5DA0A", &view));
 	assert!(fingerprint_matches(" 73c5da0a ", &view));
 	assert!(!fingerprint_matches("73c5da0b", &view));
@@ -269,7 +269,7 @@ fn base58check_round_trips_with_leading_zeros() {
 
 #[test]
 fn a_malformed_key_or_origin_is_unsupported_not_another_wallet() {
-	let view = derive(&abandon(), "", "m/84'/0'/0'").unwrap();
+	let view = public_view(&abandon(), "", "m/84'/0'/0'").unwrap();
 	let key = &view.account_key;
 	let with_checksum = |text: String| {
 		let sum = bitcoin::descriptor_checksum(&text).unwrap();
@@ -311,7 +311,7 @@ fn a_malformed_key_or_origin_is_unsupported_not_another_wallet() {
 		);
 	}
 	// A well-formed key for another wallet or account is still named.
-	let testnet = derive(&abandon(), "", "m/84'/1'/0'").unwrap();
+	let testnet = public_view(&abandon(), "", "m/84'/1'/0'").unwrap();
 	assert_eq!(
 		compare_descriptor(&testnet.descriptor, &view),
 		DescriptorMatch::OtherAccount

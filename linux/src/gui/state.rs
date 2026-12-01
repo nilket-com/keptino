@@ -19,7 +19,7 @@ use iced::{
 	},
 	window,
 };
-use libkeptino::bitcoin_view::{self, DescriptorMatch, PublicView, ViewError};
+use libkeptino::bitcoin::derive::{DescriptorMatch, PublicView, ViewError};
 use libkeptino::generator::{self, Classes, Kind};
 use libkeptino::{bitcoin, health};
 use std::collections::BTreeMap;
@@ -190,7 +190,7 @@ impl Inspect {
 		} else {
 			stored_path
 		};
-		let view = bitcoin_view::derive(&phrase, &passphrase, path).map_err(|err| match err {
+		let view = bitcoin::derive::public_view(&phrase, &passphrase, path).map_err(|err| match err {
 			ViewError::Phrase(problem) => format!(
 				"Inspect needs a valid recovery phrase: {}.",
 				health::BitcoinProblem::Phrase(problem)
@@ -216,14 +216,14 @@ impl Inspect {
 		let stored = entry.get_fingerprint().trim();
 		self.fingerprint = if stored.is_empty() {
 			StoredFingerprint::Empty
-		} else if bitcoin_view::fingerprint_matches(stored, &self.view) {
+		} else if bitcoin::derive::fingerprint_matches(stored, &self.view) {
 			StoredFingerprint::Match
 		} else {
 			StoredFingerprint::Differs(stored.to_owned())
 		};
 		let descriptor = entry.get_descriptor();
 		self.descriptor = (!descriptor.trim().is_empty())
-			.then(|| bitcoin_view::compare_descriptor(&descriptor, &self.view));
+			.then(|| bitcoin::derive::compare_descriptor(&descriptor, &self.view));
 		self.path_stored = !entry.get_derivation_path().trim().is_empty();
 	}
 }

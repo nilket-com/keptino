@@ -8,9 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-mod bip39_english;
 pub mod bitcoin;
-pub mod bitcoin_view;
 pub mod crypto;
 pub mod erasure;
 #[cfg(feature = "fido")]
