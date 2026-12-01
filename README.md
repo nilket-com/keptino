@@ -120,15 +120,18 @@ signing, and interoperability tests. Highlights:
 - **Lifecycle and packaging**: `FLAG_SECURE`, backup and transfer excluded,
   cleartext traffic disabled, 2-minute idle lock, lock-on-screen-off enabled by
   default, conditional clipboard clearing, and release-signed, non-debuggable
-  everyday installs targeting one explicit Android user profile.
+  everyday installs targeting one explicit Android user profile (including
+  `./android/setup.sh --apk FILE` to verify and install an already-signed
+  release APK without Gradle, NDK, or a private key).
 
 ## Security keys (FIDO2)
 
 A FIDO2 security key with the `hmac-secret` extension (such as a YubiKey 5) can
 protect a vault alongside the master password and pepper:
 
-- Open the vault, choose **Keys**, and select **Protect with a security key**.
-  The vault rekeys so every device then requires an enrolled key to unlock it.
+- Open the vault, choose **Password and keys** (Linux) or **Keys** (Android),
+  and select **Protect with a security key**. The vault rekeys so every device
+  then requires an enrolled key to unlock it.
 - Up to four keys can be enrolled. Keep a backup key enrolled: a locked vault
   whose enrolled keys are all lost cannot be opened.
 - Removing a key rekeys under a fresh roaming secret and asks for a touch from
@@ -140,26 +143,55 @@ protect a vault alongside the master password and pepper:
 
 ## Bitcoin wallet backups
 
-Keptino can store and validate offline Bitcoin wallet backups without becoming
-a hot wallet (no recovery phrase generation, no key derivation, no transaction
-signing, and no blockchain network queries):
+Keptino can store, validate, generate, and inspect offline single-key Bitcoin
+wallet backups without becoming a hot wallet (no transaction signing and no
+blockchain network queries):
 
 - **Stored fields**: `recovery phrase` (12, 15, 18, 21, or 24 English BIP39
   words), optional `BIP39 passphrase` (with explicit co-storage confirmation),
   output `Descriptor` (sealed in memory like other secrets), `Fingerprint`
   (8 hex digits), `Derivation path`, `Tags`, and `Wallet notes`.
+- **Opt-in recovery phrase generation**: creates 12- or 24-word English BIP39
+  phrases from OS randomness (`getrandom`, failing closed on RNG error) and
+  the wiped single-block SHA-256 checksum in `libkeptino/src/bitcoin/mod.rs`.
+  Both heads display a caveat that this device made the phrase (generate on a
+  hardware wallet if you want it to originate there). On an entry that already
+  holds a `recovery phrase`, `Descriptor`, or `Fingerprint`, **Generate**
+  starts a fresh Bitcoin entry without touching the stored backup (refusing if
+  unset edits are pending).
+- **Public-only Inspect (BIP84 & BIP86)**: derives the public view of an
+  on-screen single-key account (`m/84'/coin'/account'` native SegWit or
+  `m/86'/coin'/account'` Taproot, mainnet coin `0` or testnet coin `1`;
+  assuming `m/84'/0'/0'` when no path is stored and stating so) from the
+  `recovery phrase` and the `BIP39 passphrase` as stored (NFKD-normalized for
+  the derivation only) using pure-Rust `k256` (`arithmetic` only, no signing)
+  in `libkeptino/src/bitcoin/derive/mod.rs`. Shows source, account, path, the
+  first three receive addresses (in 4-character blocks for comparing with your
+  hardware wallet's own screen), master fingerprint comparison, and expandable
+  **Details** (account `xpub`/`tpub` with `zpub`/`vpub` prefix hint, semantic
+  BIP380 descriptor comparison, compressed master public key). **Fill** writes
+  only into empty draft fields (`Fingerprint`, `Derivation path`,
+  `Descriptor`) and stores nothing until **Set entry**. Derived seeds, private
+  scalars, and private chain codes stay inside `libkeptino` in wiping buffers
+  and **Inspect** itself returns only public values to the UI and Android JNI
+  (revealing or editing a `recovery phrase` or `BIP39 passphrase`, including
+  immediately after **Generate**, still passes those bytes through the editor
+  or Android JNI `Core.getField`/`Core.setField`, without hardware-wallet
+  isolation).
 - **Offline validation**: checks BIP39 English words and SHA-256 checksum
-  (wiping intermediate buffers in `libkeptino/src/bitcoin.rs`), BIP380
+  (wiping intermediate buffers in `libkeptino/src/bitcoin/mod.rs`), BIP380
   descriptor checksums, warnings for recognized private-key patterns (`xprv`,
   `tprv`, WIF) inside descriptors, and fingerprint/path shape. A secret's check
   appears only once that secret is revealed, issues are summarized in the
   offline **Health** report without any secret text, and a passing checksum or
   shape check cannot establish wallet ownership or recoverability.
-- **No clipboard export & word picker**: neither head offers clipboard copy
-  for a `recovery phrase`, `BIP39 passphrase`, or `Descriptor` (Linux wraps
-  those three fields to block `Ctrl+C`/`Ctrl+X`; Android renders revealed
-  phrases in a non-selectable `TextView`). Both heads offer a BIP39 English
-  word picker with a `randomized keypad`.
+- **Clipboard policy & word picker**: receive addresses in **Inspect** can be
+  copied through Keptino's timed clipboard wipe; neither head offers clipboard
+  copy for a `recovery phrase`, `BIP39 passphrase`, `Descriptor`, or account
+  `xpub`/`tpub` (Linux wraps `recovery phrase`, `BIP39 passphrase`, and
+  `Descriptor` to block `Ctrl+C`/`Ctrl+X`; Android renders revealed phrases in
+  a non-selectable `TextView`). Both heads offer a BIP39 English word picker
+  with a `randomized keypad`.
 - **Cross-kind protection**: saving a new or renamed entry refuses to
   overwrite an existing entry of the other kind; an opened entry can be
   converted explicitly between login and Bitcoin backup.
@@ -269,7 +301,7 @@ provisioning (`--debug --r2`).
 - **Security review and honest assessment**:
   [doc/security-review-vs-keepassxc-2026-11-26.md](doc/security-review-vs-keepassxc-2026-11-26.md)
   compares Keptino against KeePassXC on both design and assurance, with an
-  explicit self-assessment caveat and status through ADR 0034.
+  explicit self-assessment caveat and status through ADR 0072.
 - **Supply-chain controls**: `Cargo.lock` pins dependencies under a seven-day
   cooldown (`.cargo/config.toml`, Cargo 1.100+). `cargo audit` checks
   advisories against accepted entries in `.cargo/audit.toml`.
@@ -300,7 +332,10 @@ secret leaves the process.
 - **Host-level compromise**: an attacker controlling the running process or
   holding root on the host (for example, `bpftrace` uprobes or
   `wayland-data-control` observers) can read secrets as they are used.
-- **Input**: no virtual keyboard input.
+- **Input**: typing secrets exposes them to the OS input stack; the opt-in
+  `randomized keypad` avoids the physical keyboard and Android `system
+  keyboard` during entry, though host-level pointer or screen capture remains
+  out of scope.
 - **Assurance**: no independent third-party audit has reviewed Keptino yet.
 
 ## Upgrading from DigiSafe

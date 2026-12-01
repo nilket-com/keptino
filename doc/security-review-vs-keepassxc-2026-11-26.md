@@ -252,3 +252,19 @@ Superseding the `Still open` list above with what shipped on `main` across ADRs 
 1. **Independent third-party security review** of the vault format, key composition, and parsers (still the single largest assurance gap versus KeePassXC; auditor entry point in `doc/audit-guide.md`).
 2. **Physical Android hardware FIDO2 verification** (live USB-C HID and NFC `IsoDep` key enrollment on a physical phone, scheduled ahead of `v0.4.0`).
 3. **Optional vault-worker split on Linux** if a strict seccomp allowlist (beyond ADR 0028's deny filter) is ever desired.
+
+## Security and feature update, 2026-12-01 (post-ADR 0072)
+
+Superseding the `Still open` list above with what shipped on `main` across ADRs 0065 through 0072 (`dfdbd19`):
+
+| Item | State |
+| --- | --- |
+| Signed `v0.4.0` release and prebuilt Android APK installer (ADR 0065, ADR 0066) | Published `v0.4.0` (`1e64d59`): reproducible Linux `.deb` + TPM-signed `SHA256SUMS.sig` and separately signed, builder-path-scanned Android APK. Added `android/setup.sh --apk FILE` (`android/install-release.py`) to verify a copy inside a mode-0700 temporary directory against the configured `release.sha256` signer certificate pin or the publisher certificate pin, check manifest/lineage/no-downgrade/no-unrelated-signer, and compare the installed `base.apk` byte for byte without Gradle, NDK, or a private key. |
+| `digest 0.11` consolidation (ADR 0068) | Moved `libkeptino` to `sha2 0.11`, `hmac 0.13`, and `hkdf 0.13`, dropping duplicate `hmac 0.12` and `hkdf 0.12` crates (ADR 0069 then enabled `features = ["zeroize"]` on `sha2`, `hmac`, and `ripemd`). |
+| Opt-in BIP39 generation and public-only Bitcoin key hierarchy (ADR 0067, ADR 0069–0072) | Gathered Bitcoin modules under `libkeptino/src/bitcoin/` (`mod.rs`, `derive/mod.rs`, `wordlist.rs`, `#![forbid(unsafe_code)]`). Added fail-closed `getrandom` 12/24-word BIP39 generation with single-allocation `Zeroizing<String>` and occupied-entry guards (never silently overwriting an existing phrase, descriptor, or fingerprint). Added pure-Rust `k256` (`arithmetic`-only, no signing) BIP84/BIP86 single-key derivation whose **Inspect** result returns public values only to Linux UI and Android JNI (`BitcoinInspection`), dropping private parent scalars/chain codes level by level, validating Base58Check + curve-point decompression in `compare_descriptor`, allowing fill-only-empty draft updates and receive-address-only timed clipboard copy. Android dismisses Inspect and Details on `Activity.onStop` and lock; Linux drops Inspect on Back/Escape, switching entries, New, or lock (switching to another desktop window does not dismiss it). |
+
+### Still open (as of ADR 0072)
+
+1. **Independent third-party security review** of the vault format, key composition, and parsers (still the single largest assurance gap versus KeePassXC; auditor entry point in `doc/audit-guide.md`).
+2. **Physical Android hardware FIDO2 verification** (live USB-C HID and NFC `IsoDep` key enrollment on a physical phone, pending arrival of test YubiKeys; any fixes ship in `v0.4.1` or `v0.5.0`).
+3. **Optional vault-worker split on Linux** if a strict seccomp allowlist (beyond ADR 0028's deny filter) is ever desired.
