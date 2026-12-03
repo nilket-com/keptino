@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Keptino's signed decision and implementation history."""
+"""Check Keptino's signed history: decision pairs and the patches between them."""
 import argparse
 import json
 import re
@@ -11,6 +11,9 @@ from pathlib import Path
 ANCHOR = "7c05561aa2162bef2b55f09f69416f8e391bfb88"
 IDENTITY = ("Joel Bondurant", "em@joelbondurant.com")
 ADR = re.compile(r"(plan|impl): adr ([0-9]{4}) ([a-z0-9][\x20-\x7e]*)")
+# Unnumbered commits between pairs (ADR 0086). They never name a decision.
+PATCH = re.compile(r"(fix|refactor|test|docs): ([a-z0-9][\x20-\x7e]*)")
+DECISION = re.compile(r"\badr[ _-]?[0-9]+\b", re.I)
 LABELS = re.compile(r"\b(?:cut [a-z][0-9]*|e[0-9]+(?:[._-][0-9]+)*|(?:crypto|pd|f-own|f-ctr)[-_][0-9]+)\b", re.I)
 
 
@@ -33,24 +36,44 @@ def resolve(repo, ref):
 
 
 def subject_error(subject):
-    if not ADR.fullmatch(subject):
-        return "expected plan: adr NNNN summary or impl: adr NNNN summary"
+    if not ADR.fullmatch(subject) and not PATCH.fullmatch(subject):
+        return "expected plan|impl: adr NNNN summary or fix|refactor|test|docs: summary"
+    patch = PATCH.fullmatch(subject)
+    if patch and (DECISION.search(patch.group(2)) or re.match(r"adr\b", patch.group(2))):
+        return "only a plan or its implementation names a decision"
     if "(" in subject or ")" in subject or LABELS.search(subject):
         return "parentheses and delivery or incident labels are forbidden"
     return None
 
 
+def is_patch(subject):
+    return PATCH.fullmatch(subject) is not None
+
+
+def patch_error(kind, number):
+    """Why a patch cannot come where the next numbered commit is kind and number."""
+    if kind == "impl":
+        return f"expected impl: adr {number}; a patch cannot come between a plan and its implementation"
+    if number == "0001":
+        return "expected plan: adr 0001; a patch needs a completed pair before it"
+    return None
+
+
 def expected_subject(repo, parent, anchor=ANCHOR):
-    if parent == anchor:
-        return "plan", "0001"
-    subject = git(repo, "show", "-s", "--format=%s", parent).rstrip("\n")
-    match = ADR.fullmatch(subject)
-    if not match:
-        raise HistoryError("parent has no numbered plan or implementation")
-    kind, number, _ = match.groups()
-    if kind == "plan":
-        return "impl", number
-    return "plan", f"{int(number) + 1:04d}"
+    """The next numbered commit after parent; see patch_error for whether a patch may come first."""
+    parent = resolve(repo, parent)
+    while parent != anchor:
+        subject = git(repo, "show", "-s", "--format=%s", parent).rstrip("\n")
+        match = ADR.fullmatch(subject)
+        if match:
+            kind, number, _ = match.groups()
+            if kind == "plan":
+                return "impl", number
+            return "plan", f"{int(number) + 1:04d}"
+        if not is_patch(subject):
+            raise HistoryError("parent is neither a numbered commit nor a patch")
+        parent = git(repo, "rev-parse", "--verify", parent + "^").strip()
+    return "plan", "0001"
 
 
 def check_changes(repo, commit, kind, number):
@@ -69,12 +92,13 @@ def check_changes(repo, commit, kind, number):
         if not lines or not any(line.strip() for line in lines) or len(lines) > 400:
             return "decision must contain text and fit within 400 lines"
     else:
+        what = "implementation" if kind == "impl" else "patch"
         if not changes:
-            return "implementation must change the tree"
+            return what + " must change the tree"
         if any(path == "plans/adr" or path.startswith("plans/adr/") for _, path in changes):
             return "numbered decision files change only in their own plan commit"
         if all(path.endswith("_evidence.md") for _, path in changes):
-            return "a standalone evidence summary cannot implement a decision"
+            return "a standalone evidence summary cannot be a " + what
     return None
 
 
@@ -87,9 +111,8 @@ def evaluate(repo, candidate, anchor=ANCHOR):
     commits = git(repo, "rev-list", "--reverse", "--first-parent", anchor + ".." + head).splitlines()
     errors = []
     parent = anchor
-    for index, commit in enumerate(commits):
-        kind = "plan" if index % 2 == 0 else "impl"
-        number = f"{index // 2 + 1:04d}"
+    kind, number, pairs, patches = "plan", 1, 0, 0
+    for commit in commits:
         # %G? is Git's verification result, including the local trust settings.
         info = git(repo, "show", "-s", "--format=%P%x00%an%x00%ae%x00%cn%x00%ce%x00%G?%x00%B", commit)
         parents, author, email, committer, committer_email, signature, message = info.split("\0", 6)
@@ -106,17 +129,32 @@ def evaluate(repo, candidate, anchor=ANCHOR):
         error = subject_error(subject)
         if error:
             problems.append(error)
-        if not subject.startswith(f"{kind}: adr {number} "):
-            problems.append(f"expected {kind}: adr {number}")
-        if parents == parent:
-            change_error = check_changes(repo, commit, kind, number)
-            if change_error:
-                problems.append(change_error)
+        expected = f"{kind}: adr {number:04d}"
+        if is_patch(subject):
+            patches += 1
+            refused = patch_error(kind, f"{number:04d}")
+            if refused:
+                problems.append(refused)
+            elif parents == parent:
+                change_error = check_changes(repo, commit, "patch", None)
+                if change_error:
+                    problems.append(change_error)
+        else:
+            if not subject.startswith(expected + " "):
+                problems.append("expected " + expected)
+            if parents == parent:
+                change_error = check_changes(repo, commit, kind, f"{number:04d}")
+                if change_error:
+                    problems.append(change_error)
+            if kind == "plan":
+                kind = "impl"
+            else:
+                kind, number, pairs = "plan", number + 1, pairs + 1
         errors.extend(f"{commit[:12]}: {problem}" for problem in problems)
         parent = commit
-    if not commits or len(commits) % 2:
+    if not pairs or kind == "impl":
         errors.append("publish complete plan and implementation pairs together")
-    return {"base": anchor, "candidate": head, "pairs": len(commits) // 2,
+    return {"base": anchor, "candidate": head, "pairs": pairs, "patches": patches,
             "verdict": "FAIL" if errors else "PASS", "errors": errors}
 
 

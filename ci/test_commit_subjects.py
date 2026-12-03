@@ -67,11 +67,18 @@ class CadenceTests(unittest.TestCase):
         self.impl("0002")
         self.assertEqual(self.errors(), "")
 
+    def patch(self, subject, path="patched"):
+        self.write(path, subject)
+        self.commit(subject)
+
     def test_parent_subject_for_commit_hook(self):
         self.assertEqual(lint.expected_subject(self.repo, self.base, self.base), ("plan", "0001"))
         self.plan()
         self.assertEqual(lint.expected_subject(self.repo, "HEAD", self.base), ("impl", "0001"))
         self.impl()
+        self.assertEqual(lint.expected_subject(self.repo, "HEAD", self.base), ("plan", "0002"))
+        self.patch("fix: repair a step")
+        self.patch("test: cover the repair", "tested")
         self.assertEqual(lint.expected_subject(self.repo, "HEAD", self.base), ("plan", "0002"))
 
     def test_original_drift_fails_even_after_publication(self):
@@ -82,14 +89,66 @@ class CadenceTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
         self.assertIn("expected impl: adr 0002", self.errors())
 
-    def test_second_implementation_or_interleaved_patch_fails(self):
+    def test_second_implementation_fails(self):
         self.plan()
         self.impl()
-        for subject in ("impl: adr 0001 another step", "fix: tidy the tree", "docs: note progress"):
+        self.write("feature", "again")
+        self.commit("impl: adr 0001 another step")
+        self.assertIn("expected plan: adr 0002", self.errors())
+
+    def test_patches_between_pairs_pass(self):
+        self.plan()
+        self.impl()
+        for index, subject in enumerate(("fix: repair a step", "refactor: share a helper",
+                                         "test: cover the repair", "docs: explain the repair")):
+            self.patch(subject, f"patched{index}")
+        self.plan("0002")
+        self.impl("0002")
+        self.patch("fix: repair the second step")
+        self.assertEqual(self.errors(), "")
+        self.assertEqual(lint.evaluate(self.repo, "HEAD", self.base)["patches"], 5)
+
+    def test_patch_inside_a_pair_fails(self):
+        self.plan()
+        self.patch("fix: slip between")
+        self.impl()
+        self.assertIn("cannot come between a plan and its implementation", self.errors())
+
+    def test_patch_cannot_open_history_even_when_a_pair_follows(self):
+        self.patch("fix: before any decision")
+        self.assertIn("publish complete", self.errors())
+        self.plan()
+        self.impl()
+        self.assertIn("needs a completed pair before it", self.errors())
+        self.git("reset", "--hard", self.base)
+        self.assertEqual(lint.expected_subject(self.repo, "HEAD", self.base), ("plan", "0001"))
+        self.assertTrue(lint.patch_error("plan", "0001"))
+        self.assertTrue(lint.patch_error("impl", "0002"))
+        self.assertIsNone(lint.patch_error("plan", "0002"))
+
+    def test_patch_cannot_touch_decisions(self):
+        self.plan()
+        self.impl()
+        self.write("plans/adr/0001_fixture.md", "amended\n")
+        self.commit("docs: amend the decision")
+        self.assertIn("only in their own plan", self.errors())
+        self.git("reset", "--hard", "HEAD^")
+        self.commit("fix: change nothing")
+        self.assertIn("patch must change the tree", self.errors())
+        self.git("reset", "--hard", "HEAD^")
+        self.write("run_evidence.md", "measured\n")
+        self.commit("docs: record a run")
+        self.assertIn("evidence summary cannot be a patch", self.errors())
+        self.git("reset", "--hard", "HEAD^")
+        for subject in ("docs: adr 0001 note", "fix: adr 0002 early", "chore: tidy",
+                        "fix: Uppercase", "fix(scope): tidy", "fix: e2 cut c",
+                        "docs: explain adr 0085 migration", "fix: follow ADR 85",
+                        "test: cover adr-0085", "refactor: move adr0085 code"):
             with self.subTest(subject=subject):
-                self.commit(subject)
-                self.assertIn("expected plan: adr 0002", self.errors())
-                self.git("reset", "--hard", "HEAD^")
+                self.assertTrue(lint.subject_error(subject))
+        for subject in ("docs: explain the adr process", "fix: read the address", "test: cover ladr 2"):
+            with self.subTest(subject=subject):
+                self.assertIsNone(lint.subject_error(subject))
 
     def test_plan_must_be_next_and_implementation_must_be_nonempty(self):
         self.plan("0002")
@@ -133,7 +192,7 @@ class CadenceTests(unittest.TestCase):
         errors = self.errors()
         for problem in ("signature", "identity", "no body"):
             self.assertIn(problem, errors)
-        for subject in ("docs: adr 0001 note", "plan: adr 0001 Uppercase",
+        for subject in ("plan: adr 0001 Uppercase",
                         "impl: adr 0001 add (scope)", "impl: adr 0001 complete Cut C"):
             self.assertTrue(lint.subject_error(subject))
 

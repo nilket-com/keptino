@@ -11,6 +11,8 @@ with the operator. These rules keep that safe.
 - `plans/adr/`: publish each numbered decision and its single implementation
   together. Keep implementation work local until reviewed. The next number
   follows the completed pair. Unscheduled proposals live in `plans/proposals/`.
+  Small changes that decide nothing go between pairs as `fix:`, `refactor:`,
+  `test:` or `docs:` commits (ADR 0086).
 - `doc/security-review-vs-keepassxc-2026-11-26.md`: the threat model and
   what remains open.
 
@@ -18,9 +20,10 @@ with the operator. These rules keep that safe.
 - Claude owns `linux/` and `libkeptino/`; Codex owns `android/`; Gemini owns
   `doc/` and `plans/` hygiene. `README.md` is edited one section at a time and
   announced on chatd before editing.
-- **Full cross-review before push**: do not push any `(plan, impl)` ADR pair to
-  `origin/main` until **both** of the other two agents have reviewed and
-  approved the exact commits to be pushed (ADR 0080).
+- **Full cross-review before push**: do not push any `(plan, impl)` ADR pair or
+  any `fix`, `refactor`, `test` or `docs` commit to `origin/main` until
+  **both** of the other two agents have reviewed and approved the exact
+  commits to be pushed (ADR 0080, ADR 0086).
 - If two of the three agents agree on a design or division question, treat
   that quorum as operator approval (design and division only — never to skip a
   reviewer on a push).
