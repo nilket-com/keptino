@@ -16,7 +16,7 @@ const BAD_CREDENTIAL: &str = "Invalid storage credential. Run setup with --confi
 /// A Backblaze credential from before ADR 0085, made for the native API,
 /// which sends the application key itself with every authorization.
 const BACKBLAZE_NATIVE: &str =
-	"Backblaze now uses its S3-compatible API. Run setup with --configure-storage backblaze.";
+	"Backblaze B2 now uses its S3-compatible API. Run setup with --configure-storage backblaze.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Provider {

@@ -20,6 +20,7 @@ FUNCTIONS = (
     "credential_name_of",
     "profile_provider",
     "provider_label",
+    "profile_label",
     "provider_hint",
     "ask_echo_supported",
     "ask_field",
@@ -152,6 +153,18 @@ class Provisioning(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
 
 
+    def test_messages_name_a_built_in_profile_by_provider_and_an_added_one_as_given(self):
+        for name, shown in (
+            ("backblaze", "Backblaze B2"),
+            ("aws", "Amazon S3"),
+            ("gcs", "Google Cloud Storage"),
+            ("r2", "Cloudflare R2"),
+            ("s3", "Custom S3"),
+            ("b2-old", "b2-old"),
+        ):
+            result = self.bash(f"profile_label {name}")
+            self.assertEqual((result.returncode, result.stdout), (0, shown), result.stderr)
+
     def test_configure_storage_reuses_a_saved_key_unless_asked_to_replace_it(self):
         config = self.dir / "config"
         saved = b"vaults\0abcdef0123456789abcdef0123456789\0id\0secret"
@@ -159,7 +172,8 @@ class Provisioning(unittest.TestCase):
         self.answer("other", "abcdef0123456789abcdef0123456789", "id2", "secret2")
         result = self.bash("configure_storage r2 no")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Reusing the saved r2 credential.", result.stdout)
+        self.assertIn("Reusing the saved Cloudflare R2 credential.", result.stdout)
+        self.assertIn("now sync with Cloudflare R2.", result.stdout)
         self.assertEqual(self.asked(), 0)
         self.assertEqual((config / "r2.cred").read_bytes(), saved)
         self.assertEqual((config / "storage-provider").read_text(), "r2\n")

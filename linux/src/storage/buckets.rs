@@ -1099,7 +1099,7 @@ pub(super) mod tests {
 		assert!(report.problems.is_empty() && report.settled);
 		assert_eq!(
 			report.message(None),
-			"Saved. Synced to Backblaze and b2-old."
+			"Saved. Synced to Backblaze B2 and b2-old."
 		);
 		for name in ["backblaze", "b2-old"] {
 			assert_eq!(holds(&buckets[name]).as_deref(), Some(&first[..]));

@@ -21,10 +21,11 @@ pub fn is_built_in(name: &str) -> bool {
 	BUILT_IN.contains(&name)
 }
 
-/// What the screens call a provider, the names Android shows too.
+/// What the screens call a provider, company and product, the names
+/// Android and setup.sh show too.
 pub fn provider_label(provider: &str) -> Option<&'static str> {
 	match provider {
-		"backblaze" => Some("Backblaze"),
+		"backblaze" => Some("Backblaze B2"),
 		"aws" => Some("Amazon S3"),
 		"gcs" => Some("Google Cloud Storage"),
 		"r2" => Some("Cloudflare R2"),
@@ -355,7 +356,7 @@ mod tests {
 	#[test]
 	fn the_screens_name_a_built_in_profile_for_its_provider_and_an_added_one_as_given() {
 		assert!(BUILT_IN.iter().all(|name| provider_label(name).is_some()));
-		assert_eq!(shown("backblaze"), "Backblaze");
+		assert_eq!(shown("backblaze"), "Backblaze B2");
 		assert_eq!(shown("r2"), "Cloudflare R2");
 		assert_eq!(shown("aws"), "Amazon S3");
 		assert_eq!(shown("gcs"), "Google Cloud Storage");
