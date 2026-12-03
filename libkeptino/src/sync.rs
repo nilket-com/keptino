@@ -129,6 +129,10 @@ pub enum State {
 	Conflict,
 	/// Holds another vault under this name: a different salt. Never written.
 	OtherVault,
+	/// Held a copy this device verified there and now holds no object for
+	/// this vault. Nothing is written to it until the operator chooses to
+	/// upload this device's copy (ADR 0091).
+	Missing,
 }
 
 /// What to do at unlock.
@@ -179,6 +183,8 @@ enum Class {
 	Pending,
 	Conflict,
 	OtherVault,
+	/// Held a copy verified here and now holds nothing.
+	Missing,
 	/// Holds a copy from before a pending password change: its predecessor,
 	/// or the copy this device last verified there.
 	Predecessor,
@@ -208,7 +214,7 @@ fn classify(local: Option<Summary>, history: History, bucket: &Bucket) -> Class 
 		Found::Unreachable => return Class::Pending,
 		Found::Absent => {
 			return match bucket.verified {
-				Verified::Object(_) => Class::Conflict,
+				Verified::Object(_) => Class::Missing,
 				_ => Class::Unchanged(None),
 			};
 		}
@@ -431,6 +437,7 @@ fn standing(class: &Class, local: Option<Digest>) -> State {
 		Class::Pending => State::Pending,
 		Class::Conflict | Class::Changed { .. } | Class::Legacy(_) => State::Conflict,
 		Class::OtherVault => State::OtherVault,
+		Class::Missing => State::Missing,
 		Class::Predecessor | Class::LegacyBehind | Class::Unchanged(None) => State::Behind,
 		Class::Unchanged(Some(copy)) => {
 			if Some(copy.digest) == local {
@@ -454,6 +461,7 @@ pub fn before_upload(verified: Verified, found: &Found, predecessor: Option<Dige
 		(Verified::Object(seen), Found::Object(copy)) if seen == copy.digest => {
 			Write::IfMatches(copy.digest)
 		}
+		(Verified::Object(_), Found::Absent) => Write::Hold(State::Missing),
 		(Verified::Absent | Verified::Never, Found::Absent) => Write::IfAbsent,
 		_ => Write::Hold(State::Conflict),
 	}
@@ -742,11 +750,30 @@ mod tests {
 	}
 
 	#[test]
-	fn a_vanished_object_is_a_conflict() {
+	fn a_vanished_copy_is_missing_and_the_local_copy_opens() {
 		let base = copy(3, 1, 0);
 		let d = decide(Some(base), floor(3), &[bucket(seen(base), Found::Absent)]);
 		assert_eq!(d.choice, Choice::Open(vec![Origin::Local]));
-		assert_eq!(d.states, vec![State::Conflict]);
+		assert_eq!(d.states, vec![State::Missing]);
+		// The line verified before stays, so no save uploads by itself.
+		assert_eq!(d.records, vec![None]);
+	}
+
+	#[test]
+	fn a_vanished_copy_stays_missing_beside_a_fork() {
+		let base = copy(3, 1, 0);
+		let ours = copy(4, 1, 1);
+		let theirs = copy(4, 1, 2);
+		let d = decide(
+			Some(ours),
+			floor(3),
+			&[
+				bucket(seen(base), has(theirs)),
+				bucket(seen(base), Found::Absent),
+			],
+		);
+		assert!(matches!(d.choice, Choice::Fork(_)));
+		assert_eq!(d.states, vec![State::Conflict, State::Missing]);
 	}
 
 	#[test]
@@ -943,12 +970,7 @@ mod tests {
 		let cases = [
 			(seen(base), has(base), None, Write::IfMatches(base.digest)),
 			(seen(base), has(other), None, Write::Hold(State::Conflict)),
-			(
-				seen(base),
-				Found::Absent,
-				None,
-				Write::Hold(State::Conflict),
-			),
+			(seen(base), Found::Absent, None, Write::Hold(State::Missing)),
 			(
 				seen(base),
 				Found::Unreachable,

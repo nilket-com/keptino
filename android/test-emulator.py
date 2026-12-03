@@ -193,6 +193,28 @@ with session as serial:
               common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
               instrument('signed-storage', 'com.keptino.app.R2Test', {})
               instrument('bucket-switches', 'com.keptino.app.BucketSyncTest', {})
+              recovery_name = 'recover-' + Path(directory).name
+              recovery_key = recovery_name + '.keptino'
+              def recovery(phase):
+                  instrument('missing-' + phase, 'com.keptino.app.VaultIntegrationTest#recoverMissingBucket',
+                             dict(common, dbName=recovery_name, recoveryPhase=phase, **bucket.args()))
+              recovery('seed')
+              original = bucket.request('GET', recovery_key)
+              bucket.request('DELETE', recovery_key)
+              recovery('missing')
+              bucket.request('DELETE')
+              try:
+                  recovery('unavailable')
+              finally:
+                  bucket.request('PUT', body=b'')
+              bucket.request('PUT', recovery_key, original)
+              recovery('reappeared')
+              bucket.request('DELETE', recovery_key)
+              if device_pin:
+                  instrument('missing-panel', 'com.keptino.app.VaultUiTest#uploadDeviceCopyFromStorage',
+                             dict(common, dbName=recovery_name, **bucket.args()))
+              else:
+                  recovery('recover')
               if device_pin:
                   instrument('bucket-drafts', 'com.keptino.app.BucketDraftTest', {})
               with tempfile.TemporaryDirectory(prefix='keptino-r2-') as r2dir, fixture(
@@ -231,7 +253,8 @@ with session as serial:
               bucket.request('PUT', 'vaultdebug.keptino', base64.b64encode(original))
               instrument('native-debug-and-b2', native_tests, dict(common, fixture='linux-debug.keptino',
                          dbName='vaultdebug', memoryKib=4096, **bucket.args(),
-                         notClass=native_tests + '#signingUpdateKeepsVaultAndSettings,' + native_tests + '#twoBucketEdit'))
+                         notClass=','.join(native_tests + '#' + method for method in
+                                 ('signingUpdateKeepsVaultAndSettings', 'twoBucketEdit', 'recoverMissingBucket'))))
               collect('android-roundtrip.keptino', 'android-debug-roundtrip.keptino')
               edited = base64.b64decode(bucket.request('GET', 'vaultdebug.keptino'), validate=True)
               if edited == original or edited != (report / 'android-debug-roundtrip.keptino').read_bytes():

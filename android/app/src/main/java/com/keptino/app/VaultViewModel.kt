@@ -183,6 +183,17 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         withContext(Dispatchers.IO) { sync.replace(profile, local, expected) { started == generation } }
         if (started == generation) showBuckets(sync)
     }
+    internal fun recoverBucket(profile: BucketProfile) = task { started ->
+        check(unlocked && !dirty && !editing) { "Save or discard edits before uploading." }
+        val sync = checkNotNull(buckets)
+        val bytes = checkNotNull(heldFile)
+        withContext(Dispatchers.IO) { sync.recover(profile, bytes) { started == generation } }
+        if (started == generation) {
+            showBuckets(sync)
+            val row = bucketRows.first { it.profile == profile }
+            status = "${profile.displayName} · ${row.message}"
+        }
+    }
     internal fun retryBuckets() = task { started ->
         check(unlocked && !dirty && !editing) { "Save or discard edits before retrying." }
         val group = checkNotNull(buckets)

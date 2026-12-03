@@ -26,6 +26,39 @@ class VaultUiTest {
     }
     private fun shown(text: String) = compose.onAllNodesWithText(text, substring = false).fetchSemanticsNodes().isNotEmpty()
 
+    @Test fun uploadDeviceCopyFromStorage() {
+        val credential = DeviceCredential.fromArguments()
+        val name = requireNotNull(args.getString("dbName"))
+        val settings = S3Fixture.settings(pepper())
+        val storage = VaultStorage(context)
+        val local = requireNotNull(storage.read(name))
+        LegacySettings.write(context, settings.copy(selections = mapOf(name to setOf(settings.default!!.name))))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.waitUntil(30_000) {
+                    compose.onAllNodesWithText("Vault name").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNodeWithText("Vault name").performTextReplacement(name)
+                compose.onNodeWithText("Master password").performTextReplacement(args.getString("password")!!)
+                androidx.test.espresso.Espresso.closeSoftKeyboard()
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                credential.enterPin()
+                compose.waitUntil(60_000) { shown("Find by name or tag") }
+                compose.onNodeWithContentDescription("Vault actions").performClick()
+                compose.onNodeWithText("Storage").performClick()
+                val upload = "Upload this device's copy"
+                compose.onNodeWithText("No copy of this vault now.", substring = true).assertExists()
+                compose.onNodeWithText(upload).performScrollTo().assertIsEnabled().performClick()
+                compose.waitUntil(30_000) { shown("Synced · revision ${BucketStamp.of(local).revision}") }
+                compose.onNodeWithText(upload).assertDoesNotExist()
+                org.junit.Assert.assertArrayEquals(local, S3Remote(settings).fetch(name).bytes)
+            }
+        } finally {
+            LegacySettings.clear(context)
+            settings.pepper.fill(0)
+        }
+    }
+
     @Test fun changeStrengthAuthenticatesAndSaves() {
         val credential = DeviceCredential.fromArguments()
         val name = "strength-" + java.util.UUID.randomUUID()

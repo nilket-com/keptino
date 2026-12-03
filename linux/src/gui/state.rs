@@ -2047,6 +2047,18 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				Message::StorageSwitched,
 			);
 		}
+		Message::StorageRecover(profile) => {
+			let Some(screen) = storage.as_mut() else {
+				return Task::none();
+			};
+			if screen.busy {
+				return Task::none();
+			}
+			screen.busy = true;
+			screen.confirm_replace = None;
+			*status = format!("Checking {} again...", profiles::shown(&profile));
+			return Task::perform(vault.recover_bucket(profile), Message::StorageSwitched);
+		}
 		Message::StorageSwitched(result) => {
 			if let Some(screen) = storage.as_mut() {
 				screen.busy = false;
@@ -2936,6 +2948,63 @@ mod tests {
 				other_vault: true,
 			}]
 		);
+		let _ = view(&app);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_bucket_that_lost_its_copy_offers_an_upload_and_nothing_else() {
+		let dir = std::env::temp_dir().join(format!("keptino-missing-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("backblaze.cred"), b"x").unwrap();
+		profiles::write_switches(&dir, "example", &["backblaze".into()]).unwrap();
+		let vault = OpenedVault::for_test_storage(
+			crate::storage::test_database(),
+			&dir,
+			vec![("backblaze", Status::Missing(Some(13)), None)],
+		);
+		let mut app = new();
+		let _ = update(&mut app, Message::UnlockResult(Ok(vault)));
+		let _ = update(&mut app, Message::ShowStorage);
+		let rows = editor(&app).storage.as_ref().unwrap().rows.clone();
+		assert_eq!(rows.len(), 1);
+		assert!(!rows[0].replaceable);
+		assert_eq!(
+			components::storage_line(&rows[0].status),
+			"No copy of this vault now. Revision 13 was synced here."
+		);
+		assert_eq!(
+			components::storage_line(&Status::Missing(None)),
+			"No copy of this vault now. One was synced here."
+		);
+		assert_eq!(
+			components::storage_line(&Status::Conflict(None)),
+			"Holds an object that is not a vault, not the copy last synced here."
+		);
+		let _ = view(&app);
+
+		// Replace is not offered, and asking for it does nothing.
+		let _ = update(&mut app, Message::StorageReplace("backblaze".into()));
+		assert!(
+			editor(&app)
+				.storage
+				.as_ref()
+				.unwrap()
+				.confirm_replace
+				.is_none()
+		);
+		// The upload checks the bucket again in the background.
+		let _ = update(&mut app, Message::StorageRecover("backblaze".into()));
+		assert!(editor(&app).storage.as_ref().unwrap().busy);
+		assert_eq!(editor(&app).status, "Checking Backblaze B2 again...");
+		let _ = update(&mut app, Message::StorageRecover("backblaze".into()));
+		let _ = update(
+			&mut app,
+			Message::StorageSwitched(Err("Could not reach.".into())),
+		);
+		assert!(!editor(&app).storage.as_ref().unwrap().busy);
+		assert_eq!(editor(&app).status, "Could not reach.");
 		let _ = view(&app);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}

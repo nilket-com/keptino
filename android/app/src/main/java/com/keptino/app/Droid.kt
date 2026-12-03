@@ -37,7 +37,7 @@ object Core {
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>
     @JvmStatic external fun syncStamp(bytes: ByteArray): String
     @JvmStatic external fun syncDecide(local: String?, floor: String, verified: Array<String>, found: Array<String>, predecessor: String?): Array<String>
-    @JvmStatic external fun syncMayWrite(verified: String, found: String, predecessor: String?): Boolean
+    @JvmStatic external fun syncWriteDecision(verified: String, found: String, predecessor: String?): String
     @JvmStatic external fun preflight(): Array<String>
     @JvmStatic external fun derivePepper(seed: ByteArray, memKib: Int): ByteArray
     @JvmStatic external fun create(dbName: String, password: ByteArray, pepper: ByteArray, mib: Int, passes: Int): Long

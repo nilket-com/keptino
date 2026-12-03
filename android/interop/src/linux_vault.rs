@@ -8,8 +8,9 @@
 //!   linux-vault read <db> <password>           entries as a JSON array
 //!   linux-vault write <db> <password> < json   set those entries, then save
 //!   linux-vault create <db> <password> < json  create the vault, then as write
+//!   linux-vault recover <db> <password>        upload to each bucket that lost its copy (ADR 0091)
 
-use keptino::storage::{Database, PasswordEntry, keys, persistence};
+use keptino::storage::{Database, PasswordEntry, buckets::Status, keys, persistence};
 use serde_json::{Map, Value, json};
 use std::io::Read;
 use zeroize::Zeroizing;
@@ -65,7 +66,7 @@ fn set(db: &Database, fields: &Map<String, Value>) {
 fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let [_, command, db_name, password] = args.as_slice() else {
-		eprintln!("Usage: linux-vault read|write|create|rotate <db> <password>");
+		eprintln!("Usage: linux-vault read|write|create|rotate|recover <db> <password>");
 		std::process::exit(2);
 	};
 	let runtime = tokio::runtime::Builder::new_current_thread()
@@ -98,8 +99,47 @@ fn main() {
 			std::process::exit(4);
 		}
 	};
+	// A harness may change the bucket between the open and the save or the
+	// recovery, to see either refuse.
+	let between = || {
+		if let Ok(between) = std::env::var("KEPTINO_INTEROP_BETWEEN") {
+			let status = std::process::Command::new("sh")
+				.arg("-c")
+				.arg(between)
+				.status()
+				.expect("run the between hook");
+			assert!(status.success(), "the between hook failed");
+		}
+	};
+	let statuses = || {
+		for row in vault.storage_rows() {
+			println!("{} {:?}", row.profile, row.status);
+		}
+	};
 	match command.as_str() {
 		"read" => println!("{}", read(&vault.database)),
+		// Each bucket's status before and after, as the storage panel's
+		// "Upload this device's copy" leaves it.
+		"recover" => {
+			statuses();
+			between();
+			let mut failed = false;
+			for row in vault.storage_rows() {
+				if matches!(row.status, Status::Missing(_)) {
+					match runtime.block_on(vault.recover_bucket(row.profile)) {
+						Ok(message) => println!("{message}"),
+						Err(err) => {
+							eprintln!("{err}");
+							failed = true;
+						}
+					}
+				}
+			}
+			statuses();
+			if failed {
+				std::process::exit(3);
+			}
+		}
 		"write" | "create" | "rotate" => {
 			let mut input = Zeroizing::new(String::new());
 			std::io::stdin().read_to_string(&mut input).unwrap();
@@ -129,16 +169,7 @@ fn main() {
 					set(&vault.database, fields);
 				}
 			}
-			// A harness may change the bucket between the open and the save,
-			// to see the save refuse the upload.
-			if let Ok(between) = std::env::var("KEPTINO_INTEROP_BETWEEN") {
-				let status = std::process::Command::new("sh")
-					.arg("-c")
-					.arg(between)
-					.status()
-					.expect("run the between hook");
-				assert!(status.success(), "the between hook failed");
-			}
+			between();
 			if let Err(saved) = runtime.block_on(vault.save_synced()) {
 				eprintln!("{saved}");
 				std::process::exit(3);

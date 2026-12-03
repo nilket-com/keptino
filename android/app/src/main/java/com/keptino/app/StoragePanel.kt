@@ -70,6 +70,11 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(enabled = !vm.busy, onClick = { vm.editingBucket = BucketDraft(p) }) { Text("Change keys") }
             }
+            if (row.enabled && row.status == BucketStatus.Missing && vm.unlocked) {
+                TextButton(enabled = !vm.busy && !vm.dirty && !vm.editing, onClick = { vm.recoverBucket(p) }) {
+                    Text("Upload this device's copy")
+                }
+            }
             if (row.enabled && row.status == BucketStatus.Conflict && vm.unlocked && !vm.dirty && !vm.editing) {
                 vm.reviewChoice(p)?.let { other ->
                     Text("Device revision ${vm.savedRevision} · bucket revision ${other.stamp.revision} · ${other.stamp.displayTime}")

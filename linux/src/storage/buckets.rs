@@ -3,13 +3,14 @@
 
 use super::{
 	keys::RekeyMarker,
+	persistence,
 	profiles::{self, Switches},
 	remote::{Fetched, Remote, UploadError},
 };
 use iced::futures::future::join_all;
 use libkeptino::{
 	crypto::SALT_SIZE,
-	format::{Envelope, KdfParams},
+	format::{Envelope, KdfParams, MAX_FILE_BYTES},
 	sync::{self, Bucket, Digest, Found, State, Summary, Verified, Write},
 };
 use std::{
@@ -143,6 +144,9 @@ pub enum Status {
 	/// that is not a vault.
 	Conflict(Option<Other>),
 	OtherVault(Option<Other>),
+	/// Held a copy verified here and now holds nothing for this vault: the
+	/// revision of that copy, when this device still holds it (ADR 0091).
+	Missing(Option<u64>),
 }
 
 /// The copy a bucket holds in place of this session's: its revision, when
@@ -228,8 +232,35 @@ impl Status {
 			}),
 			State::Conflict => Self::Conflict(other),
 			State::OtherVault => Self::OtherVault(other),
+			State::Missing => Self::Missing(None),
 		}
 	}
+}
+
+/// The status of a bucket that lost the copy verified there (ADR 0091). It
+/// names that copy's revision only when this device still holds the same
+/// bytes, in the vault file or one of its generations.
+fn missing(dir: &Path, db_name: &str, seen: Verified) -> Status {
+	let Verified::Object(digest) = seen else {
+		return Status::Missing(None);
+	};
+	let file = dir.join(format!("{db_name}.keptino"));
+	let revision = std::iter::once(file.clone())
+		.chain((1..=persistence::GENERATIONS).map(|n| persistence::generation_path(&file, n)))
+		// Regular files within the vault budget only, never read past it.
+		.filter(|path| {
+			std::fs::metadata(path)
+				.is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES as u64)
+		})
+		.filter_map(|path| persistence::read_bounded(&path).ok())
+		.filter(|bytes| bytes.len() <= MAX_FILE_BYTES)
+		.find(|bytes| sync::digest(bytes) == digest)
+		.and_then(|bytes| {
+			Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT)
+				.ok()
+				.and_then(|envelope| envelope.revision)
+		});
+	Status::Missing(revision)
 }
 
 /// One profile's row in the Storage panel.
@@ -344,9 +375,15 @@ impl Session {
 			base: None,
 			replaced: BTreeMap::new(),
 		};
+		let verified = profiles::verified(&session.dir, db_name).unwrap_or_default();
 		for (name, store, fetch) in gathered.buckets {
 			let status = match (&fetch, states.get(&name)) {
 				(Fetch::Unreadable, _) => Status::Conflict(None),
+				(_, Some(State::Missing)) => missing(
+					&session.dir,
+					db_name,
+					verified.get(&name).copied().unwrap_or(Verified::Never),
+				),
 				(_, Some(state)) => Status::of(*state, &fetch),
 				(_, None) => Status::Pending("Not reached yet.".into()),
 			};
@@ -543,6 +580,7 @@ impl Report {
 			parts.push(match status {
 				Status::Pending(reason) => format!("{name} pending: {reason}"),
 				Status::OtherVault(_) => format!("{name} holds another vault"),
+				Status::Missing(_) => format!("{name} no longer holds this vault"),
 				_ => format!("{name} holds a copy not synced here"),
 			});
 		}
@@ -750,6 +788,9 @@ async fn one(
 		return (Some(fetch), Outcome::Diverged(status));
 	}
 	match sync::before_upload(verified, &found, lineage.predecessor) {
+		Write::Hold(State::Missing) => {
+			(Some(fetch), Outcome::Held(missing(dir, db_name, verified)))
+		}
 		Write::Hold(state) => {
 			let status = Status::held(state, &fetch, ours);
 			(Some(fetch), Outcome::Held(status))
@@ -777,6 +818,66 @@ pub(super) async fn switch_on(
 	name: &str,
 	lineage: &Lineage,
 ) -> Result<(), String> {
+	check(session, name, lineage, Check::SwitchOn, None)
+		.await
+		.map(|_| ())
+}
+
+/// Uploads this device's copy to a switched-on bucket that lost the copy
+/// verified there, at the operator's request (ADR 0091). The bucket is
+/// fetched again first. An object found there is never written over: it
+/// is shown by the usual rules, as is one that a conditional upload finds
+/// appeared after that fetch, which is fetched once more and never
+/// uploaded to. Only a copy read back is recorded; a failure leaves the
+/// bucket and its line as they were.
+pub(super) async fn recover(
+	session: &Arc<Mutex<Session>>,
+	name: &str,
+	lineage: &Lineage,
+) -> Result<(), String> {
+	if let After::Observe(observed) = check(session, name, lineage, Check::Recover, None).await? {
+		check(session, name, lineage, Check::Observe, observed).await?;
+	}
+	Ok(())
+}
+
+/// What a recovery does after its upload.
+enum After {
+	Done,
+	/// Another writer's object is there: shown from the fetch that found
+	/// it, or from a new one after a conditional upload was refused.
+	Observe(Option<Fetched>),
+}
+
+/// Why a bucket is checked against the copy this session holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+	/// Switched on (ADR 0088): an empty bucket is uploaded to, and another
+	/// side's line is cleared.
+	SwitchOn,
+	/// The operator's upload to a bucket that lost its verified copy (ADR
+	/// 0091): treated as verified empty. A failure is returned and changes
+	/// nothing, and the line changes only for a copy read back.
+	Recover,
+	/// After that upload met another writer's object: shows it, with no
+	/// upload and no change to the line unless it holds this session's
+	/// copy. A failure is returned and changes nothing.
+	Observe,
+}
+
+/// Checks a bucket against the copy this session holds; see `Check`.
+/// `observed` is a fetch already made, used in place of a new one.
+async fn check(
+	session: &Arc<Mutex<Session>>,
+	name: &str,
+	lineage: &Lineage,
+	why: Check,
+	observed: Option<Fetched>,
+) -> Result<After, String> {
+	let recovering = why == Check::Recover;
+	// Failures leave the status as it was, so the action stays offered.
+	let quiet = why != Check::SwitchOn;
+	let switched_off = || format!("{} was switched off.", profiles::shown(name));
 	let (dir, db_name, connect, store, base) = {
 		let session = session.lock().unwrap_or_else(|e| e.into_inner());
 		(
@@ -794,10 +895,15 @@ pub(super) async fn switch_on(
 	let mut lines = profiles::verified(&dir, &db_name)?;
 	let mut on = switches.on.clone();
 	if !on.iter().any(|n| n == name) {
+		match why {
+			Check::SwitchOn => {}
+			Check::Recover => return Err(format!("Switch {} on first.", profiles::shown(name))),
+			Check::Observe => return Err(switched_off()),
+		}
 		on.push(name.to_owned());
+		profiles::write_switches(&dir, &db_name, &on)
+			.map_err(|err| format!("Cannot record the switch: {err}"))?;
 	}
-	profiles::write_switches(&dir, &db_name, &on)
-		.map_err(|err| format!("Cannot record the switch: {err}"))?;
 	let seen = *lines.entry(name.to_owned()).or_insert(Verified::Never);
 	let record = |lines: &BTreeMap<String, Verified>| {
 		profiles::write_verified(&dir, &db_name, lines)
@@ -816,30 +922,39 @@ pub(super) async fn switch_on(
 	};
 	let store = match store.map_or_else(|| connect(&dir, name), Ok) {
 		Ok(store) => store,
+		Err(err) if quiet => return Err(err),
 		Err(err) => {
 			set(Status::Pending(err), None, None);
-			return Ok(());
+			return Ok(After::Done);
 		}
 	};
-	let fetched = match store.fetch(&dir, &db_name).await {
+	let fetched = match observed {
+		Some(fetched) => Ok(fetched),
+		None => store.fetch(&dir, &db_name).await,
+	};
+	let fetched = match fetched {
 		Ok(fetched) => fetched,
+		Err(err) if quiet => return Err(err),
 		Err(err) => {
 			set(Status::Pending(err), None, Some(store));
-			return Ok(());
+			return Ok(After::Done);
 		}
 	};
 	let fetch = Fetch::of(Ok(fetched.clone()));
 	let Some(found) = fetch.found() else {
 		set(Status::Conflict(None), Some(fetch), Some(store));
-		return Ok(());
+		return Ok(After::Done);
 	};
 	let Some((bytes, summary)) = base else {
+		if recovering {
+			return Err("Save the vault first.".into());
+		}
 		set(
 			Status::Pending("Save the vault first.".into()),
 			Some(fetch),
 			Some(store),
 		);
-		return Ok(());
+		return Ok(After::Done);
 	};
 	if fetch
 		.summary()
@@ -848,7 +963,7 @@ pub(super) async fn switch_on(
 		lines.insert(name.to_owned(), Verified::Object(summary.digest));
 		record(&lines)?;
 		set(Status::Synced(summary.revision), Some(fetch), Some(store));
-		return Ok(());
+		return Ok(After::Done);
 	}
 	if lineage.foreign(fetch.summary().as_ref(), Some(&summary)) {
 		set(
@@ -856,45 +971,73 @@ pub(super) async fn switch_on(
 			Some(fetch),
 			Some(store),
 		);
-		return Ok(());
+		return Ok(After::Done);
 	}
 	// Another side of this vault, though it may be what was last verified
-	// there: a conflict, and its line is cleared so no save catches it up.
+	// there: a conflict. A switch-on clears its line so no save catches it
+	// up; after a loss the line stays, and a save's own check holds it.
 	if fetch
 		.summary()
 		.is_some_and(|copy| not_behind(&copy, &summary))
 	{
-		lines.insert(name.to_owned(), Verified::Never);
-		record(&lines)?;
+		if why == Check::SwitchOn {
+			lines.insert(name.to_owned(), Verified::Never);
+			record(&lines)?;
+		}
 		set(
 			Status::of(State::Conflict, &fetch),
 			Some(fetch),
 			Some(store),
 		);
-		return Ok(());
+		return Ok(After::Done);
 	}
-	let status = match sync::before_upload(seen, &found, lineage.predecessor) {
+	// A recovery treats the bucket that lost its verified copy as verified
+	// empty; the line itself changes only once the upload is read back.
+	let check_as = match (seen, found) {
+		(Verified::Object(_), Found::Absent) if recovering => Verified::Absent,
+		_ => seen,
+	};
+	// A recovery's requests go out only while the bucket is still on: the
+	// operator may switch it off in another window meanwhile.
+	let still_on =
+		|| profiles::switches(&dir, &db_name).is_ok_and(|s| s.on.iter().any(|n| n == name));
+	let status = match sync::before_upload(check_as, &found, lineage.predecessor) {
+		// Never a second upload: the next save writes it.
+		Write::IfAbsent if why == Check::Observe => Status::Behind,
+		Write::IfAbsent if recovering && !still_on() => return Err(switched_off()),
 		Write::IfAbsent => match store.upload(&dir, &db_name, &bytes, &fetched).await {
+			Ok(()) if recovering && !still_on() => return Err(switched_off()),
 			Ok(()) => match store.fetch(&dir, &db_name).await {
 				// Read back and compared byte for byte before it counts.
-				Ok(Fetched {
-					bytes: Some(back), ..
-				}) if back == *bytes => {
+				Ok(back) if back.bytes.as_deref() == Some(&bytes[..]) => {
 					lines.insert(name.to_owned(), Verified::Object(summary.digest));
 					record(&lines)?;
 					Status::Synced(summary.revision)
 				}
+				Ok(back) if recovering && back.bytes.is_some() => {
+					return Ok(After::Observe(Some(back)));
+				}
+				Ok(_) if recovering => {
+					return Err(format!(
+						"{} held nothing when the upload was read back, so it was not recorded.",
+						profiles::shown(name)
+					));
+				}
+				Err(err) if recovering => return Err(err),
 				Ok(_) => Status::Conflict(None),
 				Err(err) => Status::Pending(err),
 			},
+			Err(UploadError::Changed) if recovering => return Ok(After::Observe(None)),
 			Err(UploadError::Changed) => Status::Conflict(None),
+			Err(UploadError::Failed(err)) if recovering => return Err(err),
 			Err(UploadError::Failed(err)) => Status::Pending(err),
 		},
 		Write::IfMatches(_) => Status::Behind,
+		Write::Hold(State::Missing) => missing(&dir, &db_name, seen),
 		Write::Hold(state) => Status::held(state, &fetch, Some(&summary)),
 	};
 	set(status, Some(fetch), Some(store));
-	Ok(())
+	Ok(After::Done)
 }
 
 /// Switches a bucket off for the vault. Its verified line, its credential
@@ -955,6 +1098,24 @@ pub(super) mod memory {
 		pub object: Mutex<Option<Vec<u8>>>,
 		pub reachable: Mutex<bool>,
 		pub requests: Mutex<usize>,
+		/// An object another writer puts here just before the next upload,
+		/// for a conditional upload that loses the race.
+		pub race: Mutex<Option<Vec<u8>>>,
+		/// Fails the next upload alone, after a fetch that succeeded.
+		pub refuse: Mutex<bool>,
+		/// Run once after the next fetch, or the next upload, as another
+		/// window or writer might act between two requests.
+		pub after_fetch: Mutex<Option<Hook>>,
+		pub after_upload: Mutex<Option<Hook>>,
+	}
+
+	pub type Hook = Box<dyn FnOnce() + Send>;
+
+	fn run(hook: &Mutex<Option<Hook>>) {
+		let hook = hook.lock().unwrap().take();
+		if let Some(hook) = hook {
+			hook();
+		}
 	}
 
 	impl Bucket {
@@ -981,6 +1142,7 @@ pub(super) mod memory {
 		pub fn fetch(&self) -> Result<Fetched, String> {
 			self.answer()?;
 			let object = self.object.lock().unwrap().clone();
+			run(&self.after_fetch);
 			Ok(Fetched {
 				etag: object.as_deref().map(Self::etag),
 				bytes: object,
@@ -993,8 +1155,20 @@ pub(super) mod memory {
 			bytes: &[u8],
 			precondition: Precondition<'_>,
 		) -> Result<(), UploadError> {
+			let result = self.put(bytes, precondition);
+			run(&self.after_upload);
+			result
+		}
+
+		fn put(&self, bytes: &[u8], precondition: Precondition<'_>) -> Result<(), UploadError> {
 			self.answer().map_err(UploadError::Failed)?;
+			if std::mem::take(&mut *self.refuse.lock().unwrap()) {
+				return Err(UploadError::Failed("The upload was refused.".into()));
+			}
 			let mut object = self.object.lock().unwrap();
+			if let Some(theirs) = self.race.lock().unwrap().take() {
+				*object = Some(theirs);
+			}
 			let holds = match precondition {
 				Precondition::None => true,
 				Precondition::Absent => object.is_none(),
@@ -1503,6 +1677,281 @@ pub(super) mod tests {
 		);
 		assert!(gathered.buckets.is_empty());
 		assert_eq!(requests(&buckets["backblaze"]), 0);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Saves `first` to a switched-on Backblaze B2 bucket, then empties the
+	/// bucket, as on 2026-12-03 (ADR 0091).
+	fn lost(
+		tag: &str,
+	) -> (
+		PathBuf,
+		Buckets,
+		Arc<Mutex<Session>>,
+		Database,
+		Arc<Vec<u8>>,
+	) {
+		let (dir, buckets, session) = fixture(tag, &["backblaze"]);
+		switch(&dir, &["backblaze"]);
+		let db = vault(1);
+		let first = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&first), &Lineage::default()));
+		assert_eq!(report.synced, ["backblaze"]);
+		*buckets["backblaze"].object.lock().unwrap() = None;
+		(dir, buckets, session, db, first)
+	}
+
+	#[test]
+	fn a_bucket_that_lost_its_copy_is_missing_until_the_operator_uploads() {
+		let (dir, buckets, session, db, first) = lost("lost");
+		let backblaze = &buckets["backblaze"];
+		let second = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		assert!(report.synced.is_empty());
+		assert_eq!(
+			report.message(None),
+			"Saved. Backblaze B2 no longer holds this vault."
+		);
+		// No copy of the one verified there is held here, so no revision.
+		assert_eq!(status(&session, "backblaze"), Status::Missing(None));
+		assert_eq!(holds(backblaze), None);
+
+		// Switching off and on uploads nothing either. The last bucket goes
+		// off only while this device's file holds the copy open here.
+		std::fs::write(dir.join("main.keptino"), &second[..]).unwrap();
+		switch_off(&session, "backblaze").unwrap();
+		block_on(switch_on(&session, "backblaze", &Lineage::default())).unwrap();
+		assert_eq!(holds(backblaze), None);
+		assert_eq!(
+			profiles::verified(&dir, "main").unwrap()["backblaze"],
+			Verified::Object(sync::digest(&first))
+		);
+		// Once a generation holds the copy verified there, its revision is
+		// named. A generation that is not a regular file, or is over the
+		// vault budget, is never read: a pipe would block, and a huge file
+		// would fill memory.
+		let fifo = std::ffi::CString::new(
+			dir.join("main.keptino.1")
+				.into_os_string()
+				.into_encoded_bytes(),
+		)
+		.unwrap();
+		// SAFETY: a valid path, and mkfifo only creates the pipe.
+		assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+		std::fs::File::create(dir.join("main.keptino.2"))
+			.unwrap()
+			.set_len(MAX_FILE_BYTES as u64 + 1)
+			.unwrap();
+		std::fs::write(dir.join("main.keptino.3"), &first[..]).unwrap();
+		block_on(switch_on(&session, "backblaze", &Lineage::default())).unwrap();
+		let revision = Envelope::parse(&first, KdfParams::BUILD_DEFAULT)
+			.unwrap()
+			.revision;
+		assert!(revision.is_some());
+		assert_eq!(status(&session, "backblaze"), Status::Missing(revision));
+		std::fs::remove_file(dir.join("main.keptino.3")).unwrap();
+		block_on(switch_on(&session, "backblaze", &Lineage::default())).unwrap();
+		assert_eq!(status(&session, "backblaze"), Status::Missing(None));
+
+		// The operator's upload writes this session's copy and verifies it.
+		block_on(recover(&session, "backblaze", &Lineage::default())).unwrap();
+		assert_eq!(holds(backblaze).as_deref(), Some(&second[..]));
+		assert!(matches!(status(&session, "backblaze"), Status::Synced(_)));
+		assert_eq!(
+			profiles::verified(&dir, "main").unwrap()["backblaze"],
+			Verified::Object(sync::digest(&second))
+		);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn an_upload_after_a_loss_never_writes_over_an_object_that_appeared() {
+		let (dir, buckets, session, db, first) = lost("appeared");
+		let backblaze = &buckets["backblaze"];
+		let second = encode(&db);
+		block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		assert!(matches!(status(&session, "backblaze"), Status::Missing(_)));
+		let line = || profiles::verified(&dir, "main").unwrap()["backblaze"];
+		assert_eq!(line(), Verified::Object(sync::digest(&first)));
+
+		// Put back before the operator presses the button: one fetch, kept.
+		let theirs = encode(&db);
+		*backblaze.object.lock().unwrap() = Some(theirs.to_vec());
+		let before = requests(backblaze);
+		block_on(recover(&session, "backblaze", &Lineage::default())).unwrap();
+		assert_eq!(requests(backblaze), before + 1);
+		assert_eq!(holds(backblaze).as_deref(), Some(&theirs[..]));
+		assert!(matches!(
+			status(&session, "backblaze"),
+			Status::Conflict(Some(_))
+		));
+		assert_eq!(line(), Verified::Object(sync::digest(&first)));
+
+		// Put there between the fetch and the conditional upload: the upload
+		// is refused, and the bucket is fetched once more, never uploaded to
+		// again. The line verified before stays.
+		*backblaze.object.lock().unwrap() = None;
+		*backblaze.race.lock().unwrap() = Some(theirs.to_vec());
+		let before = requests(backblaze);
+		block_on(recover(&session, "backblaze", &Lineage::default())).unwrap();
+		assert_eq!(
+			requests(backblaze),
+			before + 3,
+			"fetch, refused upload, fetch"
+		);
+		assert_eq!(holds(backblaze).as_deref(), Some(&theirs[..]));
+		assert!(matches!(
+			status(&session, "backblaze"),
+			Status::Conflict(Some(_))
+		));
+		assert_eq!(line(), Verified::Object(sync::digest(&first)));
+
+		// Removed again, it is still a loss: no save uploads by itself.
+		*backblaze.object.lock().unwrap() = None;
+		let report = block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(report.synced.is_empty());
+		assert!(matches!(status(&session, "backblaze"), Status::Missing(_)));
+		assert_eq!(holds(backblaze), None);
+		assert_eq!(line(), Verified::Object(sync::digest(&first)));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_recovery_stops_when_switched_off_and_records_only_a_copy_read_back() {
+		let (dir, buckets, session, db, first) = lost("readback");
+		let backblaze = Arc::clone(&buckets["backblaze"]);
+		let second = encode(&db);
+		block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		let line = || profiles::verified(&dir, "main").unwrap()["backblaze"];
+		let missing_as_before = |session: &Arc<Mutex<Session>>| {
+			assert!(matches!(status(session, "backblaze"), Status::Missing(_)));
+			assert_eq!(line(), Verified::Object(sync::digest(&first)));
+		};
+		let hook = |slot: &Mutex<Option<memory::Hook>>, hook: memory::Hook| {
+			*slot.lock().unwrap() = Some(hook);
+		};
+		let recovering = || block_on(recover(&session, "backblaze", &Lineage::default()));
+
+		// Switched off in another window while the fetch was out: no upload.
+		let off = dir.clone();
+		hook(
+			&backblaze.after_fetch,
+			Box::new(move || profiles::write_switches(&off, "main", &[]).unwrap()),
+		);
+		let before = requests(&backblaze);
+		assert_eq!(recovering().unwrap_err(), "Backblaze B2 was switched off.");
+		assert_eq!(requests(&backblaze), before + 1, "the fetch alone");
+		assert_eq!(holds(&backblaze), None);
+		missing_as_before(&session);
+
+		// Switched off after the upload: no read-back, so nothing recorded.
+		switch(&dir, &["backblaze"]);
+		let off = dir.clone();
+		hook(
+			&backblaze.after_upload,
+			Box::new(move || profiles::write_switches(&off, "main", &[]).unwrap()),
+		);
+		let before = requests(&backblaze);
+		assert_eq!(recovering().unwrap_err(), "Backblaze B2 was switched off.");
+		assert_eq!(requests(&backblaze), before + 2, "fetch and upload");
+		missing_as_before(&session);
+		switch(&dir, &["backblaze"]);
+		*backblaze.object.lock().unwrap() = None;
+
+		// The read-back finds nothing, or fails: an error, and the bucket
+		// stays missing with its old line.
+		let gone = Arc::clone(&backblaze);
+		hook(
+			&backblaze.after_upload,
+			Box::new(move || *gone.object.lock().unwrap() = None),
+		);
+		assert_eq!(
+			recovering().unwrap_err(),
+			"Backblaze B2 held nothing when the upload was read back, so it was not recorded."
+		);
+		missing_as_before(&session);
+		let down = Arc::clone(&backblaze);
+		hook(
+			&backblaze.after_upload,
+			Box::new(move || *down.reachable.lock().unwrap() = false),
+		);
+		assert_eq!(recovering().unwrap_err(), "Could not reach memory storage.");
+		missing_as_before(&session);
+		*backblaze.reachable.lock().unwrap() = true;
+		*backblaze.object.lock().unwrap() = None;
+
+		// The read-back finds another writer's copy: shown from that fetch,
+		// with no further request, and the line stays.
+		let theirs = encode(&db);
+		let writer = Arc::clone(&backblaze);
+		let bytes = theirs.to_vec();
+		hook(
+			&backblaze.after_upload,
+			Box::new(move || *writer.object.lock().unwrap() = Some(bytes)),
+		);
+		let before = requests(&backblaze);
+		recovering().unwrap();
+		assert_eq!(requests(&backblaze), before + 3, "fetch, upload, read-back");
+		assert_eq!(holds(&backblaze).as_deref(), Some(&theirs[..]));
+		assert!(matches!(
+			status(&session, "backblaze"),
+			Status::Conflict(Some(_))
+		));
+		assert_eq!(line(), Verified::Object(sync::digest(&first)));
+
+		// A conditional upload refused, then the fetch after it fails: still
+		// missing, so the action stays offered.
+		*backblaze.object.lock().unwrap() = None;
+		block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		missing_as_before(&session);
+		*backblaze.race.lock().unwrap() = Some(theirs.to_vec());
+		let down = Arc::clone(&backblaze);
+		hook(
+			&backblaze.after_upload,
+			Box::new(move || *down.reachable.lock().unwrap() = false),
+		);
+		assert_eq!(recovering().unwrap_err(), "Could not reach memory storage.");
+		missing_as_before(&session);
+		assert_eq!(holds(&backblaze).as_deref(), Some(&theirs[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_failed_upload_after_a_loss_leaves_the_bucket_missing() {
+		let (dir, buckets, session, db, first) = lost("failed");
+		let backblaze = &buckets["backblaze"];
+		let second = encode(&db);
+		block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		let unchanged = |session: &Arc<Mutex<Session>>| {
+			assert!(matches!(status(session, "backblaze"), Status::Missing(_)));
+			assert_eq!(
+				profiles::verified(&dir, "main").unwrap()["backblaze"],
+				Verified::Object(sync::digest(&first))
+			);
+			assert_eq!(holds(backblaze), None);
+		};
+
+		// The bucket is found empty and the upload itself fails.
+		let before = requests(backblaze);
+		*backblaze.refuse.lock().unwrap() = true;
+		let err = block_on(recover(&session, "backblaze", &Lineage::default())).unwrap_err();
+		assert_eq!(err, "The upload was refused.");
+		assert_eq!(requests(backblaze), before + 2, "one fetch, one upload");
+		unchanged(&session);
+
+		// The fetch fails.
+		*backblaze.reachable.lock().unwrap() = false;
+		let err = block_on(recover(&session, "backblaze", &Lineage::default())).unwrap_err();
+		assert_eq!(err, "Could not reach memory storage.");
+		unchanged(&session);
+
+		// A bucket switched off is not uploaded to.
+		*backblaze.reachable.lock().unwrap() = true;
+		std::fs::write(dir.join("main.keptino"), &second[..]).unwrap();
+		switch_off(&session, "backblaze").unwrap();
+		let err = block_on(recover(&session, "backblaze", &Lineage::default())).unwrap_err();
+		assert_eq!(err, "Switch Backblaze B2 on first.");
+		assert_eq!(holds(backblaze), None);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

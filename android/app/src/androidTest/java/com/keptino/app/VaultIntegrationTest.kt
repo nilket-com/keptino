@@ -290,6 +290,71 @@ class VaultIntegrationTest {
         } finally { Core.close(handle); settings.pepper.fill(0) }
     }
 
+    // The host changes only its disposable RustFS bucket between instrumentation runs.
+    @Test fun recoverMissingBucket() = runBlocking {
+        val phase = args.getString("recoveryPhase")
+        org.junit.Assume.assumeNotNull(phase)
+        val name = args.getString("dbName")!!
+        val storage = VaultStorage(context)
+        val settings = S3Fixture.settings(pepper())
+        val profile = settings.default!!
+        val on = settings.copy(selections = mapOf(name to setOf(profile.name)))
+        val sync = BucketSync(name, on, storage)
+        val remote = S3Remote(profile)
+        val original = instrumentation.context.assets.open("linux-debug-unmarked.keptino").use { it.readBytes() }
+        fun record() = storage.bucketRecords(name).getValue(profile.name)
+        suspend fun reopen(local: ByteArray) {
+            val decision = sync.inspect(local, storage.revisionFloor(name), false) { true }
+            assertFalse(decision.fork)
+            sync.opened(decision.choices.first(), decision.states, false, false)
+        }
+        when (phase) {
+            "seed" -> {
+                sync.enable(profile, original) { true }
+                storage.write(name, original)
+                assertEquals(BucketStatus.Synced, record().status)
+            }
+            "missing" -> {
+                reopen(original)
+                assertEquals(BucketStatus.Missing, record().status)
+                assertEquals("Revision ${BucketStamp.of(original).revision} was synced here.", record().detail)
+                val handle = Core.open(name, args.getString("password")!!.toByteArray(), settings.pepper, original, null, 4096)
+                val newer = try { Core.save(handle) } finally { Core.close(handle) }
+                storage.acceptRevision(name, BucketStamp.of(newer).revision) { storage.write(name, newer) }
+                sync.publishAll(newer) { true }
+                sync.update(on.copy(selections = mapOf(name to emptySet())))
+                sync.update(on)
+                sync.enable(profile, newer) { true }
+                sync.publishAll(newer, pendingOnly = true) { true }
+                assertNull(remote.fetch(name).bytes)
+                assertEquals(BucketStatus.Missing, record().status)
+                assertEquals(BucketStamp.of(original).digest, record().verified)
+            }
+            "unavailable" -> {
+                val before = record()
+                assertThrows(IllegalStateException::class.java) { sync.recover(profile, storage.read(name)!!) { true } }
+                assertEquals(BucketStatus.Missing, before.status)
+                assertEquals(before, record())
+            }
+            "reappeared" -> {
+                sync.recover(profile, storage.read(name)!!) { true }
+                assertArrayEquals(original, remote.fetch(name).bytes)
+                assertEquals(BucketStatus.Conflict, record().status)
+                assertEquals(BucketStamp.of(original).digest, record().verified)
+            }
+            "recover" -> {
+                val local = storage.read(name)!!
+                reopen(local)
+                assertEquals(BucketStatus.Missing, record().status)
+                sync.recover(profile, local) { true }
+                assertArrayEquals(local, remote.fetch(name).bytes)
+                assertEquals(BucketStatus.Synced, record().status)
+                assertEquals(BucketStamp.of(local).digest, record().verified)
+            }
+            else -> error("Unexpected recovery phase")
+        }
+    }
+
     @Test fun cloudSessionPreservesRemoteChangesAcrossRetries() = runBlocking {
         org.junit.Assume.assumeTrue("Pass s3ProxyPort to exercise B2 sync", args.containsKey("s3ProxyPort"))
         val client = S3Remote(S3Fixture.settings(ByteArray(0)))

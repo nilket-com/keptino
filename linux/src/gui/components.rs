@@ -2497,6 +2497,10 @@ pub fn storage_line(status: &Status) -> String {
 		Status::OtherVault(copy) => {
 			format!("Holds another vault under this name: {}.", other(copy))
 		}
+		Status::Missing(Some(revision)) => {
+			format!("No copy of this vault now. Revision {revision} was synced here.")
+		}
+		Status::Missing(None) => "No copy of this vault now. One was synced here.".into(),
 	}
 }
 
@@ -2533,7 +2537,7 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 		let color = match row.status {
 			Status::Off | Status::Synced(_) => colors::MUTED,
 			Status::Behind | Status::Pending(_) => colors::SKY,
-			Status::Conflict(_) | Status::OtherVault(_) => colors::AMBER,
+			Status::Conflict(_) | Status::OtherVault(_) | Status::Missing(_) => colors::AMBER,
 		};
 		let mut actions = row![].spacing(10);
 		if matches!(
@@ -2543,6 +2547,14 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 			actions = actions.push(outline_button(
 				"Open this copy",
 				Message::StorageOpenCopy(row.profile.clone()),
+				colors::COBALT,
+				colors::TEXT,
+			));
+		}
+		if matches!(row.status, Status::Missing(_)) {
+			actions = actions.push(outline_button(
+				"Upload this device's copy",
+				Message::StorageRecover(row.profile.clone()),
 				colors::COBALT,
 				colors::TEXT,
 			));

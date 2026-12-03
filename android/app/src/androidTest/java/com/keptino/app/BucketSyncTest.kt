@@ -25,12 +25,14 @@ class BucketSyncTest {
         var reads = 0
         var writes = 0
         var online = true
+        var beforePut: () -> Unit = {}
         override fun fetch(name: String): RemoteObject {
             reads++
             check(online) { "Disconnected" }
             return RemoteObject(bytes, "\"$writes\"")
         }
         override fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean {
+            beforePut()
             if (!this.bytes.contentEquals(previous.bytes)) return false
             writes++
             this.bytes = bytes
@@ -94,6 +96,56 @@ class BucketSyncTest {
         assertEquals(homeReads, home.reads)
         assertArrayEquals(local, backup.bytes)
         assertEquals(0, remotes.getValue(aws).reads + remotes.getValue(gcs).reads)
+    }
+
+    @Test fun aFailedRecoveryKeepsTheVerifiedDigestAndOnlyAnExplicitRetryUploads() = kotlinx.coroutines.runBlocking {
+        val prior = edit()
+        val local = edit(prior)
+        val sync = session()
+        val bucket = remotes.getValue(r2)
+        sync.enable(r2, prior) { true }
+        bucket.bytes = null
+        sync.enable(r2, local) { true }
+        val held = storage.bucketRecords(vault).getValue(r2.name)
+        assertEquals(BucketStatus.Missing, held.status)
+        assertEquals("One was synced here.", held.detail)
+        bucket.beforePut = { error("Upload failed") }
+        assertThrows(IllegalStateException::class.java) { sync.recover(r2, local) { true } }
+        assertEquals(held, storage.bucketRecords(vault).getValue(r2.name))
+        val reads = bucket.reads
+        bucket.beforePut = {}
+        sync.publishAll(local, pendingOnly = true) { true }
+        assertEquals(reads, bucket.reads)
+        assertNull(bucket.bytes)
+        sync.update(settings.copy(selections = mapOf(vault to emptySet())))
+        assertThrows(IllegalStateException::class.java) { sync.recover(r2, local) { true } }
+        assertEquals(reads, bucket.reads)
+        sync.update(settings)
+        sync.recover(r2, local) { true }
+        assertArrayEquals(local, bucket.bytes)
+        assertEquals(BucketStatus.Synced, storage.bucketRecords(vault).getValue(r2.name).status)
+    }
+
+    @Test fun losingTheConditionalRecoveryReadsAndPreservesTheCompetingCopy() = kotlinx.coroutines.runBlocking {
+        val prior = edit()
+        val local = edit(prior)
+        val other = edit(prior)
+        val sync = session()
+        val bucket = remotes.getValue(r2)
+        sync.enable(r2, prior) { true }
+        bucket.bytes = null
+        open(sync, prior)
+        assertEquals("Revision ${BucketStamp.of(prior).revision} was synced here.", sync.rows.single { it.profile == r2 }.detail)
+        val reads = bucket.reads
+        bucket.beforePut = { bucket.bytes = other }
+        sync.recover(r2, local) { true }
+        assertEquals(reads + 2, bucket.reads)
+        assertEquals(1, bucket.writes)
+        assertArrayEquals(other, bucket.bytes)
+        assertEquals(BucketStamp.of(other), sync.observed[r2.name]?.stamp)
+        val record = storage.bucketRecords(vault).getValue(r2.name)
+        assertEquals(BucketStatus.Conflict, record.status)
+        assertEquals(BucketStamp.of(prior).digest, record.verified)
     }
 
     @Test fun independentEditsAndFirstEnableNeverOverwriteEitherSide() = kotlinx.coroutines.runBlocking {

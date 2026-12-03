@@ -13,7 +13,7 @@ internal data class BucketStamp(val wire: String) {
     private val fields = wire.split(':')
     val digest get() = fields[0]
     val salt get() = fields[1]
-    private val recordedRevision get() = fields[2].toULongOrNull()
+    val recordedRevision get() = fields[2].toULongOrNull()
     val revision get() = recordedRevision ?: 0uL
     fun conflictsAtSameRevision(other: BucketStamp) = salt == other.salt && digest != other.digest &&
         recordedRevision != null && recordedRevision == other.recordedRevision
@@ -26,7 +26,7 @@ internal data class BucketStamp(val wire: String) {
 }
 
 internal enum class BucketStatus(val label: String) {
-    New("Not yet synced"), Synced("Synced"), Pending("Pending"), Conflict("Conflict")
+    New("Not yet synced"), Synced("Synced"), Pending("Pending"), Conflict("Conflict"), Missing("No copy of this vault now.")
 }
 
 internal data class BucketRecord(val verified: String, val status: BucketStatus, val detail: String,
@@ -42,7 +42,11 @@ internal data class BucketRecord(val verified: String, val status: BucketStatus,
 }
 
 internal data class BucketRow(val profile: BucketProfile, val enabled: Boolean, val status: BucketStatus, val detail: String) {
-    val message get() = if (detail.isEmpty()) status.label else "${status.label} · $detail"
+    val message get() = when {
+        detail.isEmpty() -> status.label
+        status == BucketStatus.Missing -> "${status.label} $detail"
+        else -> "${status.label} · $detail"
+    }
 }
 internal data class BucketChoice(val profile: String?, val stamp: BucketStamp, val displayName: String) {
     constructor(profile: BucketProfile?, stamp: BucketStamp) : this(profile?.name, stamp, profile?.displayName ?: "local copy")
@@ -64,7 +68,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
     val rows get() = settings.profiles.map { p -> BucketRow(p, p.name in enabled, records[p.name]?.status ?: BucketStatus.New, records[p.name]?.detail.orEmpty()) }
     val observed = ConcurrentHashMap<String, BucketObservation>()
     private val paused = ConcurrentHashMap.newKeySet<String>().apply {
-        addAll(records.filterValues { it.status == BucketStatus.Conflict }.keys)
+        addAll(records.filterValues { it.status == BucketStatus.Conflict || it.status == BucketStatus.Missing }.keys)
     }
     fun update(settings: Settings) { this.settings = settings.copy(pepper = byteArrayOf()) }
 
@@ -93,13 +97,18 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         return BucketObservation(stamp, true, remote.etag)
     }
 
+    private fun unavailable(profile: BucketProfile, error: Exception, persist: Boolean = true) {
+        if (records[profile.name]?.status == BucketStatus.Missing) return
+        val status = if (profile.name in paused) BucketStatus.Conflict else BucketStatus.Pending
+        record(profile, status, error.message ?: "Bucket unavailable", persist = persist)
+    }
+
     private fun fetch(profile: BucketProfile, persist: Boolean = true): BucketObservation {
         check(current() && profile.name in enabled) { "Storage setup changed. Reopen the vault." }
         val found = try {
             observe(profile, connect(profile).fetch(name), persist)
         } catch (e: Exception) {
-            val status = if (profile.name in paused) BucketStatus.Conflict else BucketStatus.Pending
-            record(profile, status, e.message ?: "Bucket unavailable", persist = persist)
+            unavailable(profile, e, persist)
             BucketObservation(null, false, null)
         }
         observed[profile.name] = found
@@ -167,6 +176,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
                     paused.remove(profile.name)
                     record(profile, BucketStatus.Synced, "revision ${choice.stamp.revision}", choice.stamp.digest, found.etag)
                 }
+                state == "missing" -> missing(profile, choice.stamp)
                 state in listOf("conflict", "other") || cautious || profile.name in paused -> {
                     paused.add(profile.name)
                     record(profile, BucketStatus.Conflict, if (state == "other") "different vault" else "choose a copy")
@@ -248,9 +258,14 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
                 return
             }
             val predecessor = predecessor(profile, stamp, prior)
+            val decision = Core.syncWriteDecision(verified(profile), found.wire, predecessor)
+            if (decision == "missing") {
+                missing(profile, stamp)
+                return
+            }
             if (profile.name in paused || prior != null && (stamp.conflictsAtSameRevision(prior) ||
                 prior.salt != stamp.salt && prior.digest != predecessor) ||
-                !Core.syncMayWrite(verified(profile), prior?.wire ?: "-", predecessor)) {
+                decision !in listOf("ifAbsent", "ifMatches")) {
                 paused.add(profile.name)
                 record(profile, BucketStatus.Conflict, "remote copy changed")
                 return
@@ -275,8 +290,54 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
             }
             record(profile, BucketStatus.Synced, "revision ${stamp.revision}", stamp.digest, check.etag)
         } catch (e: Exception) {
-            val status = if (profile.name in paused) BucketStatus.Conflict else BucketStatus.Pending
-            record(profile, status, e.message ?: "Bucket unavailable")
+            unavailable(profile, e)
+        }
+    }
+
+    private fun missing(profile: BucketProfile, local: BucketStamp) {
+        paused.add(profile.name)
+        val revision = local.recordedRevision?.takeIf { local.digest == verified(profile) }
+        record(profile, BucketStatus.Missing, revision?.let { "Revision $it was synced here." } ?: "One was synced here.")
+    }
+
+    // A recovery reads the selected bucket again. Finding any object ends the action without a PUT.
+    private fun observeRecovery(profile: BucketProfile, remote: RemoteObject, local: BucketStamp): BucketObservation {
+        val found = observe(profile, remote)
+        observed[profile.name] = found
+        val other = found.stamp ?: return found
+        if (other == local) {
+            paused.remove(profile.name)
+            record(profile, BucketStatus.Synced, "revision ${local.revision}", local.digest, remote.etag)
+        } else {
+            paused.add(profile.name)
+            val foreign = local.salt != other.salt && predecessor(profile, local, other) == null
+            record(profile, BucketStatus.Conflict, if (foreign) "different vault" else "remote copy changed")
+        }
+        return found
+    }
+
+    fun recover(profile: BucketProfile, bytes: ByteArray, active: () -> Boolean) {
+        fun checkSession() = check(active() && current() && profile in targets) { "Storage changed. Reopen the vault." }
+        checkSession()
+        check(records[profile.name]?.status == BucketStatus.Missing) { "Check the bucket again before uploading." }
+        val local = BucketStamp.of(bytes)
+        val remote = connect(profile)
+        val previous = remote.fetch(name)
+        checkSession()
+        val found = observeRecovery(profile, previous, local)
+        if (!found.reachable || found.stamp != null) return
+        // Treat the fresh absence as verified only for this request. Keep the old digest on disk.
+        check(Core.syncWriteDecision("-", found.wire, null) == "ifAbsent")
+        check(storage.revisionFloor(name) <= local.revision) { "Another session saved a newer revision. Reopen the vault." }
+        checkSession()
+        val uploaded = remote.put(name, bytes, previous)
+        checkSession()
+        val after = remote.fetch(name)
+        checkSession()
+        val result = observeRecovery(profile, after, local)
+        if (result.reachable && result.stamp == null) {
+            missing(profile, local)
+            error(if (uploaded) "The upload could not be verified." else "The bucket changed during upload. Check it again.")
         }
     }
 

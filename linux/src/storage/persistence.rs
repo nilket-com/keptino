@@ -144,6 +144,9 @@ impl OpenedVault {
 						Some(format!("{name} holds a copy not synced here"))
 					}
 					buckets::Status::OtherVault(_) => Some(format!("{name} holds another vault")),
+					buckets::Status::Missing(_) => {
+						Some(format!("{name} no longer holds this vault"))
+					}
 					_ => None,
 				}
 			})
@@ -186,6 +189,34 @@ impl OpenedVault {
 			} else {
 				buckets::switch_off(&sync, &profile)
 			}
+		}
+	}
+
+	/// At the operator's request, uploads this device's copy to a bucket
+	/// that lost the copy verified there (ADR 0091), and says what it holds
+	/// afterward.
+	pub fn recover_bucket(
+		&self,
+		profile: String,
+	) -> impl Future<Output = Result<String, String>> + use<> {
+		let sync = Arc::clone(&self.sync);
+		let lineage = self.lineage();
+		async move {
+			buckets::recover(&sync, &profile, &lineage).await?;
+			let name = profiles::shown(&profile);
+			let status = sync
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.rows()
+				.into_iter()
+				.find(|row| row.profile == profile)
+				.map(|row| row.status);
+			Ok(match status {
+				Some(buckets::Status::Synced(_)) => {
+					format!("{name} holds this device's copy again.")
+				}
+				_ => format!("Checked {name} again."),
+			})
 		}
 	}
 
@@ -1056,7 +1087,7 @@ fn lines_after(plan: &Plan, mut lines: BTreeMap<String, Verified>) -> BTreeMap<S
 /// Reads a vault file into memory, never more than the file budget plus
 /// one byte, so an oversized or special file cannot fill locked memory
 /// before the parser refuses it.
-fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
 	use std::io::Read;
 	let mut bytes = Vec::new();
 	fs::File::open(path)?
@@ -1164,7 +1195,7 @@ fn master_key_derivation(
 /// Previous saves kept beside the vault as `<db>.keptino.1` (the newest)
 /// through `.keptino.3`, so a bad save or a sync that chose the wrong copy
 /// can be undone by copying one back over the vault file.
-const GENERATIONS: usize = 3;
+pub(super) const GENERATIONS: usize = 3;
 
 fn to_file(dat: &[u8], db_name: &str) -> std::io::Result<()> {
 	write_atomic_keeping(&temp_path(db_name), &db_path(db_name), dat, GENERATIONS)
@@ -1234,7 +1265,7 @@ fn write_new(tmp_path: &Path, path: &Path, dat: &[u8]) -> std::io::Result<()> {
 	Ok(())
 }
 
-fn generation_path(path: &Path, n: usize) -> PathBuf {
+pub(super) fn generation_path(path: &Path, n: usize) -> PathBuf {
 	let mut name = path.as_os_str().to_owned();
 	name.push(format!(".{n}"));
 	PathBuf::from(name)
@@ -1684,6 +1715,18 @@ mod tests {
 				matches!(&refusal, Some(Refusal::Message(m)) if m.starts_with("This device's copy changed")),
 				"{refusal:?}"
 			);
+		}
+
+		#[test]
+		fn a_bucket_that_lost_its_verified_copy_is_missing_and_the_local_copy_opens() {
+			let fixture = Fixture::new("lost", &["backblaze"]);
+			let base = encode(&vault(1));
+			fixture.verified("backblaze", &base);
+			let Ok(plan) = fixture.plan(Some(&base), revision(&base), None) else {
+				panic!("expected a plan");
+			};
+			assert_eq!(plan.order[0].1, Where::Local);
+			assert_eq!(plan.states["backblaze"], State::Missing);
 		}
 
 		#[test]

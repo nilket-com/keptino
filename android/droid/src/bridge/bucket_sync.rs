@@ -138,6 +138,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 		for (state, record) in decision.states.iter().zip(decision.records) {
 			let state = match state {
 				State::Pending => "pending",
+				State::Missing => "missing",
 				State::Conflict => "conflict",
 				State::OtherVault => "other",
 				State::Synced => "synced",
@@ -154,14 +155,14 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 	})
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_keptino_app_Core_syncMayWrite(
+pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 	mut env: JNIEnv,
 	_: JObject,
 	seen: JString,
 	observation: JString,
 	pred: JString,
-) -> jboolean {
-	guard(&mut env, 0, |env| {
+) -> jni::sys::jstring {
+	guard(&mut env, std::ptr::null_mut(), |env| {
 		let verified = verified(&string(env, &seen)?)?;
 		let found = found(&string(env, &observation)?)?;
 		let predecessor = if pred.is_null() {
@@ -169,9 +170,12 @@ pub extern "system" fn Java_com_keptino_app_Core_syncMayWrite(
 		} else {
 			Some(digest(&string(env, &pred)?)?)
 		};
-		Ok((!matches!(
-			sync::before_upload(verified, &found, predecessor),
-			Write::Hold(_)
-		)) as jboolean)
+		let decision = match sync::before_upload(verified, &found, predecessor) {
+			Write::IfAbsent => "ifAbsent",
+			Write::IfMatches(_) => "ifMatches",
+			Write::Hold(State::Missing) => "missing",
+			Write::Hold(_) => "hold",
+		};
+		Ok(env.new_string(decision).map_err(jni_error)?.into_raw())
 	})
 }

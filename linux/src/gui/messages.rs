@@ -175,4 +175,7 @@ pub enum Message {
 	StorageReplaceCanceled,
 	/// Locks and offers that bucket's copy at unlock.
 	StorageOpenCopy(String),
+	/// Uploads this device's copy to a bucket that lost its synced copy
+	/// (ADR 0091).
+	StorageRecover(String),
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Runs the Linux head against a RustFS single node through the `s3`
 # provider: missing object, upload, download, overwrite, the bucket's
-# switch off and on again (ADR 0088), a save refused because the object
-# changed underneath, and the oversize bound. Three ways:
+# switch off and on again (ADR 0088), a bucket that lost the copy synced
+# there (ADR 0091), a save refused because the object changed underneath,
+# and the oversize bound. Three ways:
 #   ./linux/rustfs-check.sh                  a node on this machine over
 #                                            loopback HTTP (debug build only)
 #   ./linux/rustfs-check.sh --remote HOST    a node started over ssh on HOST
@@ -32,6 +33,9 @@ work=$(mktemp -d)
 rustfs_pid=
 remote_dir=
 tunnel_pid=
+# Set when this script starts the node, so its check bucket may be removed
+# and made again; never for a bucket the caller brings.
+own_node=
 cleanup() {
 	[[ -n "$rustfs_pid" ]] && kill "$rustfs_pid" 2>/dev/null
 	[[ -n "$tunnel_pid" ]] && kill "$tunnel_pid" 2>/dev/null
@@ -73,6 +77,7 @@ if [[ -n $remote_host ]]; then
 	# Fully detached, or ssh waits on the server's inherited channel.
 	ssh -o BatchMode=yes "$remote_host" "RUSTFS_ACCESS_KEY='$access_key' RUSTFS_SECRET_KEY='$secret_key' setsid nohup '$remote_bin' --address :$port --console-address :19001 --region '$region' --tls-path '$remote_dir/tls' '$remote_dir/volume' >'$remote_dir/rustfs.log' 2>&1 </dev/null &" 
 	endpoint="https://$remote_host:$port"
+	own_node=1
 	export SSL_CERT_FILE="$work/ca.pem"
 	curl_ca=(--cacert "$work/ca.pem")
 	# A host firewall that admits ssh alone still gets a real TLS session to
@@ -101,6 +106,7 @@ elif [[ -z $endpoint ]]; then
 		rustfs --address "127.0.0.1:$port" --region "$region" "$work/volume" >"$work/rustfs.log" 2>&1 &
 	rustfs_pid=$!
 	endpoint="http://127.0.0.1:$port"
+	own_node=1
 	for _ in $(seq 100); do
 		curl -fsS -o /dev/null "$endpoint/" 2>/dev/null && break
 		curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$endpoint/" 2>/dev/null | grep -qE '^(403|400)$' && break
@@ -223,6 +229,74 @@ aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
 rm "$work/home/.config/keptino/$db.keptino"
 linux read "$db" "$password" | grep -q '"offline"' || { echo "the caught-up copy lacks the edit saved while off"; exit 1; }
 ok 'switched off, the save stayed here; switched on, the bucket caught up'
+
+say 'Missing: a bucket that lost the copy synced there is left alone until the operator uploads (ADR 0091)'
+conf=$work/home/.config/keptino
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/synced.b64"
+code=$(aws_curl DELETE "$endpoint/$bucket/$db.keptino")
+[[ $code == 204 || $code == 200 ]] || { echo "cannot delete the vault object: HTTP $code"; exit 1; }
+cp "$conf/$db.verified" "$work/verified.before"
+left_alone() { # <what>: the bucket still holds nothing and the line verified before stays
+	[[ $(aws_curl GET "$endpoint/$bucket/$db.keptino") == 404 ]] || { echo "$1 wrote to the emptied bucket"; exit 1; }
+	cmp -s "$conf/$db.verified" "$work/verified.before" || { echo "$1 changed the verified line"; exit 1; }
+}
+linux read "$db" "$password" | grep -q '"offline"' || { echo "the local copy did not open beside the emptied bucket"; tail -5 "$work/linux.log"; exit 1; }
+left_alone 'unlock'
+set +e
+printf '[{"name":"lost","username":"e","password":"five"}]' | linux write "$db" "$password"; rc=$?
+set -e
+[[ $rc == 3 ]] || { echo "a save beside the emptied bucket did not report it (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
+grep -q "Custom S3 no longer holds this vault" "$work/linux.log" || { echo "the save report did not name the loss"; tail -5 "$work/linux.log"; exit 1; }
+left_alone 'a save'
+: >"$conf/$db.storage"
+printf '[]' | linux write "$db" "$password"
+printf 's3\n' >"$conf/$db.storage"
+set +e
+printf '[]' | linux write "$db" "$password"; rc=$?
+set -e
+[[ $rc == 3 ]] || { echo "a save after switching off and on did not report the loss (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
+left_alone 'switching off and on'
+ok 'unlock, saves, and switching off and on left the emptied bucket alone'
+
+hook_curl="curl -fsS -o /dev/null --aws-sigv4 'aws:amz:$region:s3' ${curl_ca[*]} -u '$access_key:$secret_key'"
+if [[ -n $own_node ]]; then
+	# The check's own bucket, empty now, goes away after the unlock and is
+	# made again after the action: the action's fetch fails.
+	set +e
+	KEPTINO_INTEROP_BETWEEN="$hook_curl -X DELETE '$endpoint/$bucket'" linux recover "$db" "$password" >"$work/recover.out"; rc=$?
+	set -e
+	code=$(aws_curl PUT "$endpoint/$bucket")
+	[[ $code == 200 ]] || { echo "cannot make the check bucket again: HTTP $code"; exit 1; }
+	[[ $rc == 3 ]] || { echo "the action with its fetch failing did not fail (exit $rc)"; cat "$work/recover.out"; exit 1; }
+	[[ $(grep -c '^s3 Missing' "$work/recover.out" || true) == 2 ]] || { echo "a failed fetch did not leave the bucket Missing"; cat "$work/recover.out"; exit 1; }
+	left_alone 'the action with its fetch failing'
+	ok 'a fetch failing after the loss left the bucket Missing with the line verified before'
+else
+	echo "note: the failed fetch is checked only against a node this script starts"
+fi
+
+# Put back after the unlock showed the loss: the action fetches again and
+# keeps it.
+set +e
+KEPTINO_INTEROP_BETWEEN="$hook_curl -X PUT --data-binary '@$work/synced.b64' '$endpoint/$bucket/$db.keptino'" linux recover "$db" "$password" >"$work/recover.out"; rc=$?
+set -e
+[[ $rc == 0 ]] || { echo "the action over a put-back object failed (exit $rc)"; cat "$work/recover.out"; tail -5 "$work/linux.log"; exit 1; }
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+cmp -s "$work/curl.out" "$work/synced.b64" || { echo "the action wrote over an object put back"; exit 1; }
+grep -q '^Checked Custom S3 again\.$' "$work/recover.out" && [[ $(tail -1 "$work/recover.out") == 's3 Behind' ]] || { echo "the put-back object was not shown by the usual rules"; cat "$work/recover.out"; exit 1; }
+ok 'an object put back before the action was kept and reads as behind'
+
+aws_curl DELETE "$endpoint/$bucket/$db.keptino" >/dev/null
+linux recover "$db" "$password" >"$work/recover.out"
+grep -q "^Custom S3 holds this device's copy again\.$" "$work/recover.out" && [[ $(tail -1 "$work/recover.out") == "s3 Synced("* ]] || { echo "the action did not sync the bucket"; cat "$work/recover.out"; tail -5 "$work/linux.log"; exit 1; }
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+base64 -d "$work/curl.out" | cmp -s - "$conf/$db.keptino" || { echo "the bucket does not hold this device's copy"; exit 1; }
+! cmp -s "$conf/$db.verified" "$work/verified.before" || { echo "the upload was not recorded"; exit 1; }
+printf '[{"name":"recovered","username":"f","password":"six"}]' | linux write "$db" "$password"
+rm "$conf/$db.keptino"
+linux read "$db" "$password" >"$work/read.out"
+grep -q '"lost"' "$work/read.out" && grep -q '"recovered"' "$work/read.out" || { echo "the bucket copy lacks the edits saved while it was missing"; exit 1; }
+ok "the action uploaded this device's copy, the bucket reads Synced, and saves reach it again"
 
 say 'Conflict: an object changed between the open and the save is not overwritten'
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/before.b64"
