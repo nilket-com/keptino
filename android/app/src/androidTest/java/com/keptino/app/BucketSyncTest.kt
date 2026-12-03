@@ -63,7 +63,7 @@ class BucketSyncTest {
     private suspend fun open(sync: BucketSync, local: ByteArray) {
         val decision = sync.inspect(local, BucketStamp.of(local).revision, false) { true }
         assertFalse(decision.fork)
-        sync.opened(decision.choices.first(), decision.states, false, false)
+        sync.opened(decision.choices.first(), decision, false, false)
     }
 
     @Test fun switchesSurviveReloadAndRetryOnlyThePendingBucket() = kotlinx.coroutines.runBlocking {
@@ -158,10 +158,10 @@ class BucketSyncTest {
         val backup = remotes.getValue(r2)
         backup.bytes = theirs
         val decision = sync.inspect(ours, BucketStamp.of(ours).revision, false) { true }
-        assertTrue(decision.fork)
+        assertTrue(decision.newest && !decision.fork)
         assertEquals(setOf(null, r2.name), decision.choices.map { it.profile }.toSet())
         for (choice in decision.choices) assertEquals(choice.stamp, BucketStamp.of(sync.candidate(choice, ours)))
-        sync.opened(decision.choices.first { it.profile == null }, decision.states, true, false)
+        sync.opened(decision.choices.first { it.profile == null }, decision, true, false)
         assertFalse(sync.canReplace(r2, BucketStamp.of(ours)))
         sync.publishAll(ours) { true }
         assertArrayEquals(theirs, backup.bytes)
@@ -179,12 +179,73 @@ class BucketSyncTest {
         val sync = session()
         sync.enable(r2, theirs) { true }
         val result = sync.inspect(ours, BucketStamp.of(ours).revision, false) { true }
-        assertTrue(result.fork)
+        assertTrue(result.newest && !result.fork)
         assertEquals(setOf(null, r2.name), result.choices.map { it.profile }.toSet())
         sync.enable(r2, ours) { true }
         assertEquals(BucketStatus.Conflict, sync.rows.single { it.profile == r2 }.status)
         assertFalse(sync.canReplace(r2, BucketStamp.of(ours)))
+        assertEquals("new", storage.bucketRecords(vault).getValue(r2.name).verified)
         assertArrayEquals(theirs, remotes.getValue(r2).bytes)
+    }
+
+    @Test fun rankedLoserStaysHeldAfterSwitchingAndRestarting() = kotlinx.coroutines.runBlocking {
+        val base = edit()
+        val theirs = edit(base)
+        val ours = edit(base)
+        val current = session()
+        current.enable(r2, base) { true }
+        val remote = remotes.getValue(r2)
+        remote.bytes = theirs
+        val decision = current.inspect(ours, BucketStamp.of(ours).revision, false) { true }
+        assertTrue(decision.newest)
+        val local = decision.choices.first { it.profile == null }
+        current.opened(local, decision, false, false)
+        val reopened = session()
+        reopened.enable(r2, ours) { true }
+        assertEquals(BucketStamp.of(base).digest, storage.bucketRecords(vault).getValue(r2.name).verified)
+        reopened.publishAll(edit(ours)) { true }
+        assertArrayEquals(theirs, remote.bytes)
+        remote.bytes = null
+        reopened.publishAll(edit(ours)) { true }
+        assertEquals(BucketStatus.Missing, storage.bucketRecords(vault).getValue(r2.name).status)
+        assertNull(remote.bytes)
+    }
+
+    @Test fun fallbackCannotOverwriteTheUnreadableBucketAfterALocalSaveAndRestart() = kotlinx.coroutines.runBlocking {
+        val local = edit()
+        val remote = edit(local)
+        val group = session()
+        group.enable(r2, remote) { true }
+        val decision = group.inspect(local, BucketStamp.of(local).revision, false) { true }
+        assertTrue(decision.newest)
+        assertEquals(r2.name, decision.choices.first().profile)
+        group.opened(decision.choices.single { it.profile == null }, decision, true, false)
+        assertTrue(group.uploadsPaused)
+        assertEquals("new", storage.bucketRecords(vault).getValue(r2.name).verified)
+        val saved = edit(edit(local))
+        group.publishAll(saved) { true }
+        val reopened = session()
+        open(reopened, saved)
+        reopened.publishAll(saved) { true }
+        assertArrayEquals(remote, remotes.getValue(r2).bytes)
+    }
+
+    @Test fun displacedInstallationIsPinnedAndNeverClobbers() {
+        val base = edit()
+        val local = edit(base)
+        val winner = edit(local)
+        storage.write(vault, local)
+        storage.adoptRanked(vault, local, winner)
+        val stamp = BucketStamp.of(local)
+        assertEquals(stamp, storage.displacedStamp(vault))
+        storage.write(vault, local)
+        storage.adoptRanked(vault, local, winner)
+        assertThrows(Exception::class.java) { storage.adoptRanked(vault, winner, base) }
+        assertThrows(Exception::class.java) { storage.discardDisplaced(vault, BucketStamp.of(winner).digest) }
+        assertArrayEquals(winner, storage.read(vault))
+        assertEquals(stamp, storage.displacedStamp(vault))
+        storage.discardDisplaced(vault, stamp.digest)
+        assertNull(storage.displacedStamp(vault))
     }
 
     @Test fun replaceRequiresTheExactConfirmedCopyAndLeavesTheOtherBucketAlone() {

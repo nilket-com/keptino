@@ -178,4 +178,13 @@ pub enum Message {
 	/// Uploads this device's copy to a bucket that lost its synced copy
 	/// (ADR 0091).
 	StorageRecover(String),
+	/// The name typed for keeping the displaced copy as a new vault (ADR
+	/// 0092).
+	StorageKeepName(String),
+	/// Keeps the displaced copy as a new vault under the name typed.
+	StorageKeep,
+	/// Discard was pressed on the displaced copy; asks to confirm.
+	StorageDiscard,
+	StorageDiscardConfirmed,
+	StorageDiscardCanceled,
 }

@@ -46,6 +46,7 @@ Pick the established term and keep it; a new word reads as a new concept.
 | mirror check | the comparison of the envelope against the authenticated copy inside | AAD, format 2 (that was a marker, now legacy) |
 | revision | the counter a save advances, carried in the envelope | version, generation |
 | generation | a previous save kept beside the vault as `.keptino.N` | backup, snapshot |
+| displaced copy | this device's copy, set aside as `.keptino.displaced` when a newer candidate opens in its place at unlock | backup, conflict copy, set-aside copy |
 | pepper | the TPM- or Keystore-held secret mixed into key derivation | key file, second factor |
 | cost | the Argon2 memory, passes and lanes a vault was derived with | parameters, settings |
 | candidate | the local or remote copy considered at unlock | version, side |

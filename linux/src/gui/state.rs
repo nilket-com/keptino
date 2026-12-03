@@ -8,7 +8,7 @@ use crate::storage::KdfParams;
 use crate::storage::{
 	PasswordEntry,
 	buckets::{self, Status},
-	persistence::{self, CopyChoice, OpenedVault, Pick, Refusal},
+	persistence::{self, CopyChoice, Displaced, OpenedVault, Pick, Refusal},
 	profiles, strength,
 };
 use iced::{
@@ -241,6 +241,12 @@ pub struct StorageScreen {
 	pub busy: bool,
 	/// The profile a vault without switches of its own syncs with.
 	pub default: String,
+	/// This device's copy set aside when another opened (ADR 0092).
+	pub displaced: Option<Displaced>,
+	/// The name typed for keeping the displaced copy as a new vault.
+	pub keep_name: String,
+	/// Discard was pressed on the displaced copy; the next press confirms.
+	pub confirm_discard: bool,
 }
 
 impl StorageScreen {
@@ -251,6 +257,9 @@ impl StorageScreen {
 			busy: false,
 			default: profiles::device_default(&persistence::base_path())
 				.unwrap_or_else(|_| "an unreadable setting".into()),
+			displaced: vault.displaced(),
+			keep_name: String::new(),
+			confirm_discard: false,
 		}
 	}
 }
@@ -473,7 +482,7 @@ impl UnlockedState {
 			last_copy_time: None,
 			last_interaction_time: Some(Instant::now()),
 			note: text_editor::Content::new(),
-			status: vault.status(),
+			status: vault.status_after(vault.newest().map(components::newest_line).as_deref()),
 			vault,
 			saving: false,
 			confirm_delete: false,
@@ -2086,6 +2095,56 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			}
 			*status = String::new();
 		}
+		Message::StorageKeepName(name) => {
+			if let Some(screen) = storage.as_mut() {
+				screen.keep_name = name;
+				screen.confirm_discard = false;
+			}
+		}
+		Message::StorageKeep => {
+			let Some(screen) = storage.as_mut() else {
+				return Task::none();
+			};
+			let Some(shown) = screen.displaced else {
+				return Task::none();
+			};
+			screen.confirm_discard = false;
+			match vault.keep_displaced(shown.digest, &screen.keep_name) {
+				Ok(message) => {
+					screen.keep_name.clear();
+					*status = message;
+				}
+				Err(err) => *status = err,
+			}
+			screen.displaced = vault.displaced();
+		}
+		Message::StorageDiscard => {
+			if let Some(screen) = storage.as_mut()
+				&& screen.displaced.is_some()
+			{
+				screen.confirm_discard = true;
+				*status = "Discard the displaced copy? Its edits are lost unless another copy holds them.".into();
+			}
+		}
+		Message::StorageDiscardCanceled => {
+			if let Some(screen) = storage.as_mut() {
+				screen.confirm_discard = false;
+			}
+			*status = String::new();
+		}
+		Message::StorageDiscardConfirmed => {
+			let Some(screen) = storage.as_mut() else {
+				return Task::none();
+			};
+			let Some(shown) = screen.displaced.filter(|_| screen.confirm_discard) else {
+				return Task::none();
+			};
+			screen.confirm_discard = false;
+			*status = vault
+				.discard_displaced(shown.digest)
+				.unwrap_or_else(|err| err);
+			screen.displaced = vault.displaced();
+		}
 		Message::StorageReplaceConfirmed => {
 			let Some(screen) = storage.as_mut() else {
 				return Task::none();
@@ -2949,6 +3008,88 @@ mod tests {
 			}]
 		);
 		let _ = view(&app);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_displaced_copy_is_kept_as_a_new_vault_or_discarded_after_a_confirmation() {
+		let dir = std::env::temp_dir().join(format!("keptino-displaced-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("backblaze.cred"), b"x").unwrap();
+		profiles::write_switches(&dir, "example", &["backblaze".into()]).unwrap();
+		let aside = crate::storage::test_database()
+			.encode(false, crate::storage::KdfParams::DEBUG)
+			.unwrap();
+		let aside_file = dir.join("example.keptino.displaced");
+		std::fs::write(&aside_file, &aside).unwrap();
+		let vault = OpenedVault::for_test_storage(
+			crate::storage::test_database(),
+			&dir,
+			vec![("backblaze", Status::Synced(Some(3)), None)],
+		);
+		// The line beside the copy that opened names any bucket to look at.
+		assert_eq!(vault.status_after(Some("Opened.")), "Opened.");
+		let mut app = new();
+		let _ = update(&mut app, Message::UnlockResult(Ok(vault)));
+		let _ = update(&mut app, Message::ShowStorage);
+		let screen = || editor(&app).storage.as_ref().unwrap();
+		assert_eq!(
+			screen().displaced.map(|copy| copy.digest),
+			Some(libkeptino::sync::digest(&aside))
+		);
+		let _ = view(&app);
+
+		// This vault's own name is refused, and the copy stays.
+		let _ = update(&mut app, Message::StorageKeepName("example".into()));
+		let _ = update(&mut app, Message::StorageKeep);
+		assert_eq!(
+			editor(&app).status,
+			"Choose a name other than this vault's."
+		);
+		assert!(editor(&app).storage.as_ref().unwrap().displaced.is_some());
+
+		// Discard asks first; confirming unasked does nothing, and Keep it
+		// cancels.
+		let _ = update(&mut app, Message::StorageDiscardConfirmed);
+		assert!(aside_file.exists());
+		let _ = update(&mut app, Message::StorageDiscard);
+		assert!(editor(&app).storage.as_ref().unwrap().confirm_discard);
+		assert!(
+			editor(&app)
+				.status
+				.starts_with("Discard the displaced copy?")
+		);
+		let _ = view(&app);
+		let _ = update(&mut app, Message::StorageDiscardCanceled);
+		assert!(!editor(&app).storage.as_ref().unwrap().confirm_discard);
+		assert!(aside_file.exists());
+
+		// Kept under a fresh name, with every bucket off for it.
+		let _ = update(&mut app, Message::StorageKeepName("kept".into()));
+		let _ = update(&mut app, Message::StorageKeep);
+		assert!(
+			editor(&app)
+				.status
+				.starts_with("Kept as a new vault named \"kept\""),
+			"{}",
+			editor(&app).status
+		);
+		assert!(editor(&app).storage.as_ref().unwrap().displaced.is_none());
+		assert!(editor(&app).storage.as_ref().unwrap().keep_name.is_empty());
+		assert_eq!(std::fs::read(dir.join("kept.keptino")).unwrap(), aside);
+		assert!(profiles::switches(&dir, "kept").unwrap().on.is_empty());
+		assert!(!aside_file.exists());
+
+		// Another one, discarded once confirmed.
+		std::fs::write(&aside_file, &aside).unwrap();
+		let _ = update(&mut app, Message::HideStorage);
+		let _ = update(&mut app, Message::ShowStorage);
+		let _ = update(&mut app, Message::StorageDiscard);
+		let _ = update(&mut app, Message::StorageDiscardConfirmed);
+		assert_eq!(editor(&app).status, "The displaced copy was discarded.");
+		assert!(!aside_file.exists());
+		assert!(editor(&app).storage.as_ref().unwrap().displaced.is_none());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 

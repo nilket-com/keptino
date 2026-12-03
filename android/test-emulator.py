@@ -227,6 +227,7 @@ with session as serial:
                       values = dict(common, dbName=name, uiFixture='linux-debug-unmarked.keptino', **bucket.args(),
                                     **{key.replace('s3', 'r2'): value for key, value in r2.args().items()})
                       if device_pin:
+                          instrument('ranked-copies', 'com.keptino.app.BucketForkTest', values)
                           instrument('bucket-panel-ui', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', values)
                       else:
                           instrument('two-bucket-edit', 'com.keptino.app.VaultIntegrationTest#twoBucketEdit', values)

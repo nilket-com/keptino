@@ -15,8 +15,6 @@ internal data class BucketStamp(val wire: String) {
     val salt get() = fields[1]
     val recordedRevision get() = fields[2].toULongOrNull()
     val revision get() = recordedRevision ?: 0uL
-    fun conflictsAtSameRevision(other: BucketStamp) = salt == other.salt && digest != other.digest &&
-        recordedRevision != null && recordedRevision == other.recordedRevision
     val modified get() = fields[3]
     val displayTime get() = runCatching { java.time.Instant.ofEpochSecond(modified.toLong()).toString() }.getOrDefault("unknown time")
     init { require(fields.size == 4 && digest.length == 64 && salt.length == 64) }
@@ -51,7 +49,8 @@ internal data class BucketRow(val profile: BucketProfile, val enabled: Boolean, 
 internal data class BucketChoice(val profile: String?, val stamp: BucketStamp, val displayName: String) {
     constructor(profile: BucketProfile?, stamp: BucketStamp) : this(profile?.name, stamp, profile?.displayName ?: "local copy")
 }
-internal data class BucketDecision(val fork: Boolean, val choices: List<BucketChoice>, val states: List<String>)
+internal data class BucketDecision(val fork: Boolean, val choices: List<BucketChoice>, val offered: List<BucketChoice>,
+    val newest: Boolean, val settled: (BucketStamp) -> List<String>)
 internal data class BucketObservation(val stamp: BucketStamp?, val reachable: Boolean, val etag: String?) {
     val wire get() = if (reachable) stamp?.wire ?: "-" else "?"
 }
@@ -70,6 +69,8 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
     private val paused = ConcurrentHashMap.newKeySet<String>().apply {
         addAll(records.filterValues { it.status == BucketStatus.Conflict || it.status == BucketStatus.Missing }.keys)
     }
+    var uploadsPaused = false
+        private set
     fun update(settings: Settings) { this.settings = settings.copy(pepper = byteArrayOf()) }
 
     private fun verified(profile: BucketProfile) = records[profile.name]?.verified ?:
@@ -125,34 +126,39 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
                 if (offline) BucketObservation(null, false, null) else fetch(profile, persist = false)
             } }.awaitAll()
         }
-        val answer = Core.syncDecide(localStamp?.wire, floor.toString(), profiles.map(::verified).toTypedArray(),
-            found.map { it.wire }.toTypedArray(),
-            profiles.firstNotNullOfOrNull { predecessor(it, localStamp, observed[it.name]?.stamp) })
+        val lines = profiles.map(::verified).toTypedArray()
+        val observations = found.map { it.wire }.toTypedArray()
+        val previousDigest = profiles.firstNotNullOfOrNull { predecessor(it, localStamp, observed[it.name]?.stamp) }
+        fun decide(opened: String?) = Core.syncDecide(localStamp?.wire, floor.toString(), lines, observations, previousDigest, opened)
+        val answer = decide(null)
         require(answer[0] != "rollback") { "Revision $floor was already opened here. To recover an older copy, import it under a fresh name." }
         val choices = answer[1].split(',').filter(String::isNotEmpty).map { token ->
             val index = token.toInt()
             if (index < 0) BucketChoice(null, checkNotNull(localStamp))
             else BucketChoice(profiles[index], checkNotNull(found[index].stamp))
         }
-        val states = answer.drop(2).mapIndexed { index, state ->
+        fun states(answer: Array<String>) = answer.drop(2).mapIndexed { index, state ->
             val other = found[index].stamp
-            when {
-                localStamp == null || other == null -> state
-                localStamp.salt != other.salt && predecessor(profiles[index], localStamp, other) == null -> "other:"
-                localStamp.conflictsAtSameRevision(other) -> "conflict:"
-                else -> state
-            }
+            if (localStamp != null && other != null && localStamp.salt != other.salt &&
+                predecessor(profiles[index], localStamp, other) == null) "other:" else state
         }
-        // A never-synced bucket requires an explicit choice even when it is the only surviving copy.
+        val initial = states(answer)
+        val newest = answer[0] == "newest"
         val conflicts = profiles.mapIndexedNotNull { index, profile ->
             val stamp = found[index].stamp ?: return@mapIndexedNotNull null
-            if (states[index].substringBefore(':') in listOf("conflict", "other") && stamp.revision >= floor && stamp != localStamp)
+            if (initial[index].substringBefore(':') in listOf("conflict", "other") && stamp.revision >= floor && stamp != localStamp)
                 BucketChoice(profile, stamp) else null
         }
         val localSide = if (conflicts.isNotEmpty() && localStamp != null && localStamp.revision >= floor)
             listOf(BucketChoice(null, localStamp)) else emptyList()
-        val eligible = (choices + localSide + conflicts).filter { it.stamp.revision >= floor }.distinctBy { it.stamp.digest }
-        return BucketDecision(answer[0] == "fork" || conflicts.isNotEmpty() || local != null && localStamp == null && eligible.isNotEmpty(), eligible, states)
+        val offered = (choices + localSide + conflicts).distinctBy { it.stamp.digest }
+        val referenceSalt = localStamp?.salt ?: choices.firstOrNull()?.stamp?.salt
+        val unverified = profiles.indices.filter { lines[it] == "new" }.map { profiles[it].name }.toSet()
+        val needsChoice = conflicts.any { choices.isEmpty() || it.profile !in unverified }
+        val fork = answer[0] == "fork" || (!newest && needsChoice) ||
+            referenceSalt != null && conflicts.any { it.stamp.salt != referenceSalt } ||
+            local != null && localStamp == null && offered.isNotEmpty()
+        return BucketDecision(fork, choices, offered, newest) { opened -> if (newest) states(decide(opened.wire)) else initial }
     }
 
     fun candidate(choice: BucketChoice, local: ByteArray?): ByteArray {
@@ -162,27 +168,31 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         return bytes
     }
 
-    fun opened(choice: BucketChoice, states: List<String>, cautious: Boolean, offline: Boolean) {
+    fun opened(choice: BucketChoice, decision: BucketDecision, fallback: Boolean, offline: Boolean) {
+        val states = decision.settled(choice.stamp)
+        uploadsPaused = fallback
         targets.forEachIndexed { index, profile ->
             val found = observed[profile.name]
             val state = states[index].substringBefore(':')
-            val accepted = states[index].substringAfter(':').ifEmpty { verified(profile) }
+            val line = states[index].substringAfter(':')
+            val accepted = line.ifEmpty { verified(profile) }
             when {
                 offline -> if (profile.name !in paused) record(profile, BucketStatus.Pending, "opened locally") else Unit
                 found?.reachable != true -> records[profile.name]?.let {
-                    record(profile, it.status, it.detail)
+                    record(profile, it.status, it.detail, persist = !fallback)
                 }
                 found.stamp == choice.stamp -> {
                     paused.remove(profile.name)
-                    record(profile, BucketStatus.Synced, "revision ${choice.stamp.revision}", choice.stamp.digest, found.etag)
+                    record(profile, BucketStatus.Synced, "revision ${choice.stamp.revision}", if (fallback) verified(profile) else choice.stamp.digest, found.etag, persist = !fallback)
                 }
-                state == "missing" -> missing(profile, choice.stamp)
-                state in listOf("conflict", "other") || cautious || profile.name in paused -> {
+                state == "missing" -> missing(profile, choice.stamp, persist = !fallback)
+                state in listOf("conflict", "other") || decision.fork || profile.name in paused && found.stamp != null -> {
                     paused.add(profile.name)
-                    record(profile, BucketStatus.Conflict, if (state == "other") "different vault" else "choose a copy")
+                    record(profile, BucketStatus.Conflict, if (state == "other") "different vault" else "choose a copy",
+                        accepted, persist = !fallback || line == "new")
                 }
                 state == "behind" -> {
-                    record(profile, BucketStatus.Pending, "behind", accepted, found.etag)
+                    record(profile, BucketStatus.Pending, "behind", if (fallback) verified(profile) else accepted, found.etag, persist = !fallback)
                 }
             }
         }
@@ -242,8 +252,9 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         }
     }
 
-    private fun publish(profile: BucketProfile, bytes: ByteArray, stamp: BucketStamp, active: () -> Boolean) {
-        if (profile.name !in enabled || !active() || !current()) return
+    private fun publish(profile: BucketProfile, bytes: ByteArray, stamp: BucketStamp, active: () -> Boolean,
+                        confirmed: String? = null) {
+        if (uploadsPaused || profile.name !in enabled || !active() || !current()) return
         try {
             val remote = connect(profile)
             val previous = remote.fetch(name)
@@ -258,16 +269,21 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
                 return
             }
             val predecessor = predecessor(profile, stamp, prior)
-            val decision = Core.syncWriteDecision(verified(profile), found.wire, predecessor)
+            if (confirmed != null && prior?.digest != confirmed) {
+                record(profile, BucketStatus.Conflict, "bucket changed after confirmation")
+                return
+            }
+            val decision = Core.syncWriteDecision(confirmed ?: verified(profile), found.wire, predecessor,
+                if (confirmed == null) stamp.wire else null)
             if (decision == "missing") {
                 missing(profile, stamp)
                 return
             }
-            if (profile.name in paused || prior != null && (stamp.conflictsAtSameRevision(prior) ||
-                prior.salt != stamp.salt && prior.digest != predecessor) ||
+            if (prior != null && (confirmed == null && profile.name in paused || prior.salt != stamp.salt && prior.digest != predecessor) ||
                 decision !in listOf("ifAbsent", "ifMatches")) {
                 paused.add(profile.name)
-                record(profile, BucketStatus.Conflict, "remote copy changed")
+                record(profile, BucketStatus.Conflict, "remote copy changed",
+                    if (decision == "diverged:new") "new" else verified(profile))
                 return
             }
             if (!active() || !current()) return
@@ -288,16 +304,17 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
                 record(profile, BucketStatus.Conflict, "upload could not be verified")
                 return
             }
+            paused.remove(profile.name)
             record(profile, BucketStatus.Synced, "revision ${stamp.revision}", stamp.digest, check.etag)
         } catch (e: Exception) {
             unavailable(profile, e)
         }
     }
 
-    private fun missing(profile: BucketProfile, local: BucketStamp) {
+    private fun missing(profile: BucketProfile, local: BucketStamp, persist: Boolean = true) {
         paused.add(profile.name)
         val revision = local.recordedRevision?.takeIf { local.digest == verified(profile) }
-        record(profile, BucketStatus.Missing, revision?.let { "Revision $it was synced here." } ?: "One was synced here.")
+        record(profile, BucketStatus.Missing, revision?.let { "Revision $it was synced here." } ?: "One was synced here.", persist = persist)
     }
 
     // A recovery reads the selected bucket again. Finding any object ends the action without a PUT.
@@ -317,7 +334,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
     }
 
     fun recover(profile: BucketProfile, bytes: ByteArray, active: () -> Boolean) {
-        fun checkSession() = check(active() && current() && profile in targets) { "Storage changed. Reopen the vault." }
+        fun checkSession() = check(!uploadsPaused && active() && current() && profile in targets) { "Storage changed. Reopen the vault." }
         checkSession()
         check(records[profile.name]?.status == BucketStatus.Missing) { "Check the bucket again before uploading." }
         val local = BucketStamp.of(bytes)
@@ -343,7 +360,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
 
     fun canReplace(profile: BucketProfile, local: BucketStamp): Boolean {
         val other = observed[profile.name]?.stamp ?: return false
-        return profile.name in enabled && records[profile.name]?.status == BucketStatus.Conflict &&
+        return !uploadsPaused && profile.name in enabled && records[profile.name]?.status == BucketStatus.Conflict &&
             local.salt == other.salt && local.revision != other.revision
     }
 
@@ -352,8 +369,6 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         require(canReplace(profile, local))
         val current = fetch(profile)
         check(current.stamp?.digest == expected && active()) { "Bucket changed again. Review the copies." }
-        paused.remove(profile.name)
-        record(profile, BucketStatus.Pending, "confirmed replacement", expected, current.etag)
-        publish(profile, bytes, local, active)
+        publish(profile, bytes, local, active, confirmed = expected)
     }
 }

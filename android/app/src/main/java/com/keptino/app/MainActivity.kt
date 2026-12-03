@@ -325,7 +325,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                     while (true) { val n = stream.read(buffer); if (n < 0) break; require(output.size() + n <= MAX_VAULT_BYTES) { "Vault is too large" }; output.write(buffer, 0, n) }
                     output.toByteArray()
                 } }
-                vm.importVault(bytes)
+                vm.importVault(bytes, authenticate)
             } catch (e: Exception) { vm.report(e.message ?: "Import failed") }
         }
     }
@@ -447,22 +447,27 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                 Input("Vault name", vm.dbName, { vm.dbName = it }, enabled = !vm.busy)
                 SecretInput("Master password", password, enabled = !vm.busy,
                     visible = masterVisible, toggle = { masterVisible = !masterVisible })
+                if (!offline && vm.bucketChoices.isNotEmpty()) {
+                    BackHandler(enabled = !vm.busy, onBack = vm::clearBucketChoices)
+                    for (choice in vm.bucketChoices) {
+                        OutlinedButton(enabled = !vm.busy, onClick = {
+                            vm.unlock(password.take(), false, authenticate, securityKey(), choice = choice)
+                            masterVisible = false
+                        }) { Text("Open ${choice.displayName} · revision ${choice.stamp.revision} · ${choice.stamp.displayTime}") }
+                    }
+                    TextButton(enabled = !vm.busy, onClick = vm::clearBucketChoices) { Text("Cancel choice") }
+                } else Primary("Unlock", Modifier.fillMaxWidth(), !vm.busy) {
+                    vm.unlock(password.take(), offline, authenticate, securityKey()); masterVisible = false
+                }
                 if (keyHint) Readout("Security key enrolled. Connect it before unlocking.")
-                Primary("Unlock", Modifier.fillMaxWidth(), !vm.busy) { vm.unlock(password.take(), offline, authenticate, securityKey()); masterVisible = false }
                 TextButton(enabled = !vm.busy, modifier = Modifier.fillMaxWidth(), onClick = { password.clear(); masterVisible = false; creating = true }) { Text("Create a new vault") }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Switch(offline, { offline = it }, enabled = !vm.busy)
+                    Switch(offline, { vm.clearBucketChoices(); offline = it }, enabled = !vm.busy)
                     Text("Open local copy only")
                 }
                 if (creating) CreateVaultDialog(onDismiss = { creating = false }) { name, master, strength ->
                     creating = false
                     vm.create(name, master, offline, authenticate, securityKey(), strength)
-                }
-                if (!offline) for (choice in vm.bucketChoices) {
-                    OutlinedButton(enabled = !vm.busy, onClick = {
-                        vm.unlock(password.take(), false, authenticate, securityKey(), choice = choice)
-                        masterVisible = false
-                    }) { Text("Open ${choice.displayName} · revision ${choice.stamp.revision} · ${choice.stamp.displayTime}") }
                 }
                 if (vm.adoptName == vm.dbName && !offline) {
                     var confirm by remember(vm.dbName) { mutableStateOf(false) }

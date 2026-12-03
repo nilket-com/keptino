@@ -120,6 +120,32 @@ pub struct OpenedVault {
 	/// next save writes the marker before it uploads, and removes it once
 	/// no bucket was last verified holding a copy from before.
 	rekey: Arc<Mutex<Option<RekeyMarker>>>,
+	/// The copy the core ranked newest and opened, when copies diverged
+	/// (ADR 0092).
+	newest: Option<Newest>,
+}
+
+/// What opened when copies of the vault diverged (ADR 0092), for the line
+/// the unlock shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Newest {
+	/// The copy ranked first opened; otherwise it failed, and the next did.
+	pub first: bool,
+	/// The bucket it came from; `None` is this device's copy.
+	pub from: Option<String>,
+	pub revision: Option<u64>,
+	pub modified: u64,
+	/// This device's copy, set aside as the displaced copy.
+	pub displaced: Option<Displaced>,
+}
+
+/// This device's copy set aside when another copy of the vault opened in
+/// its place (ADR 0092): `<name>.keptino.displaced`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Displaced {
+	pub digest: Digest,
+	pub revision: Option<u64>,
+	pub modified: u64,
 }
 
 impl OpenedVault {
@@ -129,9 +155,18 @@ impl OpenedVault {
 
 	/// The status line after unlock: any bucket that needs a look is named.
 	pub fn status(&self) -> String {
+		self.status_after(None)
+	}
+
+	/// The status line after unlock, after `opened`, the line naming the
+	/// copy that opened, if there is one.
+	pub fn status_after(&self, opened: Option<&str>) -> String {
 		let session = self.lock_sync();
 		if let Some(reason) = &session.paused {
-			return format!("{reason} Uploads paused until next unlock.");
+			return match opened {
+				Some(line) => format!("{line} {reason} Uploads paused until next unlock."),
+				None => format!("{reason} Uploads paused until next unlock."),
+			};
 		}
 		let problems: Vec<String> = session
 			.rows()
@@ -151,11 +186,42 @@ impl OpenedVault {
 				}
 			})
 			.collect();
-		if problems.is_empty() {
-			"Unlocked".into()
-		} else {
-			format!("Unlocked. {}. Open Storage for more.", problems.join("; "))
+		match (opened, problems.is_empty()) {
+			(None, true) => "Unlocked".into(),
+			(None, false) => format!("Unlocked. {}. Open Storage for more.", problems.join("; ")),
+			(Some(line), true) => line.to_owned(),
+			(Some(line), false) => {
+				format!("{line} {}. Open Storage for more.", problems.join("; "))
+			}
 		}
+	}
+
+	/// The copy that opened, when copies of the vault diverged (ADR 0092).
+	pub fn newest(&self) -> Option<&Newest> {
+		self.newest.as_ref()
+	}
+
+	/// The displaced copy waiting beside this vault, if any (ADR 0092).
+	pub fn displaced(&self) -> Option<Displaced> {
+		let (dir, db_name) = self.lock_sync().place();
+		displaced_in(&dir, &db_name)
+	}
+
+	/// Keeps the displaced copy the operator was shown as a new vault named
+	/// `fresh` (ADR 0092): with every bucket switched off for it first, then
+	/// the copy written without replacing anything and read back, and only
+	/// then the displaced copy removed. A failure at any step removes
+	/// nothing.
+	pub fn keep_displaced(&self, shown: Digest, fresh: &str) -> Result<String, String> {
+		let (dir, db_name) = self.lock_sync().place();
+		keep_displaced_in(&dir, &db_name, shown, fresh)
+	}
+
+	/// Removes the displaced copy the operator was shown, after their
+	/// confirmation.
+	pub fn discard_displaced(&self, shown: Digest) -> Result<String, String> {
+		let (dir, db_name) = self.lock_sync().place();
+		discard_displaced_in(&dir, &db_name, shown)
 	}
 
 	/// The Storage panel's rows for this vault.
@@ -356,6 +422,7 @@ impl OpenedVault {
 			database,
 			sync: Arc::new(Mutex::new(session)),
 			rekey: Arc::default(),
+			newest: None,
 		}
 	}
 
@@ -365,6 +432,7 @@ impl OpenedVault {
 			database,
 			sync: Arc::new(Mutex::new(Session::detached())),
 			rekey: Arc::default(),
+			newest: None,
 		}
 	}
 }
@@ -408,6 +476,15 @@ pub const FORK_HELP: &str = "These copies changed separately since they were las
 pub enum Pick {
 	Local(Digest),
 	Profile(String, Digest),
+	/// A bucket copy chosen after this device's copy could not be set aside
+	/// as the displaced copy (ADR 0092): it replaces this device's copy,
+	/// `local`, which rotates into a generation, and any displaced copy
+	/// waiting stays as it is.
+	Replacing {
+		profile: String,
+		digest: Digest,
+		local: Digest,
+	},
 }
 
 impl Pick {
@@ -415,6 +492,7 @@ impl Pick {
 	pub fn digest(&self) -> Digest {
 		match self {
 			Self::Local(digest) | Self::Profile(_, digest) => *digest,
+			Self::Replacing { digest, .. } => *digest,
 		}
 	}
 }
@@ -627,6 +705,7 @@ pub async fn create(
 		database,
 		sync: Arc::new(Mutex::new(session)),
 		rekey: Arc::default(),
+		newest: None,
 	})
 }
 
@@ -645,6 +724,30 @@ struct Plan {
 	records: BTreeMap<String, Verified>,
 	/// The operator chose the one copy in the order.
 	picked: bool,
+	/// The core ranked diverged copies (ADR 0092), or the operator chose
+	/// the copy it ranked first.
+	ranked: Option<Ranked>,
+	/// The copy is accepted only while the local file is as this unlock
+	/// read it, or still absent, and a bucket copy only while the bucket
+	/// still holds it: for ranked copies, the ranked winner chosen, and a
+	/// choice that replaces this device's copy (ADR 0092).
+	guarded: bool,
+}
+
+/// One ranked copy: its summary, where each bucket stands once it opened,
+/// and what is recorded (`sync::settle`).
+type Settled = (Summary, BTreeMap<String, State>, BTreeMap<String, Verified>);
+
+/// An unlock of copies the core ranked, newest first (ADR 0092).
+struct Ranked {
+	/// For each copy in the order, as it stands once that copy opened.
+	settled: Vec<Settled>,
+	/// This device's copy, when it ranked: set aside as the displaced copy
+	/// before a bucket copy replaces it.
+	displace: Option<(Arc<Vec<u8>>, Summary)>,
+	/// The ranked copies, offered when this device's copy cannot be set
+	/// aside. Empty after the operator's own choice.
+	choices: Vec<CopyChoice>,
 }
 
 /// The unlock's decision (ADR 0087, ADR 0088), from the local copy and the
@@ -709,7 +812,10 @@ fn plan(
 				digest,
 				"This device's copy".to_owned(),
 			),
-			Pick::Profile(profile, digest) => (
+			Pick::Profile(profile, digest)
+			| Pick::Replacing {
+				profile, digest, ..
+			} => (
 				(0..inputs.len())
 					.find(|i| name(*i) == *profile)
 					.and_then(|i| copy(Origin::Bucket(i)))
@@ -729,6 +835,22 @@ fn plan(
 			)
 			.into());
 		}
+		// Consent to rotate this device's copy into a generation holds only
+		// for the copy it was given for.
+		let replacing = match pick {
+			Pick::Replacing {
+				local: consented, ..
+			} => {
+				if local.map(|(_, summary)| summary.digest) != Some(*consented) {
+					return Err(
+						"This device's copy changed after the copies were shown. Unlock again to see it as it is now."
+							.into(),
+					);
+				}
+				true
+			}
+			_ => false,
+		};
 		// Where each bucket stands against the chosen copy. Only buckets
 		// holding exactly it are verified now; the others keep their lines.
 		// A bucket copy chosen ends any pending password change here.
@@ -743,25 +865,84 @@ fn plan(
 		let mut again = sync::decide(Some(chosen), history, &inputs);
 		guard(&lineage, Some(&chosen), &mut again.states);
 		// A bucket holding another side at the chosen copy's revision or
-		// later is a conflict until resolved, and its line is cleared so no
-		// save takes it for behind.
+		// later is a conflict until resolved, and its line is held so no
+		// save takes it for behind (ADR 0092).
 		let mut records = BTreeMap::new();
 		for (i, state) in again.states.iter_mut().enumerate() {
 			let Some(found) = fetch(i).summary() else {
 				continue;
 			};
 			if found.digest == chosen.digest {
+				*state = State::Synced;
 				records.insert(name(i), Verified::Object(chosen.digest));
-			} else if buckets::not_behind(&found, &chosen) {
+			} else if sync::not_behind(&found, &chosen) {
 				*state = State::Conflict;
-				records.insert(name(i), Verified::Never);
+				if let Some(line) = sync::hold_line(inputs[i].verified, found.digest) {
+					records.insert(name(i), line);
+				}
 			}
 		}
+		// The operator chose the copy the core ranks first, as from the
+		// prompt beside another vault: this device's copy, if it ranked, is
+		// set aside just as when it opens without a choice (ADR 0092).
+		let unpicked = sync::decide(
+			local.map(|(_, summary)| *summary),
+			History {
+				predecessor: lineage.predecessor,
+				floor,
+			},
+			&inputs,
+		);
+		// Whether the copy chosen is the one the core ranks first, whatever
+		// else ranked: chosen, it opens under the same checks as without a
+		// choice.
+		let winner = match &unpicked.choice {
+			Choice::Newest(ranked) => ranked
+				.first()
+				.and_then(|origin| copy(*origin))
+				.is_some_and(|(_, _, first)| first.digest == chosen.digest),
+			_ => false,
+		};
+		let displace = match &unpicked.choice {
+			Choice::Newest(ranked)
+				if winner
+					&& !replacing
+					&& matches!(at, Where::Bucket(_))
+					&& ranked.contains(&Origin::Local) =>
+			{
+				local.map(|(bytes, summary)| (Arc::clone(bytes), *summary))
+			}
+			_ => None,
+		};
+		let states = by_name(&again.states);
+		// Should setting this device's copy aside fail, the operator is
+		// asked again, between it and the copy chosen.
+		let choices = [Origin::Local]
+			.into_iter()
+			.filter_map(|origin| offer(origin, false))
+			.chain(
+				(0..inputs.len())
+					.find(|i| {
+						fetch(*i)
+							.summary()
+							.is_some_and(|c| c.digest == chosen.digest)
+					})
+					.and_then(|i| offer(Origin::Bucket(i), false)),
+			)
+			.collect();
+		let ranked = displace.map(|displace| Ranked {
+			settled: vec![(chosen, states.clone(), records.clone())],
+			displace: Some(displace),
+			choices,
+		});
+		let guarded = replacing || winner;
 		return Ok(Plan {
 			order: vec![(bytes, at)],
-			states: by_name(&again.states),
+			states,
 			records,
 			picked: true,
+			ranked,
+			guarded,
 		});
 	}
 
@@ -780,21 +961,21 @@ fn plan(
 			*record = None;
 		}
 	}
-	match decision.choice {
+	// Another vault the operator could open in place of this one. A copy
+	// under the floor could not open, so it is not offered; its bucket stays
+	// held as another vault.
+	let strangers: Vec<CopyChoice> = (0..inputs.len())
+		.filter(|i| decision.states[*i] == State::OtherVault)
+		.filter(|i| {
+			fetch(*i)
+				.summary()
+				.is_some_and(|copy| policy::check_revision(copy.revision, floor).is_ok())
+		})
+		.filter_map(|i| offer(Origin::Bucket(i), true))
+		.collect();
+	match decision.choice.clone() {
 		Choice::Open(order) => {
 			let states = by_name(&decision.states);
-			// Another vault the operator could open in place of this one. A
-			// copy under the floor could not open, so it is not offered; its
-			// bucket stays held as another vault.
-			let strangers: Vec<CopyChoice> = (0..inputs.len())
-				.filter(|i| decision.states[*i] == State::OtherVault)
-				.filter(|i| {
-					fetch(*i)
-						.summary()
-						.is_some_and(|copy| policy::check_revision(copy.revision, floor).is_ok())
-				})
-				.filter_map(|i| offer(Origin::Bucket(i), true))
-				.collect();
 			// A bucket the core finds behind may hold what was last verified
 			// there at the opening copy's revision or later, in other bytes,
 			// as when the local file was restored. It is not behind: it is
@@ -809,7 +990,7 @@ fn plan(
 					fetch(*i)
 						.summary()
 						.zip(opens)
-						.is_some_and(|(found, opens)| buckets::not_behind(&found, &opens))
+						.is_some_and(|(found, opens)| sync::not_behind(&found, &opens))
 				})
 				.filter_map(|i| offer(Origin::Bucket(i), false))
 				.collect();
@@ -853,6 +1034,64 @@ fn plan(
 				states,
 				records,
 				picked: false,
+				ranked: None,
+				guarded: false,
+			})
+		}
+		// Copies of this vault diverged: the newest opens, and the first
+		// that authenticates if it does not (ADR 0092).
+		Choice::Newest(ranked) => {
+			let copies: Vec<(Arc<Vec<u8>>, Where, Summary)> =
+				ranked.iter().filter_map(|origin| copy(*origin)).collect();
+			// Beside another vault, the operator chooses as before, the
+			// copy ranked first offered first.
+			if !strangers.is_empty() {
+				let mut copies: Vec<CopyChoice> = ranked
+					.first()
+					.and_then(|origin| offer(*origin, false))
+					.into_iter()
+					.collect();
+				copies.extend(strangers);
+				return Err(Refusal::Choose {
+					reason: DIFFERENT_VAULT_HELP.into(),
+					copies,
+				});
+			}
+			let local_summary = local.map(|(_, summary)| *summary);
+			let settled = copies
+				.iter()
+				.map(|(_, _, opened)| {
+					let (states, records) = sync::settle(local_summary, &inputs, &decision, opened);
+					let records = (0..inputs.len())
+						.filter(|i| states[*i] != State::OtherVault)
+						.filter_map(|i| Some((name(i), records[i]?)))
+						.collect();
+					(*opened, by_name(&states), records)
+				})
+				.collect::<Vec<_>>();
+			let Some((_, states, records)) = settled.first().cloned() else {
+				return Err(no_such_vault(db_name).into());
+			};
+			Ok(Plan {
+				order: copies
+					.into_iter()
+					.map(|(bytes, at, _)| (bytes, at))
+					.collect(),
+				states,
+				records,
+				picked: false,
+				guarded: true,
+				ranked: Some(Ranked {
+					settled,
+					displace: ranked
+						.contains(&Origin::Local)
+						.then(|| local.map(|(bytes, summary)| (Arc::clone(bytes), *summary)))
+						.flatten(),
+					choices: ranked
+						.iter()
+						.filter_map(|origin| offer(*origin, false))
+						.collect(),
+				}),
 			})
 		}
 		Choice::Fork(sides) => Err(Refusal::Choose {
@@ -928,7 +1167,7 @@ async fn open(
 		info("Finishing a rekey: a bucket may still hold the copy from before it.");
 	}
 	let lineage = Lineage::of(pending_rekey.as_ref());
-	let plan = plan(
+	let mut plan = plan(
 		db_name,
 		local.as_ref(),
 		&gathered,
@@ -991,6 +1230,15 @@ async fn open(
 		other => other.to_string(),
 	})?;
 	let database = opened.database;
+	// Where each bucket stands depends on which ranked copy opened.
+	if let Some((_, states, records)) = plan
+		.ranked
+		.as_ref()
+		.and_then(|ranked| ranked.settled.get(opened.index))
+	{
+		plan.states = states.clone();
+		plan.records = records.clone();
+	}
 	let (bytes, at) = &plan.order[opened.index];
 	info(match at {
 		Where::Local => "Local database loaded.",
@@ -1011,29 +1259,44 @@ async fn open(
 	// then holds what it verifies, and still opens with every bucket off.
 	// The copy from before rotates into a generation; nothing is re-encoded.
 	let mut record = plan.picked || opened.index == 0;
-	if let Where::Bucket(profile) = at
-		&& record
-		&& local
-			.as_ref()
-			.is_none_or(|(_, summary)| summary.digest != sync::digest(bytes))
-		&& let Err(err) = to_file(bytes, db_name)
+	// The copies were ranked and the first failed: the one that opened is
+	// still kept here, so the floor never passes the local file, and only
+	// the losing buckets' holds are recorded (ADR 0092).
+	let ranked_fallback = plan.ranked.is_some() && !plan.picked && opened.index > 0;
+	// A guarded bucket copy is fetched again before anything changes: a
+	// bucket replaced since it was gathered never has its old copy kept.
+	if plan.guarded
+		&& let Where::Bucket(profile) = at
 	{
-		if plan.picked {
+		let now = match gathered.buckets.iter().find(|(name, ..)| name == profile) {
+			Some((_, Ok(store), _)) => buckets::digest_now(store, &dir, db_name)
+				.await
+				.ok()
+				.flatten(),
+			_ => None,
+		};
+		if now != Some(sync::digest(bytes)) {
 			database.zeroize();
 			return Err(format!(
-				"The copy from {} could not be kept on this device ({err}). Nothing was changed.",
+				"{} changed while the vault was unlocking. Nothing was changed; unlock again.",
 				profiles::shown(profile)
 			)
 			.into());
 		}
-		let note = format!(
-			"The copy from {} could not be kept on this device ({err}). Uploads paused, and nothing recorded, until the next unlock.",
-			profiles::shown(profile)
-		);
+	}
+	let installed = match install(&dir, db_name, &plan, opened.index, local.as_ref()) {
+		Ok(installed) => installed,
+		Err(refusal) => {
+			database.zeroize();
+			return Err(refusal);
+		}
+	};
+	if let Some(note) = installed.not_kept {
 		warn(&note);
 		paused = Some(note);
 		record = false;
 	}
+	let displaced = installed.displaced;
 	if let Some(revision) = revision {
 		remember_revision(db_name, revision);
 	}
@@ -1042,7 +1305,9 @@ async fn open(
 	database.set_meta_entry(MetaEntry::new("db_name", db_name));
 	// What each bucket holds is recorded only when the copy the decision
 	// put first, or the one the operator chose, opened and is kept here.
-	if record
+	// After a ranked fallback the plan holds only the losing buckets' holds,
+	// and those are recorded all the same (ADR 0092).
+	if (record || ranked_fallback)
 		&& (plan.picked || !plan.records.is_empty())
 		&& let Ok(lines) = profiles::verified(&dir, db_name)
 		&& let Err(err) = profiles::write_verified(&dir, db_name, &lines_after(&plan, lines))
@@ -1056,6 +1321,22 @@ async fn open(
 		RekeyMarker::remove(db_name);
 		rekey = None;
 	}
+	// The line naming the ranked copy that opened.
+	let newest = plan
+		.ranked
+		.as_ref()
+		.filter(|_| record || ranked_fallback)
+		.and_then(|ranked| ranked.settled.get(opened.index))
+		.map(|(summary, _, _)| Newest {
+			first: opened.index == 0,
+			from: match at {
+				Where::Local => None,
+				Where::Bucket(profile) => Some(profile.clone()),
+			},
+			revision: summary.revision,
+			modified: summary.modified,
+			displaced,
+		});
 	let mut session = Session::new(dir, db_name, connect, gathered, &plan.states);
 	if paused.is_some() {
 		session.paused = paused;
@@ -1065,7 +1346,142 @@ async fn open(
 		database,
 		sync: Arc::new(Mutex::new(session)),
 		rekey: Arc::new(Mutex::new(rekey)),
+		newest,
 	})
+}
+
+/// What became of the local file once a copy opened.
+struct Installed {
+	/// This device's copy, set aside as the displaced copy.
+	displaced: Option<Displaced>,
+	/// Why the bucket copy that opened could not be kept here: uploads
+	/// pause and nothing is recorded.
+	not_kept: Option<String>,
+}
+
+/// Keeps the bucket copy that opened as the local file, its exact bytes,
+/// with the copy from before rotating into a generation: when it was put
+/// first, chosen, or ranked (ADR 0087, ADR 0092). When this device's copy
+/// ranked, it is set aside as the displaced copy first; if that cannot be
+/// done, nothing changes and the operator chooses.
+fn install(
+	dir: &Path,
+	db_name: &str,
+	plan: &Plan,
+	index: usize,
+	local: Option<&(Arc<Vec<u8>>, Summary)>,
+) -> Result<Installed, Refusal> {
+	let mut installed = Installed {
+		displaced: None,
+		not_kept: None,
+	};
+	// The local file this unlock read, or its absence, must still be there
+	// when a guarded copy is accepted: checked under the lock every local
+	// write takes, together with any write.
+	let expected = local.map(|(_, summary)| summary.digest);
+	let unchanged = || match read_bounded(&dir.join(format!("{db_name}.keptino"))) {
+		Ok(now) => expected == Some(sync::digest(&now)),
+		Err(err) => err.kind() == std::io::ErrorKind::NotFound && expected.is_none(),
+	};
+	let changed = || {
+		Refusal::from(
+			"This device's copy changed while the vault was unlocking. Nothing was changed; unlock again.",
+		)
+	};
+	let accept = || {
+		let _writes = local_writes();
+		if plan.guarded && !unchanged() {
+			return Err(changed());
+		}
+		Ok(())
+	};
+	let (bytes, at) = &plan.order[index];
+	let Where::Bucket(profile) = at else {
+		accept()?;
+		return Ok(installed);
+	};
+	let digest = sync::digest(bytes);
+	if !(plan.picked || index == 0 || plan.ranked.is_some())
+		|| local.is_some_and(|(_, summary)| summary.digest == digest)
+	{
+		accept()?;
+		return Ok(installed);
+	}
+	let displace = plan
+		.ranked
+		.as_ref()
+		.and_then(|ranked| ranked.displace.as_ref());
+	if let Some((aside, summary)) = displace {
+		if let Err((err, changed)) = replace_displacing(dir, db_name, aside, bytes) {
+			if changed {
+				return Err(format!("{err} Unlock again.").into());
+			}
+			// Offered again with the operator's consent to rotate this
+			// device's copy into a generation, bound to that copy.
+			let choices: Vec<CopyChoice> = plan
+				.ranked
+				.as_ref()
+				.map(|ranked| ranked.choices.clone())
+				.unwrap_or_default()
+				.into_iter()
+				.map(|mut choice| {
+					if let Pick::Profile(profile, digest) = choice.pick {
+						choice.pick = Pick::Replacing {
+							profile,
+							digest,
+							local: summary.digest,
+						};
+					}
+					choice
+				})
+				.collect();
+			if choices.is_empty() {
+				return Err(format!(
+					"{err} Nothing was changed. Open this device's copy, then keep or discard the displaced copy in Storage."
+				)
+				.into());
+			}
+			return Err(Refusal::Choose {
+				reason: format!(
+					"{err} Nothing was changed. Choose the copy to open; a bucket copy replaces this device's, which is kept as a generation."
+				),
+				copies: choices,
+			});
+		}
+		installed.displaced = Some(Displaced {
+			digest: summary.digest,
+			revision: summary.revision,
+			modified: summary.modified,
+		});
+		return Ok(installed);
+	}
+	let written = {
+		let _writes = local_writes();
+		if plan.guarded && !unchanged() {
+			return Err(changed());
+		}
+		write_atomic_keeping(
+			&dir.join(format!(".{db_name}.keptino")),
+			&dir.join(format!("{db_name}.keptino")),
+			bytes,
+			GENERATIONS,
+		)
+	};
+	if let Err(err) = written {
+		let from = profiles::shown(profile);
+		// A chosen or ranked copy that cannot be kept opens nothing, so the
+		// floor and the lines stay as they were (ADR 0092).
+		if plan.picked || plan.ranked.is_some() {
+			return Err(format!(
+				"The copy from {from} could not be kept on this device ({err}). Nothing was changed."
+			)
+			.into());
+		}
+		installed.not_kept = Some(format!(
+			"The copy from {from} could not be kept on this device ({err}). Uploads paused, and nothing recorded, until the next unlock."
+		));
+	}
+	Ok(installed)
 }
 
 /// The verified lines once a plan's copy opened. After a choice, a bucket
@@ -1082,6 +1498,207 @@ fn lines_after(plan: &Plan, mut lines: BTreeMap<String, Verified>) -> BTreeMap<S
 	}
 	lines.extend(plan.records.clone());
 	lines
+}
+
+fn displaced_path(dir: &Path, db_name: &str) -> PathBuf {
+	dir.join(format!("{db_name}.keptino.displaced"))
+}
+
+/// The displaced copy's bytes, if one waits: a regular file only, read
+/// within the file budget.
+fn read_displaced(dir: &Path, db_name: &str) -> std::io::Result<Option<Vec<u8>>> {
+	let path = displaced_path(dir, db_name);
+	match fs::symlink_metadata(&path) {
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(err),
+		Ok(meta) if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 => {
+			return Err(std::io::Error::other("it is not a vault file"));
+		}
+		Ok(_) => {}
+	}
+	read_bounded(&path).map(Some)
+}
+
+fn displaced_summary(bytes: &[u8]) -> Option<Displaced> {
+	let envelope = parse_envelope(bytes, "Displaced").ok()?;
+	let summary = Summary::of(bytes, &envelope);
+	Some(Displaced {
+		digest: summary.digest,
+		revision: summary.revision,
+		modified: summary.modified,
+	})
+}
+
+fn displaced_in(dir: &Path, db_name: &str) -> Option<Displaced> {
+	displaced_summary(&read_displaced(dir, db_name).ok()??)
+}
+
+/// Writes this device's copy as the displaced copy: owner-only, synced,
+/// linked into place without replacing any file, then read back. The same
+/// bytes already there are left as they are; other bytes are never written
+/// over. Says whether this call wrote the file.
+fn set_aside(dir: &Path, db_name: &str, bytes: &[u8]) -> Result<bool, String> {
+	match read_displaced(dir, db_name) {
+		Ok(Some(existing)) if existing == bytes => return Ok(false),
+		Ok(Some(existing)) => {
+			let revision = displaced_summary(&existing)
+				.and_then(|copy| copy.revision)
+				.map_or_else(String::new, |n| format!(", revision {n},"));
+			return Err(format!(
+				"A displaced copy{revision} already waits beside this vault, and it is never written over."
+			));
+		}
+		Ok(None) => {}
+		Err(err) => {
+			return Err(format!(
+				"~/.config/keptino/{db_name}.keptino.displaced cannot be read ({err})."
+			));
+		}
+	}
+	let path = displaced_path(dir, db_name);
+	write_new(
+		&dir.join(format!(".{db_name}.keptino.displaced")),
+		&path,
+		bytes,
+	)
+	.map_err(|err| format!("This device's copy could not be set aside ({err})."))?;
+	match read_bounded(&path) {
+		Ok(back) if back == bytes => Ok(true),
+		_ => Err("This device's copy was set aside but did not read back the same.".into()),
+	}
+}
+
+/// Sets `aside`, this device's copy, aside as the displaced copy, then
+/// replaces the local file with `new`, keeping generations. The local file
+/// must still hold `aside` just before it is replaced, so a save made
+/// meanwhile is never written over; the check and the replacement hold the
+/// lock every local write takes. A failure says whether the local file may
+/// have changed. A displaced copy this call wrote is removed again only
+/// while the local file still holds the same bytes: once a replacement may
+/// have gone through, it is the only copy of its edits.
+fn replace_displacing(
+	dir: &Path,
+	db_name: &str,
+	aside: &[u8],
+	new: &[u8],
+) -> Result<(), (String, bool)> {
+	let _writes = local_writes();
+	let wrote = set_aside(dir, db_name, aside).map_err(|err| (err, false))?;
+	let path = dir.join(format!("{db_name}.keptino"));
+	let still_aside = || read_bounded(&path).is_ok_and(|now| now == aside);
+	let undo = || {
+		if wrote {
+			let _ = fs::remove_file(displaced_path(dir, db_name));
+		}
+	};
+	if !still_aside() {
+		undo();
+		return Err((
+			"This device's copy changed while the vault was unlocking.".into(),
+			false,
+		));
+	}
+	if let Err(err) = write_atomic_keeping(
+		&dir.join(format!(".{db_name}.keptino")),
+		&path,
+		new,
+		GENERATIONS,
+	) {
+		if still_aside() {
+			undo();
+			return Err((
+				format!("The newest copy could not be kept on this device ({err})."),
+				false,
+			));
+		}
+		return Err((
+			format!(
+				"The newest copy may not be stored safely on this device ({err}). This device's copy stays set aside as the displaced copy."
+			),
+			true,
+		));
+	}
+	Ok(())
+}
+
+/// The displaced copy's bytes, only while it is still the one the operator
+/// was shown.
+fn displaced_shown(dir: &Path, db_name: &str, shown: Digest) -> Result<Vec<u8>, String> {
+	match read_displaced(dir, db_name) {
+		Ok(Some(bytes)) if sync::digest(&bytes) == shown => Ok(bytes),
+		Ok(Some(_)) => Err(
+			"The displaced copy changed since it was shown. Look at it again in Storage.".into(),
+		),
+		Ok(None) => Err("No displaced copy waits beside this vault now.".into()),
+		Err(err) => Err(format!(
+			"~/.config/keptino/{db_name}.keptino.displaced cannot be read ({err})."
+		)),
+	}
+}
+
+fn remove_displaced(dir: &Path, db_name: &str) -> Result<(), String> {
+	fs::remove_file(displaced_path(dir, db_name))
+		.and_then(|()| fs::File::open(dir)?.sync_all())
+		.map_err(|err| format!("The displaced copy could not be removed ({err})."))
+}
+
+/// Why `name` cannot take a displaced copy: any file a vault by that name
+/// leaves here.
+fn keep_blocker(dir: &Path, name: &str) -> Option<String> {
+	if let Some(blocker) = creation_blocker(dir, name) {
+		return Some(blocker);
+	}
+	let vault = dir.join(format!("{name}.keptino"));
+	(1..=GENERATIONS)
+		.map(|n| generation_path(&vault, n))
+		.chain([displaced_path(dir, name)])
+		.find(|path| fs::symlink_metadata(path).is_ok())
+		.map(|path| {
+			format!(
+				"A vault named \"{name}\" was used here: ~/.config/keptino/{} exists. Choose another name.",
+				path.file_name().unwrap_or_default().to_string_lossy()
+			)
+		})
+}
+
+fn keep_displaced_in(
+	dir: &Path,
+	db_name: &str,
+	shown: Digest,
+	fresh: &str,
+) -> Result<String, String> {
+	if fresh == db_name {
+		return Err("Choose a name other than this vault's.".into());
+	}
+	if let Some(blocker) = keep_blocker(dir, fresh) {
+		return Err(blocker);
+	}
+	let bytes = displaced_shown(dir, db_name, shown)?;
+	profiles::write_switches(dir, fresh, &[]).map_err(|err| {
+		format!(
+			"Every bucket could not be switched off for \"{fresh}\" ({err}). The displaced copy stays."
+		)
+	})?;
+	let path = dir.join(format!("{fresh}.keptino"));
+	write_new(&dir.join(format!(".{fresh}.keptino")), &path, &bytes).map_err(|err| {
+		format!("The displaced copy could not be written as \"{fresh}\" ({err}). It stays.")
+	})?;
+	if !read_bounded(&path).is_ok_and(|back| back == bytes) {
+		return Err(format!(
+			"\"{fresh}\" did not read back the same as the displaced copy, which stays."
+		));
+	}
+	displaced_shown(dir, db_name, shown)?;
+	remove_displaced(dir, db_name)?;
+	Ok(format!(
+		"Kept as a new vault named \"{fresh}\", with every bucket switched off. Lock, then unlock \"{fresh}\" to open it."
+	))
+}
+
+fn discard_displaced_in(dir: &Path, db_name: &str, shown: Digest) -> Result<String, String> {
+	displaced_shown(dir, db_name, shown)?;
+	remove_displaced(dir, db_name)?;
+	Ok("The displaced copy was discarded.".into())
 }
 
 /// Reads a vault file into memory, never more than the file budget plus
@@ -1197,7 +1814,17 @@ fn master_key_derivation(
 /// can be undone by copying one back over the vault file.
 pub(super) const GENERATIONS: usize = 3;
 
+/// Held across every write of a vault file in this process, and across an
+/// unlock's check of the local file and its replacement, so no save comes
+/// between them (ADR 0092). Two processes on one vault are not serialized.
+static LOCAL_WRITES: Mutex<()> = Mutex::new(());
+
+fn local_writes() -> MutexGuard<'static, ()> {
+	LOCAL_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn to_file(dat: &[u8], db_name: &str) -> std::io::Result<()> {
+	let _writes = local_writes();
 	write_atomic_keeping(&temp_path(db_name), &db_path(db_name), dat, GENERATIONS)
 }
 
@@ -1592,6 +2219,15 @@ mod tests {
 			db.encode(false, KdfParams::DEBUG).unwrap()
 		}
 
+		/// The next save of `db` is later than any made in this test.
+		fn later(db: &Database) {
+			let now = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_secs();
+			db.set_meta_entry(MetaEntry::new("modified_ts", &(now + 1000).to_string()));
+		}
+
 		fn revision(bytes: &[u8]) -> Option<u64> {
 			Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
 				.unwrap()
@@ -1637,7 +2273,7 @@ mod tests {
 		}
 
 		#[test]
-		fn two_buckets_changed_differently_offer_both_and_open_neither() {
+		fn two_buckets_changed_differently_rank_and_the_later_opens() {
 			let fixture = Fixture::new("fork", &["backblaze", "r2"]);
 			let db = vault(1);
 			let base = encode(&db);
@@ -1645,28 +2281,31 @@ mod tests {
 			fixture.verified("r2", &base);
 			let ours = encode(&db);
 			fixture.put("backblaze", &ours);
-			// Another device's save from the same base: the same revision,
-			// other bytes.
+			// Another device's save from the same base, later: the same
+			// revision, other bytes.
 			let elsewhere = vault(1);
 			encode(&elsewhere);
+			later(&elsewhere);
 			let theirs = encode(&elsewhere);
 			fixture.put("r2", &theirs);
-			let refusal = fixture
-				.plan(Some(&base), revision(&base), None)
-				.err()
-				.unwrap();
-			let (reason, copies) = picks(refusal);
-			assert_eq!(reason, FORK_HELP);
+			let Ok(plan) = fixture.plan(Some(&base), revision(&base), None) else {
+				panic!("expected the newest copy to open");
+			};
+			let order: Vec<&Where> = plan.order.iter().map(|(_, at)| at).collect();
 			assert_eq!(
-				copies,
+				order,
 				[
-					(
-						Pick::Profile("backblaze".into(), sync::digest(&ours)),
-						false
-					),
-					(Pick::Profile("r2".into(), sync::digest(&theirs)), false)
+					&Where::Bucket("r2".into()),
+					&Where::Bucket("backblaze".into())
 				]
 			);
+			assert_eq!(plan.states["r2"], State::Synced);
+			assert_eq!(plan.states["backblaze"], State::Conflict);
+			assert_eq!(plan.records["r2"], Verified::Object(sync::digest(&theirs)));
+			// backblaze keeps the line naming the base, so saves hold it.
+			assert!(!plan.records.contains_key("backblaze"));
+			// The local copy is the base of both: nothing is set aside.
+			assert!(plan.ranked.as_ref().unwrap().displace.is_none());
 		}
 
 		#[test]
@@ -1777,31 +2416,25 @@ mod tests {
 		}
 
 		#[test]
-		fn a_restored_local_copy_beside_another_side_asks_and_the_side_set_aside_stays() {
+		fn a_restored_local_copy_beside_another_side_ranks_and_the_side_set_aside_stays() {
 			// r2 holds what was last verified there; the local file was
-			// restored to another copy at the same revision.
+			// restored to another copy at the same revision, saved later.
 			let fixture = Fixture::new("restored", &["r2"]);
 			let theirs = encode(&vault(1));
 			fixture.verified("r2", &theirs);
 			fixture.put("r2", &theirs);
 			let db = vault(1);
+			later(&db);
 			let ours = encode(&db);
-			let (reason, copies) = picks(
-				fixture
-					.plan(Some(&ours), revision(&ours), None)
-					.err()
-					.unwrap(),
-			);
-			assert_eq!(reason, FORK_HELP);
-			assert_eq!(
-				copies,
-				[
-					(Pick::Local(sync::digest(&ours)), false),
-					(Pick::Profile("r2".into(), sync::digest(&theirs)), false)
-				]
-			);
-			// The operator keeps the local copy: r2 is a conflict, and its
-			// line is cleared.
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected the newest copy to open");
+			};
+			assert_eq!(plan.order[0].1, Where::Local);
+			assert_eq!(plan.states["r2"], State::Conflict);
+			// Its line named the copy it holds: `Never`, so no save takes it
+			// for behind.
+			assert_eq!(plan.records["r2"], Verified::Never);
+			// Chosen, the local copy leaves r2 the same way.
 			let Ok(plan) = fixture.plan(
 				Some(&ours),
 				revision(&ours),
@@ -1835,6 +2468,628 @@ mod tests {
 			};
 			assert_eq!(plan.order[0].1, Where::Local);
 			assert_eq!(plan.states["r2"], State::Conflict);
+		}
+
+		#[test]
+		fn a_tie_at_the_floor_opens_the_later_copy_and_sets_this_devices_aside() {
+			// This device and another both saved revision 2 from revision 1;
+			// the other saved later and reached r2.
+			let fixture = Fixture::new("tie", &["r2"]);
+			let db = vault(1);
+			encode(&db);
+			let ours = encode(&db);
+			fixture.verified("r2", &ours);
+			let other = vault(1);
+			encode(&other);
+			later(&other);
+			let theirs = encode(&other);
+			fixture.put("r2", &theirs);
+			assert_eq!(revision(&ours), revision(&theirs));
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected the newest copy to open");
+			};
+			assert_eq!(plan.order[0].1, Where::Bucket("r2".into()));
+			assert_eq!(plan.order[1].1, Where::Local);
+			assert_eq!(plan.states["r2"], State::Synced);
+			assert_eq!(plan.records["r2"], Verified::Object(sync::digest(&theirs)));
+			let ranked = plan.ranked.as_ref().unwrap();
+			let (aside, _) = ranked.displace.as_ref().unwrap();
+			assert_eq!(aside.as_slice(), &ours[..]);
+			// Should the local copy open instead, after r2's failed, r2 is
+			// held and nothing is recorded.
+			let (_, states, records) = &ranked.settled[1];
+			assert_eq!(states["r2"], State::Conflict);
+			assert!(records.is_empty());
+
+			// Opening r2's copy: this device's is set aside, read back, and
+			// only then replaced, with a generation as before.
+			let vault_file = fixture.dir.join("main.keptino");
+			fs::write(&vault_file, &ours).unwrap();
+			replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap();
+			assert_eq!(fs::read(&vault_file).unwrap(), theirs);
+			let aside = displaced_path(&fixture.dir, "main");
+			assert_eq!(fs::read(&aside).unwrap(), ours);
+			use std::os::unix::fs::PermissionsExt;
+			assert_eq!(
+				fs::metadata(&aside).unwrap().permissions().mode() & 0o777,
+				0o600
+			);
+			assert_eq!(fs::read(generation_path(&vault_file, 1)).unwrap(), ours);
+			assert_eq!(
+				displaced_in(&fixture.dir, "main").map(|copy| (copy.digest, copy.revision)),
+				Some((sync::digest(&ours), revision(&ours)))
+			);
+		}
+
+		#[test]
+		fn a_ranked_fallback_to_a_bucket_sets_this_devices_copy_aside_and_keeps_the_one_that_opened()
+		 {
+			// backblaze ranks first at revision 4 and fails to open; r2's
+			// revision 3 opens; this device's revision 2 ranks last.
+			let fixture = Fixture::new("fallback", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			fixture.verified("backblaze", &base);
+			fixture.verified("r2", &base);
+			let ours = encode(&db);
+			let at = |saves: usize| {
+				let other = vault(1);
+				let mut bytes = Vec::new();
+				for _ in 0..saves {
+					bytes = encode(&other);
+				}
+				bytes
+			};
+			let first = at(4);
+			let next = at(3);
+			fixture.put("backblaze", &first);
+			fixture.put("r2", &next);
+			let local = {
+				let envelope = Envelope::parse(&ours, KdfParams::BUILD_DEFAULT).unwrap();
+				(Arc::new(ours.clone()), Summary::of(&ours, &envelope))
+			};
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected the newest copy to open");
+			};
+			let order: Vec<&Where> = plan.order.iter().map(|(_, at)| at).collect();
+			assert_eq!(
+				order,
+				[
+					&Where::Bucket("backblaze".into()),
+					&Where::Bucket("r2".into()),
+					&Where::Local
+				]
+			);
+			// After the fallback, backblaze is held and nothing else is
+			// recorded.
+			let (_, states, records) = &plan.ranked.as_ref().unwrap().settled[1];
+			assert_eq!(states["backblaze"], State::Conflict);
+			assert_eq!(states["r2"], State::Synced);
+			assert!(records.is_empty());
+
+			let vault_file = fixture.dir.join("main.keptino");
+			fs::write(&vault_file, &ours).unwrap();
+			let installed = install(&fixture.dir, "main", &plan, 1, Some(&local))
+				.unwrap_or_else(|refusal| panic!("{refusal}"));
+			assert!(installed.not_kept.is_none());
+			assert_eq!(
+				installed.displaced.map(|copy| copy.digest),
+				Some(sync::digest(&ours))
+			);
+			assert_eq!(fs::read(&vault_file).unwrap(), next);
+			assert_eq!(
+				fs::read(displaced_path(&fixture.dir, "main")).unwrap(),
+				ours
+			);
+
+			// The local copy opening after both failed changes no file.
+			fs::write(&vault_file, &ours).unwrap();
+			fs::remove_file(displaced_path(&fixture.dir, "main")).unwrap();
+			let installed = install(&fixture.dir, "main", &plan, 2, Some(&local)).unwrap();
+			assert!(installed.displaced.is_none() && installed.not_kept.is_none());
+			assert_eq!(fs::read(&vault_file).unwrap(), ours);
+			assert!(fs::symlink_metadata(displaced_path(&fixture.dir, "main")).is_err());
+		}
+
+		#[test]
+		fn an_occupied_displaced_copy_is_offered_a_choice_that_then_keeps_it_and_opens() {
+			// r2 holds a newer copy that does not descend from this device's;
+			// a displaced copy from an earlier unlock already waits.
+			let fixture = Fixture::new("occupied", &["r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			fixture.verified("r2", &base);
+			let ours = encode(&db);
+			let waiting = encode(&db);
+			let other = vault(1);
+			encode(&other);
+			encode(&other);
+			let theirs = encode(&other);
+			fixture.put("r2", &theirs);
+			let local = (
+				Arc::new(ours.clone()),
+				Summary::of(
+					&ours,
+					&Envelope::parse(&ours, KdfParams::BUILD_DEFAULT).unwrap(),
+				),
+			);
+			let vault_file = fixture.dir.join("main.keptino");
+			let aside = displaced_path(&fixture.dir, "main");
+			fs::write(&vault_file, &ours).unwrap();
+			fs::write(&aside, &waiting).unwrap();
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected the newest copy to open");
+			};
+			// The first refusal changes nothing and offers both copies, the
+			// bucket's with consent bound to this device's copy.
+			let Err(refusal) = install(&fixture.dir, "main", &plan, 0, Some(&local)) else {
+				panic!("expected a choice");
+			};
+			let (_, copies) = picks(refusal);
+			let consent = Pick::Replacing {
+				profile: "r2".into(),
+				digest: sync::digest(&theirs),
+				local: sync::digest(&ours),
+			};
+			// In ranked order, the newest first.
+			assert_eq!(
+				copies,
+				[
+					(consent.clone(), false),
+					(Pick::Local(sync::digest(&ours)), false)
+				]
+			);
+			assert_eq!(fs::read(&vault_file).unwrap(), ours);
+			assert_eq!(fs::read(&aside).unwrap(), waiting);
+
+			// The choice offered opens r2's copy: this device's rotates into
+			// a generation, and the waiting displaced copy stays.
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), Some(&consent)) else {
+				panic!("expected a plan");
+			};
+			assert!(plan.picked && plan.ranked.is_none());
+			let installed = install(&fixture.dir, "main", &plan, 0, Some(&local))
+				.unwrap_or_else(|refusal| panic!("{refusal}"));
+			assert!(installed.displaced.is_none() && installed.not_kept.is_none());
+			assert_eq!(fs::read(&vault_file).unwrap(), theirs);
+			assert_eq!(fs::read(generation_path(&vault_file, 1)).unwrap(), ours);
+			assert_eq!(fs::read(&aside).unwrap(), waiting);
+
+			// Consent given for another local copy holds for nothing.
+			let stale = Pick::Replacing {
+				profile: "r2".into(),
+				digest: sync::digest(&theirs),
+				local: [9; 32],
+			};
+			assert!(
+				fixture
+					.plan(Some(&ours), revision(&ours), Some(&stale))
+					.is_err()
+			);
+		}
+
+		#[test]
+		fn a_local_file_changed_after_planning_is_never_written_over_or_accepted() {
+			let summary = |bytes: &[u8]| {
+				Summary::of(
+					bytes,
+					&Envelope::parse(bytes, KdfParams::BUILD_DEFAULT).unwrap(),
+				)
+			};
+			let refused = |result: Result<Installed, Refusal>| match result {
+				Err(Refusal::Message(err)) => assert!(err.contains("changed while"), "{err}"),
+				Err(other) => panic!("unexpected {other:?}"),
+				Ok(_) => panic!("expected a refusal"),
+			};
+
+			// The choice that replaces this device's copy, given for the
+			// copy shown, after the local file was saved again.
+			let fixture = Fixture::new("guard-consent", &["r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			fixture.verified("r2", &base);
+			let ours = encode(&db);
+			let other = vault(1);
+			encode(&other);
+			encode(&other);
+			let theirs = encode(&other);
+			fixture.put("r2", &theirs);
+			let vault_file = fixture.dir.join("main.keptino");
+			fs::write(&vault_file, &ours).unwrap();
+			let consent = Pick::Replacing {
+				profile: "r2".into(),
+				digest: sync::digest(&theirs),
+				local: sync::digest(&ours),
+			};
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), Some(&consent)) else {
+				panic!("expected a plan");
+			};
+			let edited = encode(&db);
+			fs::write(&vault_file, &edited).unwrap();
+			let local = (Arc::new(ours.clone()), summary(&ours));
+			refused(install(&fixture.dir, "main", &plan, 0, Some(&local)));
+			assert_eq!(fs::read(&vault_file).unwrap(), edited);
+			assert!(!generation_path(&vault_file, 1).exists());
+			drop(fixture);
+
+			// A ranked open with no local file, after one appeared.
+			let fixture = Fixture::new("guard-absent", &["backblaze", "r2"]);
+			let mut lines = BTreeMap::new();
+			lines.insert("backblaze".to_owned(), Verified::Absent);
+			lines.insert("r2".to_owned(), Verified::Absent);
+			profiles::write_verified(&fixture.dir, "main", &lines).unwrap();
+			let db = vault(1);
+			encode(&db);
+			let older = encode(&db);
+			let newer = encode(&db);
+			fixture.put("backblaze", &older);
+			fixture.put("r2", &newer);
+			let Ok(plan) = fixture.plan(None, None, None) else {
+				panic!("expected the newest copy to open");
+			};
+			let vault_file = fixture.dir.join("main.keptino");
+			let appeared = encode(&vault(1));
+			fs::write(&vault_file, &appeared).unwrap();
+			refused(install(&fixture.dir, "main", &plan, 0, None));
+			assert_eq!(fs::read(&vault_file).unwrap(), appeared);
+			drop(fixture);
+
+			// A ranked open the local copy wins, after another save of it.
+			let fixture = Fixture::new("guard-winner", &["r2"]);
+			let theirs = encode(&vault(1));
+			fixture.verified("r2", &theirs);
+			fixture.put("r2", &theirs);
+			let db = vault(1);
+			later(&db);
+			let ours = encode(&db);
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected the newest copy to open");
+			};
+			assert_eq!(plan.order[0].1, Where::Local);
+			let vault_file = fixture.dir.join("main.keptino");
+			let third = encode(&vault(1));
+			fs::write(&vault_file, &third).unwrap();
+			let local = (Arc::new(ours.clone()), summary(&ours));
+			refused(install(&fixture.dir, "main", &plan, 0, Some(&local)));
+			assert_eq!(fs::read(&vault_file).unwrap(), third);
+			// Unchanged, it is accepted.
+			fs::write(&vault_file, &ours).unwrap();
+			assert!(install(&fixture.dir, "main", &plan, 0, Some(&local)).is_ok());
+		}
+
+		#[test]
+		fn the_ranked_winner_chosen_beside_another_vault_is_checked_with_nothing_set_aside() {
+			let summary = |bytes: &[u8]| {
+				Summary::of(
+					bytes,
+					&Envelope::parse(bytes, KdfParams::BUILD_DEFAULT).unwrap(),
+				)
+			};
+			let refused = |result: Result<Installed, Refusal>| match result {
+				Err(Refusal::Message(err)) => assert!(err.contains("changed while"), "{err}"),
+				Err(other) => panic!("unexpected {other:?}"),
+				Ok(_) => panic!("expected a refusal"),
+			};
+
+			// This device's copy wins a tie at revision 2 beside another
+			// vault; the choice the prompt offers first is used as given.
+			let fixture = Fixture::new("winner-local", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			fixture.verified("backblaze", &base);
+			let other = vault(1);
+			encode(&other);
+			let theirs = encode(&other);
+			fixture.put("backblaze", &theirs);
+			later(&db);
+			let ours = encode(&db);
+			let foreign = vault(2);
+			encode(&foreign);
+			fixture.put("r2", &encode(&foreign));
+			let (reason, copies) = picks(
+				fixture
+					.plan(Some(&ours), revision(&ours), None)
+					.err()
+					.unwrap(),
+			);
+			assert_eq!(reason, DIFFERENT_VAULT_HELP);
+			let pick = copies[0].0.clone();
+			assert_eq!(pick, Pick::Local(sync::digest(&ours)));
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), Some(&pick)) else {
+				panic!("expected a plan");
+			};
+			assert!(plan.guarded && plan.ranked.is_none());
+			let vault_file = fixture.dir.join("main.keptino");
+			let local = (Arc::new(ours.clone()), summary(&ours));
+			let edited = encode(&db);
+			fs::write(&vault_file, &edited).unwrap();
+			refused(install(&fixture.dir, "main", &plan, 0, Some(&local)));
+			assert_eq!(fs::read(&vault_file).unwrap(), edited);
+			fs::write(&vault_file, &ours).unwrap();
+			assert!(install(&fixture.dir, "main", &plan, 0, Some(&local)).is_ok());
+			drop(fixture);
+
+			// This device's copy is under the floor, so it does not rank and
+			// nothing is set aside: the bucket ranked first is still chosen
+			// under the checks.
+			let fixture = Fixture::new("winner-bucket", &["backblaze", "r2", "aws"]);
+			let db = vault(1);
+			let base = encode(&db);
+			let ours = encode(&db);
+			fixture.verified("backblaze", &base);
+			fixture.verified("r2", &base);
+			let other = vault(1);
+			encode(&other);
+			encode(&other);
+			let three = encode(&other);
+			let four = encode(&other);
+			fixture.put("backblaze", &three);
+			fixture.put("r2", &four);
+			let foreign = vault(2);
+			encode(&foreign);
+			encode(&foreign);
+			fixture.put("aws", &encode(&foreign));
+			let (_, copies) = picks(fixture.plan(Some(&ours), Some(3), None).err().unwrap());
+			let pick = copies[0].0.clone();
+			assert_eq!(pick, Pick::Profile("r2".into(), sync::digest(&four)));
+			let Ok(plan) = fixture.plan(Some(&ours), Some(3), Some(&pick)) else {
+				panic!("expected a plan");
+			};
+			assert!(plan.guarded && plan.ranked.is_none());
+			let vault_file = fixture.dir.join("main.keptino");
+			let local = (Arc::new(ours.clone()), summary(&ours));
+			let saved = encode(&db);
+			fs::write(&vault_file, &saved).unwrap();
+			refused(install(&fixture.dir, "main", &plan, 0, Some(&local)));
+			assert_eq!(fs::read(&vault_file).unwrap(), saved);
+			assert!(!generation_path(&vault_file, 1).exists());
+			fs::write(&vault_file, &ours).unwrap();
+			assert!(install(&fixture.dir, "main", &plan, 0, Some(&local)).is_ok());
+			assert_eq!(fs::read(&vault_file).unwrap(), four);
+			assert_eq!(fs::read(generation_path(&vault_file, 1)).unwrap(), ours);
+			// Another bucket copy chosen is not checked this way, as before.
+			let pick = copies
+				.iter()
+				.map(|(pick, _)| pick.clone())
+				.find(|pick| matches!(pick, Pick::Profile(name, _) if name == "aws"))
+				.unwrap();
+			let Ok(plan) = fixture.plan(Some(&ours), Some(3), Some(&pick)) else {
+				panic!("expected a plan");
+			};
+			assert!(!plan.guarded);
+		}
+
+		#[test]
+		fn a_ranked_copy_that_cannot_be_kept_opens_nothing() {
+			// No local file; both buckets were verified empty and now hold
+			// copies of the vault from one base.
+			let fixture = Fixture::new("unkept", &["backblaze", "r2"]);
+			let mut lines = BTreeMap::new();
+			lines.insert("backblaze".to_owned(), Verified::Absent);
+			lines.insert("r2".to_owned(), Verified::Absent);
+			profiles::write_verified(&fixture.dir, "main", &lines).unwrap();
+			let db = vault(1);
+			encode(&db);
+			let older = encode(&db);
+			let newer = encode(&db);
+			fixture.put("backblaze", &older);
+			fixture.put("r2", &newer);
+			let Ok(plan) = fixture.plan(None, None, None) else {
+				panic!("expected the newest copy to open");
+			};
+			assert_eq!(plan.order[0].1, Where::Bucket("r2".into()));
+			let stuck = fixture.dir.join(".main.keptino");
+			fs::create_dir(&stuck).unwrap();
+			fs::write(stuck.join("x"), b"x").unwrap();
+			for index in [0, 1] {
+				let Err(Refusal::Message(err)) = install(&fixture.dir, "main", &plan, index, None)
+				else {
+					panic!("expected a refusal");
+				};
+				assert!(err.contains("Nothing was changed"), "{err}");
+				assert!(!fixture.dir.join("main.keptino").exists());
+			}
+		}
+
+		#[test]
+		fn setting_aside_never_writes_over_another_copy_or_a_changed_local_file() {
+			let fixture = Fixture::new("aside", &["r2"]);
+			let db = vault(1);
+			let ours = encode(&db);
+			let theirs = encode(&vault(1));
+			let waiting = encode(&db);
+			let vault_file = fixture.dir.join("main.keptino");
+			let aside = displaced_path(&fixture.dir, "main");
+
+			// Another displaced copy waits: nothing changes.
+			fs::write(&vault_file, &ours).unwrap();
+			fs::write(&aside, &waiting).unwrap();
+			let (err, changed) =
+				replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap_err();
+			assert!(err.contains("already waits") && !changed, "{err}");
+			assert_eq!(fs::read(&vault_file).unwrap(), ours);
+			assert_eq!(fs::read(&aside).unwrap(), waiting);
+
+			// The same bytes waiting are left as they are, and the copy
+			// opens.
+			fs::write(&aside, &ours).unwrap();
+			replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap();
+			assert_eq!(fs::read(&vault_file).unwrap(), theirs);
+			assert_eq!(fs::read(&aside).unwrap(), ours);
+			fs::remove_file(&aside).unwrap();
+
+			// The local file changed meanwhile: nothing replaced, nothing
+			// left aside.
+			fs::write(&vault_file, &waiting).unwrap();
+			let (err, changed) =
+				replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap_err();
+			assert!(err.contains("changed while") && !changed, "{err}");
+			assert_eq!(fs::read(&vault_file).unwrap(), waiting);
+			assert!(fs::symlink_metadata(&aside).is_err());
+
+			// Something other than a file at the displaced copy's name.
+			fs::write(&vault_file, &ours).unwrap();
+			fs::create_dir(&aside).unwrap();
+			assert!(replace_displacing(&fixture.dir, "main", &ours, &theirs).is_err());
+			assert_eq!(fs::read(&vault_file).unwrap(), ours);
+			fs::remove_dir(&aside).unwrap();
+
+			// The replacement fails: the local file stays, and so does no
+			// displaced copy.
+			let stuck = fixture.dir.join(".main.keptino");
+			fs::create_dir(&stuck).unwrap();
+			fs::write(stuck.join("x"), b"x").unwrap();
+			let (err, changed) =
+				replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap_err();
+			assert!(err.contains("could not be kept") && !changed, "{err}");
+			assert_eq!(fs::read(&vault_file).unwrap(), ours);
+			assert!(fs::symlink_metadata(&aside).is_err());
+		}
+
+		#[test]
+		fn a_displaced_copy_is_kept_as_a_new_vault_only_under_an_unused_name() {
+			let fixture = Fixture::new("keep", &["r2"]);
+			let db = vault(1);
+			let ours = encode(&db);
+			let dir = &fixture.dir;
+			let aside = displaced_path(dir, "main");
+			fs::write(&aside, &ours).unwrap();
+			let shown = sync::digest(&ours);
+			let keep = |name: &str| keep_displaced_in(dir, "main", shown, name);
+
+			// Names a vault used here, or this one's: refused, nothing written.
+			assert!(keep("main").is_err());
+			assert!(keep("").is_err());
+			assert!(keep("a/b").is_err());
+			for file in [
+				"used.keptino",
+				"gen.keptino.2",
+				"floor.revision",
+				"switches.storage",
+				"lines.verified",
+				"aside.keptino.displaced",
+			] {
+				fs::write(dir.join(file), b"").unwrap();
+				let name = file.split('.').next().unwrap();
+				let err = keep(name).unwrap_err();
+				assert!(err.contains(file), "{err}");
+			}
+			assert_eq!(fs::read(&aside).unwrap(), ours);
+
+			// Another copy than the one shown: refused.
+			assert!(keep_displaced_in(dir, "main", [9; 32], "kept").is_err());
+			assert!(fs::symlink_metadata(dir.join("kept.storage")).is_err());
+
+			// Interrupted after the switches: the displaced copy stays.
+			let stuck = dir.join(".stuck.keptino");
+			fs::create_dir(&stuck).unwrap();
+			fs::write(stuck.join("x"), b"x").unwrap();
+			assert!(keep("stuck").is_err());
+			assert_eq!(fs::read(&aside).unwrap(), ours);
+			assert!(fs::symlink_metadata(dir.join("stuck.keptino")).is_err());
+
+			// Kept: every bucket off for the new name, no floor, the same
+			// bytes, and the displaced copy gone. `main` is untouched.
+			keep("kept").unwrap();
+			assert_eq!(fs::read(dir.join("kept.keptino")).unwrap(), ours);
+			let switches = profiles::switches(dir, "kept").unwrap();
+			assert!(switches.explicit && switches.on.is_empty());
+			assert!(fs::symlink_metadata(dir.join("kept.revision")).is_err());
+			assert!(fs::symlink_metadata(&aside).is_err());
+			assert_eq!(profiles::switches(dir, "main").unwrap().on, ["r2"]);
+			let gathered = block_on(buckets::gather(dir, "kept", &fixture.connect));
+			assert!(gathered.buckets.is_empty());
+		}
+
+		#[test]
+		fn only_the_displaced_copy_shown_is_discarded() {
+			let fixture = Fixture::new("discard", &["r2"]);
+			let ours = encode(&vault(1));
+			let aside = displaced_path(&fixture.dir, "main");
+			fs::write(&aside, &ours).unwrap();
+			assert!(discard_displaced_in(&fixture.dir, "main", [9; 32]).is_err());
+			assert_eq!(fs::read(&aside).unwrap(), ours);
+			discard_displaced_in(&fixture.dir, "main", sync::digest(&ours)).unwrap();
+			assert!(fs::symlink_metadata(&aside).is_err());
+			assert!(discard_displaced_in(&fixture.dir, "main", sync::digest(&ours)).is_err());
+		}
+
+		#[test]
+		fn beside_another_vault_the_ranked_copy_is_offered_first_and_chosen_sets_this_devices_aside()
+		 {
+			let fixture = Fixture::new("ranked-stranger", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			let ours = encode(&db);
+			fixture.verified("backblaze", &base);
+			let elsewhere = vault(1);
+			encode(&elsewhere);
+			encode(&elsewhere);
+			let theirs = encode(&elsewhere);
+			fixture.put("backblaze", &theirs);
+			// Another vault at this one's floor or above, so it could open.
+			let foreign = vault(2);
+			encode(&foreign);
+			let stranger = encode(&foreign);
+			fixture.put("r2", &stranger);
+			let (reason, copies) = picks(
+				fixture
+					.plan(Some(&ours), revision(&ours), None)
+					.err()
+					.unwrap(),
+			);
+			assert_eq!(reason, DIFFERENT_VAULT_HELP);
+			assert_eq!(
+				copies,
+				[
+					(
+						Pick::Profile("backblaze".into(), sync::digest(&theirs)),
+						false
+					),
+					(Pick::Profile("r2".into(), sync::digest(&stranger)), true)
+				]
+			);
+			let pick = Pick::Profile("backblaze".into(), sync::digest(&theirs));
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), Some(&pick)) else {
+				panic!("expected a plan");
+			};
+			let (aside, _) = plan.ranked.as_ref().unwrap().displace.as_ref().unwrap();
+			assert_eq!(aside.as_slice(), &ours[..]);
+			// With another displaced copy waiting, that pick changes nothing
+			// and asks again, with consent bound to this device's copy.
+			let local = (
+				Arc::new(ours.clone()),
+				Summary::of(
+					&ours,
+					&Envelope::parse(&ours, KdfParams::BUILD_DEFAULT).unwrap(),
+				),
+			);
+			fs::write(fixture.dir.join("main.keptino"), &ours).unwrap();
+			fs::write(displaced_path(&fixture.dir, "main"), &base).unwrap();
+			let Err(refusal) = install(&fixture.dir, "main", &plan, 0, Some(&local)) else {
+				panic!("expected a choice");
+			};
+			assert_eq!(
+				picks(refusal).1,
+				[
+					(Pick::Local(sync::digest(&ours)), false),
+					(
+						Pick::Replacing {
+							profile: "backblaze".into(),
+							digest: sync::digest(&theirs),
+							local: sync::digest(&ours),
+						},
+						false
+					)
+				]
+			);
+			assert_eq!(fs::read(fixture.dir.join("main.keptino")).unwrap(), ours);
+			// The stranger chosen instead: nothing is set aside, as before.
+			let pick = Pick::Profile("r2".into(), sync::digest(&stranger));
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), Some(&pick)) else {
+				panic!("expected a plan");
+			};
+			assert!(plan.ranked.is_none());
 		}
 
 		#[test]

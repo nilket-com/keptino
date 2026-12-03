@@ -31,13 +31,16 @@ data class BitcoinInspection(
     val descriptor: String, val descriptorState: String, val masterKey: String
 )
 
+fun interface CandidateReader { fun read(index: Int): ByteArray? }
+
 object Core {
     init { System.loadLibrary("droid") }
     @JvmStatic external fun signStorage(put: Boolean, provider: String, location: String, endpoint: String, bucket: String, name: String,
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>
+    @JvmStatic external fun renameNoReplace(temp: String, destination: String): Int
     @JvmStatic external fun syncStamp(bytes: ByteArray): String
-    @JvmStatic external fun syncDecide(local: String?, floor: String, verified: Array<String>, found: Array<String>, predecessor: String?): Array<String>
-    @JvmStatic external fun syncWriteDecision(verified: String, found: String, predecessor: String?): String
+    @JvmStatic external fun syncDecide(local: String?, floor: String, verified: Array<String>, found: Array<String>, predecessor: String?, opened: String?): Array<String>
+    @JvmStatic external fun syncWriteDecision(verified: String, found: String, predecessor: String?, local: String? = null): String
     @JvmStatic external fun preflight(): Array<String>
     @JvmStatic external fun derivePepper(seed: ByteArray, memKib: Int): ByteArray
     @JvmStatic external fun create(dbName: String, password: ByteArray, pepper: ByteArray, mib: Int, passes: Int): Long
@@ -52,6 +55,8 @@ object Core {
     fun open(dbName: String, password: ByteArray, pepper: ByteArray, local: ByteArray?, remote: ByteArray?, kdfMemKib: Int, io: SecurityKeyIo? = null): Long =
         openWithKey(dbName, password, pepper, local, remote, kdfMemKib, io)
     @JvmStatic private external fun openWithKey(dbName: String, password: ByteArray, pepper: ByteArray, local: ByteArray?, remote: ByteArray?, kdfMemKib: Int, io: SecurityKeyIo?): Long
+    @JvmStatic external fun openCandidates(dbName: String, password: ByteArray, pepper: ByteArray, count: Int, localIndex: Int,
+        kdfMemKib: Int, reader: CandidateReader, io: SecurityKeyIo?): Long
     @JvmStatic external fun keySlots(h: Long): Array<String>
     @JvmStatic external fun hasKeySlots(file: ByteArray): Boolean
     @JvmStatic external fun fileStamp(file: ByteArray): ByteArray

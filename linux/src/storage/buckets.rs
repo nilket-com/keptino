@@ -158,15 +158,16 @@ pub struct Other {
 	pub digest: Digest,
 }
 
-/// Whether `found`, this vault under the same salt in other bytes, is at
-/// `ours`'s recorded revision or later. Then it cannot be behind `ours`: it
-/// is another side, such as one the operator did not choose, and is never
-/// caught up over, whatever was last verified there (ADR 0088). Revisions
-/// are compared only where both are recorded.
-pub(super) fn not_behind(found: &Summary, ours: &Summary) -> bool {
-	found.salt == ours.salt
-		&& found.digest != ours.digest
-		&& matches!((found.revision, ours.revision), (Some(theirs), Some(mine)) if theirs >= mine)
+/// What `store` holds for the vault now, by digest: checked before a copy
+/// that opened from it at unlock is kept here (ADR 0092). `None` is no
+/// readable vault.
+pub(super) async fn digest_now(
+	store: &Store,
+	dir: &Path,
+	db_name: &str,
+) -> Result<Option<Digest>, String> {
+	let fetched = store.fetch(dir, db_name).await?;
+	Ok(Fetch::of(Ok(fetched)).summary().map(|copy| copy.digest))
 }
 
 /// A password change this device made and has not uploaded everywhere:
@@ -457,6 +458,11 @@ impl Session {
 		}
 	}
 
+	/// The directory and vault name this session syncs.
+	pub(super) fn place(&self) -> (PathBuf, String) {
+		(self.dir.clone(), self.db_name.clone())
+	}
+
 	/// A session that syncs with nothing, for tests of the editor.
 	#[cfg(test)]
 	pub(super) fn detached() -> Self {
@@ -544,7 +550,9 @@ enum Outcome {
 	Held(Status),
 	/// Holds another side of this vault, not behind this save: held, and
 	/// its line cleared so no later save takes it for behind.
-	Diverged(Status),
+	/// Another side of the vault: held, with the line to record so no save
+	/// takes it for behind (`sync::hold_line`).
+	Diverged(Status, Option<Verified>),
 	/// Switched off before its request went out.
 	Skipped,
 }
@@ -702,8 +710,10 @@ pub(super) async fn save(
 				synced.push(name);
 			}
 			Outcome::Held(status) => problems.push((name, status)),
-			Outcome::Diverged(status) => {
-				lines.insert(name.clone(), Verified::Never);
+			Outcome::Diverged(status, line) => {
+				if let Some(line) = line {
+					lines.insert(name.clone(), line);
+				}
 				problems.push((name, status));
 			}
 			Outcome::Skipped => {}
@@ -781,11 +791,12 @@ async fn one(
 	// written over, whatever was last verified there, unless the operator
 	// confirmed replacing exactly that copy in this session.
 	if let (Some(copy), Some(ours)) = (fetch.summary(), ours)
-		&& not_behind(&copy, ours)
+		&& sync::not_behind(&copy, ours)
 		&& replaced != Some(copy.digest)
 	{
 		let status = Status::of(State::Conflict, &fetch);
-		return (Some(fetch), Outcome::Diverged(status));
+		let line = sync::hold_line(verified, copy.digest);
+		return (Some(fetch), Outcome::Diverged(status, line));
 	}
 	match sync::before_upload(verified, &found, lineage.predecessor) {
 		Write::Hold(State::Missing) => {
@@ -974,14 +985,16 @@ async fn check(
 		return Ok(After::Done);
 	}
 	// Another side of this vault, though it may be what was last verified
-	// there: a conflict. A switch-on clears its line so no save catches it
-	// up; after a loss the line stays, and a save's own check holds it.
-	if fetch
-		.summary()
-		.is_some_and(|copy| not_behind(&copy, &summary))
+	// there: a conflict. A switch-on holds its line as a save would, so no
+	// save catches it up (ADR 0092); after a loss the line stays, and a
+	// save's own check holds it.
+	if let Some(copy) = fetch.summary()
+		&& sync::not_behind(&copy, &summary)
 	{
-		if why == Check::SwitchOn {
-			lines.insert(name.to_owned(), Verified::Never);
+		if why == Check::SwitchOn
+			&& let Some(line) = sync::hold_line(seen, copy.digest)
+		{
+			lines.insert(name.to_owned(), line);
 			record(&lines)?;
 		}
 		set(
@@ -1565,6 +1578,50 @@ pub(super) mod tests {
 		let report = block_on(save(&session, Arc::clone(&next), &Lineage::default()));
 		assert_eq!(report.synced, ["r2"]);
 		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&next[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_side_under_a_line_naming_another_copy_keeps_the_line_and_is_missing_once_emptied() {
+		// r2 was last verified holding the base; another device then saved
+		// its own copy there at this save's revision (ADR 0092).
+		let (dir, buckets, session) = fixture("diverged-kept", &["r2"]);
+		switch(&dir, &[]);
+		let db = vault(1);
+		let base = encode(&db);
+		block_on(save(&session, Arc::clone(&base), &Lineage::default()));
+		let other = vault(1);
+		encode(&other);
+		encode(&other);
+		let theirs = encode(&other);
+		*buckets["r2"].object.lock().unwrap() = Some(theirs.to_vec());
+		let line = Verified::Object(sync::digest(&base));
+		let mut lines = BTreeMap::new();
+		lines.insert("r2".to_owned(), line);
+		profiles::write_verified(&dir, "main", &lines).unwrap();
+		switch(&dir, &["r2"]);
+		let line_now = || profiles::verified(&dir, "main").unwrap()["r2"];
+
+		// Held at a save at its revision, with its line kept.
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(matches!(status(&session, "r2"), Status::Conflict(Some(_))));
+		assert_eq!(line_now(), line);
+		// Switched off and on again: held, the line kept.
+		switch(&dir, &[]);
+		block_on(switch_on(&session, "r2", &Lineage::default())).unwrap();
+		assert!(matches!(status(&session, "r2"), Status::Conflict(Some(_))));
+		assert_eq!(line_now(), line);
+		// Saves past its revision leave it as it is.
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&theirs[..]));
+		assert_eq!(line_now(), line);
+		// Emptied, it is missing, and no save uploads to it.
+		*buckets["r2"].object.lock().unwrap() = None;
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(matches!(status(&session, "r2"), Status::Missing(_)));
+		assert_eq!(holds(&buckets["r2"]), None);
+		assert_eq!(line_now(), line);
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 

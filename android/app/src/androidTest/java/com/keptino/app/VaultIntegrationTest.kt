@@ -306,7 +306,7 @@ class VaultIntegrationTest {
         suspend fun reopen(local: ByteArray) {
             val decision = sync.inspect(local, storage.revisionFloor(name), false) { true }
             assertFalse(decision.fork)
-            sync.opened(decision.choices.first(), decision.states, false, false)
+            sync.opened(decision.choices.first(), decision, false, false)
         }
         when (phase) {
             "seed" -> {

@@ -14,7 +14,7 @@ use crate::gui::{
 };
 use crate::storage::KdfParams;
 use crate::storage::buckets::Status;
-use crate::storage::persistence::{CopyChoice, Pick};
+use crate::storage::persistence::{CopyChoice, Displaced, Newest, Pick};
 use crate::storage::profiles;
 use crate::{gui::colors, storage::PasswordEntry};
 use iced::{
@@ -239,7 +239,7 @@ pub struct UnlockExtras<'a> {
 pub fn copy_label(choice: &CopyChoice) -> String {
 	let place = match &choice.pick {
 		Pick::Local(_) => "This device".to_owned(),
-		Pick::Profile(name, _) => profiles::shown(name),
+		Pick::Profile(name, _) | Pick::Replacing { profile: name, .. } => profiles::shown(name),
 	};
 	let revision = choice
 		.revision
@@ -2474,6 +2474,100 @@ pub fn inspect_screen<'a>(inspect: &'a Inspect, status: &'a str) -> Element<'a, 
 
 /// The health report in place of the editor: four lists, names and figures
 /// only, and the way back.
+fn revision_saved(revision: Option<u64>, modified: u64) -> String {
+	format!(
+		"{}, saved {}",
+		revision.map_or_else(|| "no revision".to_owned(), |n| format!("revision {n}")),
+		local_date(i64::try_from(modified).ok())
+	)
+}
+
+/// The line an unlock shows when copies of the vault diverged and the
+/// newest opened (ADR 0092).
+pub fn newest_line(newest: &Newest) -> String {
+	let revision = newest
+		.revision
+		.map_or_else(|| "no revision".to_owned(), |n| format!("revision {n}"));
+	let saved = local_date(i64::try_from(newest.modified).ok());
+	// After the newest failed, the next one opened.
+	let which = if newest.first {
+		"newest"
+	} else {
+		"next newest"
+	};
+	let mut line = match &newest.from {
+		Some(profile) => format!(
+			"Opened the {which} copy: {revision} from {}, saved {saved}.",
+			profiles::shown(profile)
+		),
+		None => format!("Opened the {which} copy: this device's, {revision}, saved {saved}."),
+	};
+	if let Some(displaced) = &newest.displaced {
+		line.push_str(&format!(
+			" This device's copy, {}, is kept; Storage can keep it as a new vault.",
+			revision_saved(displaced.revision, displaced.modified)
+		));
+	}
+	line
+}
+
+/// The displaced copy's section of the Storage panel (ADR 0092).
+fn displaced_section<'a>(screen: &'a StorageScreen, displaced: &Displaced) -> Element<'a, Message> {
+	let mut actions = row![
+		styled_text_input("new vault name", &screen.keep_name)
+			.on_input(Message::StorageKeepName)
+			.on_submit(Message::StorageKeep)
+			.width(240),
+	]
+	.spacing(10)
+	.align_y(Center);
+	if !screen.keep_name.is_empty() {
+		actions = actions.push(outline_button(
+			"Keep as a new vault",
+			Message::StorageKeep,
+			colors::COBALT,
+			colors::TEXT,
+		));
+	}
+	actions = if screen.confirm_discard {
+		actions
+			.push(outline_button(
+				"Discard it",
+				Message::StorageDiscardConfirmed,
+				colors::AMBER,
+				colors::AMBER,
+			))
+			.push(outline_button(
+				"Keep it",
+				Message::StorageDiscardCanceled,
+				colors::COBALT,
+				colors::TEXT,
+			))
+	} else {
+		actions.push(outline_button(
+			"Discard",
+			Message::StorageDiscard,
+			colors::AMBER,
+			colors::AMBER,
+		))
+	};
+	column![
+		text("Displaced copy").size(15).font(BOLD).color(colors::TEXT),
+		container(
+			text(format!(
+				"This device's copy from before a newer one opened: {}. Keep it as a new vault to open it beside this one, or discard it.",
+				revision_saved(displaced.revision, displaced.modified)
+			))
+			.size(14)
+			.color(colors::AMBER)
+		)
+		.padding(Padding::ZERO.left(28)),
+		container(actions).padding(Padding::ZERO.left(28)),
+	]
+	.spacing(4)
+	.into()
+}
+
 /// A bucket's state as the Storage panel says it (ADR 0088).
 pub fn storage_line(status: &Status) -> String {
 	let other = |copy: &Option<crate::storage::buckets::Other>| match copy {
@@ -2514,6 +2608,9 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 			.color(colors::MUTED),
 	]
 	.spacing(10);
+	if let Some(displaced) = &screen.displaced {
+		body = body.push(displaced_section(screen, displaced));
+	}
 	if screen.rows.is_empty() {
 		body = body.push(
 			text("No bucket is set up on this device. Run setup.sh --configure-storage PROVIDER.")
@@ -3120,6 +3217,56 @@ pub(crate) fn local_date(seconds: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_unlock_line_names_the_newest_copy_and_the_displaced_one() {
+		let saved = |seconds| local_date(Some(seconds));
+		let displaced = Displaced {
+			digest: [0; 32],
+			revision: Some(16),
+			modified: 1_699_999_000,
+		};
+		let mut newest = Newest {
+			first: true,
+			from: Some("backblaze".into()),
+			revision: Some(17),
+			modified: 1_700_000_000,
+			displaced: Some(displaced),
+		};
+		assert_eq!(
+			newest_line(&newest),
+			format!(
+				"Opened the newest copy: revision 17 from Backblaze B2, saved {}. This device's copy, revision 16, saved {}, is kept; Storage can keep it as a new vault.",
+				saved(1_700_000_000),
+				saved(1_699_999_000)
+			)
+		);
+		newest.displaced = None;
+		assert_eq!(
+			newest_line(&newest),
+			format!(
+				"Opened the newest copy: revision 17 from Backblaze B2, saved {}.",
+				saved(1_700_000_000)
+			)
+		);
+		newest.first = false;
+		assert_eq!(
+			newest_line(&newest),
+			format!(
+				"Opened the next newest copy: revision 17 from Backblaze B2, saved {}.",
+				saved(1_700_000_000)
+			)
+		);
+		newest.first = true;
+		newest.from = None;
+		assert_eq!(
+			newest_line(&newest),
+			format!(
+				"Opened the newest copy: this device's, revision 17, saved {}.",
+				saved(1_700_000_000)
+			)
+		);
+	}
 
 	#[test]
 	fn the_grid_shows_at_most_24_words_and_counts_the_rest() {

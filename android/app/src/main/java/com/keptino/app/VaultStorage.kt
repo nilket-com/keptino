@@ -294,14 +294,16 @@ class VaultStorage(private val context: Context) {
     }
     internal fun requireUnusedName(name: String) = synchronized(revisionLock) {
         require(validVaultName(name)) { "Enter a vault name without a slash or NUL." }
-        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.1", ".buckets")
+        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.displaced", ".buckets")
         // Leave room for AtomicFile's suffix on every file this head writes.
         require((name + ".keptino.rekey.new").toByteArray().size <= 255) { "Vault name is too long." }
         val occupied = endings.any { ending ->
             val target = File(context.filesDir, name + ending)
             AtomicFile(target).present() || File(target.path + ".new").exists()
         }
-        check(!occupied && !store.containsAlias("keptino-revision-$name")) {
+        val generation = Regex(Regex.escape(name) + """\.(keptino|digisafe)\.[0-9]+(\.(bak|new))?""")
+        val names = context.filesDir.list() ?: throw IOException("Could not check existing vault names.")
+        check(!occupied && names.none(generation::matches) && !store.containsAlias("keptino-revision-$name")) {
             "This name already has a local vault or recovery data. Use Unlock or choose another name."
         }
     }
@@ -311,9 +313,88 @@ class VaultStorage(private val context: Context) {
         acceptRevision(name, revision, 0uL, persist)
     }
 
-    internal fun importNew(name: String, bytes: ByteArray) = synchronized(revisionLock) {
-        check(read(name) == null) { "A local vault with this name already exists. Choose a different name to import safely." }
-        write(name, bytes)
+    private fun displaced(name: String) = File(file(name).path + ".displaced")
+
+    private fun readDisplaced(name: String): ByteArray? {
+        val path = displaced(name)
+        return if (path.exists()) path.inputStream().use { it.readBounded(MAX_VAULT_BYTES, "Displaced vault") } else null
+    }
+    internal fun displacedStamp(name: String) = synchronized(revisionLock) { readDisplaced(name)?.let(BucketStamp::of) }
+
+    // A regular AtomicFile save can replace the destination. These copies must never do so.
+    private fun installNew(target: File, bytes: ByteArray, acceptIdentical: Boolean = false) {
+        require(bytes.size <= MAX_VAULT_BYTES) { "Vault is too large" }
+        val tmp = Files.createTempFile(context.filesDir.toPath(), ".vault-", ".tmp").toFile()
+        try {
+            android.system.Os.chmod(tmp.path, 0x180) // 0600
+            tmp.outputStream().use { it.write(bytes); it.fd.sync() }
+            val errno = Core.renameNoReplace(tmp.path, target.path)
+            if (errno == android.system.OsConstants.EEXIST) {
+                if (!acceptIdentical) throw IOException("This name is already in use.")
+                try { target.inputStream().use { verifyBytes(it, bytes) } } catch (error: IOException) {
+                    throw IOException("A displaced copy is already waiting in ${target.name}. Review it in Storage.", error)
+                }
+            } else {
+                if (errno != 0) throw IOException(android.system.ErrnoException("renameat2", errno))
+                target.inputStream().use { verifyBytes(it, bytes) }
+            }
+            // Make the new name durable before replacing the original or removing the displaced copy.
+            val directory = android.system.Os.open(context.filesDir.path, android.system.OsConstants.O_RDONLY, 0)
+            try { android.system.Os.fsync(directory) } finally { android.system.Os.close(directory) }
+        } finally { tmp.delete() }
+    }
+
+    internal fun adoptRanked(name: String, expected: ByteArray, winner: ByteArray) = synchronized(revisionLock) {
+        try {
+            installNew(displaced(name), expected, acceptIdentical = true)
+        } catch (e: Exception) {
+            throw IOException("Could not retain this device’s copy. ${e.message ?: displaced(name).name}", e)
+        }
+        check(read(name).contentEquals(expected)) { "The local vault changed. Unlock again before choosing a copy." }
+        adopt(name, expected, winner)
+    }
+
+    private fun pinned(name: String, digest: String): ByteArray {
+        val bytes = readDisplaced(name)
+        check(bytes != null && BucketStamp.of(bytes).digest == digest) { "The displaced copy changed. Review it again." }
+        return bytes
+    }
+    internal fun discardDisplaced(name: String, digest: String) = synchronized(revisionLock) {
+        pinned(name, digest)
+        Files.delete(displaced(name).toPath())
+    }
+    internal suspend fun keepDisplaced(name: String, digest: String, fresh: String,
+        authenticate: suspend (Cipher) -> Cipher, settingsSaved: (Settings) -> Unit, active: () -> Boolean) = settingsLock.withLock {
+        val old = readSettings(authenticate)
+        try {
+            check(fresh !in old.selections) { "Storage switches already exist for this name. Choose another name." }
+            val next = old.copy(selections = old.selections + (fresh to emptySet()))
+            replaceSettings(authenticate) {
+                check(active()) { "Storage changed. Reopen the vault." }
+                synchronized(revisionLock) { requireUnusedName(fresh); pinned(name, digest) }
+                next.encode()
+            }
+            settingsSaved(next.copy(pepper = byteArrayOf(), settingsVersion = settingsVersion))
+            synchronized(revisionLock) {
+                check(active()) { "Storage changed. Reopen the vault." }
+                requireUnusedName(fresh)
+                installNew(file(fresh), pinned(name, digest))
+                discardDisplaced(name, digest)
+            }
+        } finally { old.pepper.fill(0) }
+    }
+
+    internal suspend fun importNew(name: String, bytes: ByteArray, authenticate: suspend (Cipher) -> Cipher,
+                                  active: () -> Boolean) = settingsLock.withLock {
+        val settings = if (configured()) readSettings(authenticate) else null
+        try {
+            check(settings == null || name !in settings.selections) { "Storage switches already exist for this name. Choose another name." }
+            synchronized(revisionLock) {
+                check(active()) { "Import canceled." }
+                requireUnusedName(name)
+                installNew(file(name), bytes)
+            }
+        } finally { settings?.pepper?.fill(0) }
     }
 
     fun read(name: String): ByteArray? {
@@ -334,18 +415,20 @@ class VaultStorage(private val context: Context) {
     private fun verify(target: AtomicFile, bytes: ByteArray) {
         // AtomicFile can log a failed rename without throwing. Verify the committed
         // bytes before the caller marks the vault clean or starts a remote upload.
-        target.openRead().use { input ->
-            val buffer = ByteArray(8192)
-            var offset = 0
-            while (offset < bytes.size) {
-                val n = input.read(buffer, 0, minOf(buffer.size, bytes.size - offset))
-                if (n <= 0 || (0 until n).any { buffer[it] != bytes[offset + it] }) {
-                    throw IOException("Could not verify the saved vault")
-                }
-                offset += n
+        target.openRead().use { verifyBytes(it, bytes) }
+    }
+
+    private fun verifyBytes(input: java.io.InputStream, bytes: ByteArray) {
+        val buffer = ByteArray(8192)
+        var offset = 0
+        while (offset < bytes.size) {
+            val n = input.read(buffer, 0, minOf(buffer.size, bytes.size - offset))
+            if (n <= 0 || (0 until n).any { buffer[it] != bytes[offset + it] }) {
+                throw IOException("Could not verify the saved vault")
             }
-            if (input.read() != -1) throw IOException("Could not verify the saved vault")
+            offset += n
         }
+        if (input.read() != -1) throw IOException("Could not verify the saved vault")
     }
     private fun marker(name: String) = AtomicFile(File(file(name).path + ".rekey"))
 

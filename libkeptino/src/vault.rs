@@ -1558,28 +1558,51 @@ pub struct OpenedCopy<K: KeyStore> {
 /// try, the answer is `Unavailable`.
 pub fn open_in_order<K: KeyStore, E>(
 	copies: &[(Envelope, Source)],
+	derive: impl FnMut(&Candidate<'_>) -> Derived<K, E>,
+) -> Result<OpenedCopy<K>, UnlockError<E>> {
+	open_candidates(
+		copies
+			.iter()
+			.map(|(envelope, source)| Ok((envelope, *source))),
+		derive,
+	)
+}
+
+/// Streaming version of `open_in_order` for heads that fetch each candidate on demand.
+/// A recoverable read error skips that candidate while preserving its position in the order.
+pub fn open_candidates<K: KeyStore, E, T: std::borrow::Borrow<Envelope>>(
+	copies: impl IntoIterator<Item = Result<(T, Source), UnlockError<E>>>,
 	mut derive: impl FnMut(&Candidate<'_>) -> Derived<K, E>,
 ) -> Result<OpenedCopy<K>, UnlockError<E>> {
-	// The key that failed last, and the copy it was made for.
-	let mut spare: Option<(K, usize)> = None;
+	let mut spare = None;
 	let mut outcome = Err(UnlockError::Unavailable);
-	for (index, (envelope, source)) in copies.iter().enumerate() {
-		let reused = spare.take().and_then(|(key, made_for)| {
-			let earlier = &copies[made_for].0;
-			if earlier.salt == envelope.salt
-				&& earlier.kdf == envelope.kdf
-				&& earlier.slots == envelope.slots
-			{
-				Some(key)
-			} else {
-				key.zeroize();
-				None
+	for (index, copy) in copies.into_iter().enumerate() {
+		let (copy, source) = match copy {
+			Ok(copy) => copy,
+			Err(err) if err.is_recoverable() => {
+				outcome = Err(err);
+				continue;
 			}
-		});
+			Err(err) => {
+				outcome = Err(err);
+				break;
+			}
+		};
+		let envelope = copy.borrow();
+		let reused = spare
+			.take()
+			.and_then(|(key, salt, cost, slots): (K, _, _, Vec<_>)| {
+				if salt == envelope.salt && cost == envelope.kdf && slots == envelope.slots {
+					Some(key)
+				} else {
+					key.zeroize();
+					None
+				}
+			});
 		let key = match reused {
 			Some(key) => key,
 			None => match derive(&Candidate {
-				source: *source,
+				source,
 				salt: &envelope.salt,
 				cost: envelope.kdf,
 				slots: &envelope.slots,
@@ -1613,13 +1636,13 @@ pub fn open_in_order<K: KeyStore, E>(
 				outcome = Err(UnlockError::Open(OpenError::Format(FormatError::Damaged)));
 			}
 			Err((key, err)) => {
-				spare = Some((key, index));
+				spare = Some((key, envelope.salt, envelope.kdf, envelope.slots.clone()));
 				outcome = Err(UnlockError::Open(err));
 			}
 		}
 	}
 	// A key left over from a failed attempt is wiped on every path out.
-	if let Some((key, _)) = spare.take() {
+	if let Some((key, ..)) = spare.take() {
 		key.zeroize();
 	}
 	outcome
@@ -2292,6 +2315,51 @@ pub(crate) mod tests {
 		assert_eq!(
 			Envelope::parse(&resaved, KdfParams::CREATE).unwrap().kdf,
 			KdfParams::RELEASE
+		);
+	}
+
+	#[test]
+	fn open_candidates_reuses_the_spare_across_a_read_error_and_stops_on_cancellation() {
+		let salt = [7; crypto::SALT_SIZE];
+		let cost = KdfParams::DEBUG;
+		let db = Database::new(test_key(&salt, cost), "example", &salt);
+		let file = db.encode(false, cost).unwrap();
+		let good = Envelope::parse(&file, cost).unwrap();
+		let mut damaged = good.clone();
+		damaged.ciphertext[0] ^= 1;
+
+		let mut derivations = 0;
+		let derive = |candidate: &Candidate<'_>| -> Derived<HeapKey, Infallible> {
+			derivations += 1;
+			Derived::Key(test_key(candidate.salt, candidate.cost))
+		};
+		let opened = open_candidates(
+			[
+				Ok((&damaged, Source::Remote)),
+				Err(UnlockError::Unavailable),
+				Ok((&good, Source::Local)),
+			],
+			derive,
+		)
+		.unwrap();
+		assert_eq!(opened.index, 2);
+		assert_eq!(opened.database.meta("db_name").as_deref(), Some("example"));
+		assert_eq!(derivations, 1);
+
+		let mut reads = [
+			Ok((&damaged, Source::Remote)),
+			Err(UnlockError::Canceled),
+			Ok((&good, Source::Local)),
+		]
+		.into_iter();
+		let result = open_candidates(&mut reads, |candidate| {
+			Derived::<_, Infallible>::Key(test_key(candidate.salt, candidate.cost))
+		});
+		assert_eq!(result.err(), Some(UnlockError::Canceled));
+		assert_eq!(
+			reads.len(),
+			1,
+			"canceling a read leaves the next copy unread"
 		);
 	}
 

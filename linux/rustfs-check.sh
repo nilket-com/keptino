@@ -2,8 +2,9 @@
 # Runs the Linux head against a RustFS single node through the `s3`
 # provider: missing object, upload, download, overwrite, the bucket's
 # switch off and on again (ADR 0088), a bucket that lost the copy synced
-# there (ADR 0091), a save refused because the object changed underneath,
-# and the oversize bound. Three ways:
+# there (ADR 0091), copies that diverged between two homes (ADR 0092), a
+# save refused because the object changed underneath, and the oversize
+# bound. Three ways:
 #   ./linux/rustfs-check.sh                  a node on this machine over
 #                                            loopback HTTP (debug build only)
 #   ./linux/rustfs-check.sh --remote HOST    a node started over ssh on HOST
@@ -297,6 +298,80 @@ rm "$conf/$db.keptino"
 linux read "$db" "$password" >"$work/read.out"
 grep -q '"lost"' "$work/read.out" && grep -q '"recovered"' "$work/read.out" || { echo "the bucket copy lacks the edits saved while it was missing"; exit 1; }
 ok "the action uploaded this device's copy, the bucket reads Synced, and saves reach it again"
+
+say "Diverged: the newest copy opens and this home's copy is set aside as the displaced copy (ADR 0092)"
+# A second home, with the same pepper and store, opens the bucket's copy.
+home2=$work/home2
+mkdir -p "$home2/.config/keptino"
+cp "$conf/"{pepper.cred,storage-provider,s3.cred} "$home2/.config/keptino/"
+linux2() {
+	env HOME="$home2" PATH="$work/bin:$PATH" "$bin" "$@" 2>>"$work/linux.log"
+}
+linux2 read "$db" "$password" | grep -q '"recovered"' || { echo "the second home did not open the bucket's copy"; tail -5 "$work/linux.log"; exit 1; }
+# This home saves with every switch off; the second saves twice to the
+# bucket. Neither holds the other's edit, and the bucket's is newer.
+: >"$conf/$db.storage"
+printf '[{"name":"here","username":"g","password":"seven"}]' | linux write "$db" "$password"
+printf 's3\n' >"$conf/$db.storage"
+cp "$conf/$db.keptino" "$work/here.vault"
+printf '[{"name":"there","username":"h","password":"eight"}]' | linux2 write "$db" "$password"
+printf '[]' | linux2 write "$db" "$password"
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/there.b64"
+linux read "$db" "$password" >"$work/read.out"
+grep -q '"there"' "$work/read.out" && ! grep -q '"here"' "$work/read.out" || { echo "the newest copy did not open"; cat "$work/read.out"; tail -5 "$work/linux.log"; exit 1; }
+base64 -d "$work/there.b64" | cmp -s - "$conf/$db.keptino" || { echo "the newest copy was not kept on this device"; exit 1; }
+cmp -s "$conf/$db.keptino.displaced" "$work/here.vault" || { echo "this home's copy was not set aside byte for byte"; exit 1; }
+[[ $(stat -c %a "$conf/$db.keptino.displaced") == 600 ]] || { echo "the displaced copy is not private to its owner"; exit 1; }
+ok "the bucket's newer copy opened and this home's was set aside byte for byte"
+
+# The older copy put in the bucket is held at unlock and at a save.
+base64 -w0 "$work/here.vault" >"$work/here.b64"
+aws_curl PUT "$endpoint/$bucket/$db.keptino" "$work/here.b64" >/dev/null
+linux read "$db" "$password" | grep -q '"there"' || { echo "this home's copy did not open beside the older one"; tail -5 "$work/linux.log"; exit 1; }
+set +e
+printf '[{"name":"after","username":"i","password":"nine"}]' | linux write "$db" "$password"; rc=$?
+set -e
+[[ $rc == 3 ]] || { echo "a save beside the older copy did not report it (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+cmp -s "$work/curl.out" "$work/here.b64" || { echo "a save wrote over the older copy"; exit 1; }
+cmp -s "$conf/$db.keptino.displaced" "$work/here.vault" || { echo "the displaced copy changed"; exit 1; }
+ok 'an older copy put in the bucket was held at unlock and at a save, and the displaced copy stayed'
+# Put the bucket back as this home last verified it: behind, caught up by
+# the next save.
+aws_curl PUT "$endpoint/$bucket/$db.keptino" "$work/there.b64" >/dev/null
+
+if [[ -n $own_node ]]; then
+	say 'Diverged with no local file: a ranked copy that cannot be kept here opens nothing (ADR 0092)'
+	# A second bucket on the check's own node, as an added profile.
+	spare=$bucket-spare
+	code=$(aws_curl PUT "$endpoint/$spare")
+	[[ $code == 200 || $code == 409 ]] || { echo "cannot create the second bucket: HTTP $code"; exit 1; }
+	printf 's3\0%s\0%s\0%s\0%s\0%s' "$endpoint" "$spare" "$region" "$access_key" "$secret_key" >"$conf/storage-spare.cred"
+	db2=fork$$
+	printf '[{"name":"base","username":"j","password":"ten"}]' | linux2 create "$db2" "$password"
+	aws_curl GET "$endpoint/$bucket/$db2.keptino" >/dev/null
+	aws_curl PUT "$endpoint/$spare/$db2.keptino" "$work/curl.out" >/dev/null
+	printf '[{"name":"newer","username":"k","password":"eleven"}]' | linux2 write "$db2" "$password"
+	aws_curl GET "$endpoint/$bucket/$db2.keptino" >/dev/null; cp "$work/curl.out" "$work/newer.b64"
+	# This home has no copy and verified both buckets empty.
+	printf 's3\nspare\n' >"$conf/$db2.storage"
+	printf 's3 absent\nspare absent\n' >"$conf/$db2.verified"
+	cp "$conf/$db2.verified" "$work/verified2.before"
+	mkdir -p "$conf/.$db2.keptino/stuck"
+	set +e
+	linux read "$db2" "$password" >/dev/null; rc=$?
+	set -e
+	[[ $rc == 4 ]] || { echo "an unlock that could not keep its copy did not fail (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
+	grep -q "could not be kept on this device" "$work/linux.log" || { echo "the refusal did not name the failed write"; tail -5 "$work/linux.log"; exit 1; }
+	[[ ! -e $conf/$db2.keptino && ! -e $conf/$db2.revision ]] || { echo "a failed unlock left a vault file or advanced the floor"; exit 1; }
+	cmp -s "$conf/$db2.verified" "$work/verified2.before" || { echo "a failed unlock changed the verified lines"; exit 1; }
+	rm -r "$conf/.$db2.keptino"
+	linux read "$db2" "$password" | grep -q '"newer"' || { echo "the newest copy did not open once it could be kept"; tail -5 "$work/linux.log"; exit 1; }
+	base64 -d "$work/newer.b64" | cmp -s - "$conf/$db2.keptino" || { echo "the newest copy was not kept here byte for byte"; exit 1; }
+	ok 'a ranked copy that could not be kept opened nothing and left the floor and lines; kept, it opened'
+else
+	echo "note: two buckets are checked only on a node this script starts"
+fi
 
 say 'Conflict: an object changed between the open and the save is not overwritten'
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/before.b64"

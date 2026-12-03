@@ -72,6 +72,20 @@ pub struct Vault {
 	cost: KdfParams,
 }
 
+fn unlock_error(err: UnlockError<Error>) -> Error {
+	match err {
+		UnlockError::DifferentVault => Error::DifferentVault,
+		UnlockError::Derive(err) => err,
+		UnlockError::Open(OpenError::Decryption) => Error::Decryption,
+		UnlockError::Open(OpenError::Format(err)) => err.into(),
+		UnlockError::Open(OpenError::Memory(_)) => {
+			Error::Memory("cannot allocate vault key memory")
+		}
+		UnlockError::Unavailable => Error::SecurityKeyUnavailable,
+		UnlockError::Canceled => Error::Invalid("unlock canceled"),
+	}
+}
+
 impl Vault {
 	/// Opens the newer of the local and remote copies, preferring the local
 	/// one on a tie, or creates an empty database when there is neither. The
@@ -117,7 +131,7 @@ impl Vault {
 		local: Option<&[u8]>,
 		remote: Option<&[u8]>,
 		default_cost: KdfParams,
-		mut resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
+		resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
 	) -> Result<Self> {
 		let parse = |file: &[u8]| Envelope::parse(file, default_cost).map_err(Error::from);
 		let local = local.map(parse);
@@ -137,8 +151,61 @@ impl Vault {
 			(Some(Err(err)), _) | (_, Some(Err(err))) => return Err(err),
 			(local, remote) => (local.map(Result::unwrap), remote.map(Result::unwrap)),
 		};
-		let mut opened_roaming = None;
-		let derive = |candidate: &Candidate<'_>| {
+		let mut roaming = None;
+		let unlocked = unlock(
+			db_name,
+			local,
+			remote,
+			default_cost,
+			Self::deriver(password, pepper, resolve, &mut roaming),
+		)
+		.map_err(unlock_error)?;
+		Self::from_opened(
+			db_name,
+			unlocked.database,
+			unlocked.source,
+			unlocked.cost,
+			uploads_paused || unlocked.caution.is_some(),
+			roaming,
+		)
+	}
+
+	pub(crate) fn open_candidates(
+		db_name: &str,
+		password: &[u8],
+		pepper: &[u8; PEPPER_SIZE],
+		copies: impl Iterator<Item = std::result::Result<(Envelope, vault::Source), UnlockError<Error>>>,
+		local_index: Option<usize>,
+		resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
+	) -> Result<Self> {
+		let mut roaming = None;
+		let opened = vault::open_candidates(
+			copies,
+			Self::deriver(password, pepper, resolve, &mut roaming),
+		)
+		.map_err(unlock_error)?;
+		let source = if Some(opened.index) == local_index {
+			vault::Source::Local
+		} else {
+			vault::Source::Remote
+		};
+		Self::from_opened(
+			db_name,
+			opened.database,
+			source,
+			opened.cost,
+			opened.index != 0,
+			roaming,
+		)
+	}
+
+	fn deriver<'a>(
+		password: &'a [u8],
+		pepper: &'a [u8; PEPPER_SIZE],
+		mut resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error> + 'a,
+		opened_roaming: &'a mut Option<Arc<LockedKey>>,
+	) -> impl FnMut(&Candidate<'_>) -> Derived<LockedKey, Error> + 'a {
+		move |candidate: &Candidate<'_>| {
 			if let Err(err) = crate::security::check_fit(candidate.cost) {
 				return Derived::Failed(err);
 			}
@@ -160,42 +227,41 @@ impl Vault {
 				candidate.cost,
 			) {
 				Ok(key) => {
-					opened_roaming = match roaming.as_deref().map(LockedKey::from_bytes).transpose()
-					{
-						Ok(secret) => secret.map(Arc::new),
-						Err(error) => return Derived::Failed(error),
-					};
+					*opened_roaming =
+						match roaming.as_deref().map(LockedKey::from_bytes).transpose() {
+							Ok(secret) => secret.map(Arc::new),
+							Err(error) => return Derived::Failed(error),
+						};
 					Derived::Key(key)
 				}
 				Err(err) => Derived::Failed(err),
 			}
-		};
-		let unlocked =
-			unlock(db_name, local, remote, default_cost, derive).map_err(|err| match err {
-				UnlockError::DifferentVault => Error::DifferentVault,
-				UnlockError::Derive(err) => err,
-				UnlockError::Open(OpenError::Decryption) => Error::Decryption,
-				UnlockError::Open(OpenError::Format(err)) => err.into(),
-				UnlockError::Open(OpenError::Memory(_)) => {
-					Error::Memory("cannot allocate vault key memory")
-				}
-				UnlockError::Unavailable => Error::SecurityKeyUnavailable,
-				UnlockError::Canceled => Error::Invalid("unlock canceled"),
-			})?;
-		let source = match unlocked.source {
+		}
+	}
+
+	fn from_opened(
+		db_name: &str,
+		database: Database<LockedKey>,
+		source: vault::Source,
+		cost: KdfParams,
+		uploads_paused: bool,
+		roaming: Option<Arc<LockedKey>>,
+	) -> Result<Self> {
+		database.set_meta_entry(MetaEntry::new("db_name", db_name));
+		let source = match source {
 			vault::Source::New => Source::New,
 			vault::Source::Local => Source::Local,
 			vault::Source::Remote => Source::Remote,
 		};
 		Ok(Self {
-			database: unlocked.database,
-			roaming: opened_roaming,
+			database,
+			roaming,
 			working: PasswordEntry::try_new()?,
 			opened_name: None,
 			preview: None,
 			source,
-			uploads_paused: uploads_paused || unlocked.caution.is_some(),
-			cost: unlocked.cost,
+			uploads_paused,
+			cost,
 		})
 	}
 
@@ -1136,6 +1202,60 @@ mod tests {
 		}
 		assert_eq!(original.cost(), KdfParams::DEBUG);
 		assert_eq!(original.database.salt(), Some(context.salt));
+	}
+
+	#[test]
+	fn ranked_fallback_reuses_only_a_matching_android_derivation() {
+		use super::fixture_key::{FILE, PIN, assert_slots, daily_key};
+		use crate::security::ARENA_ENTRIES;
+		use libkeptino::fido::sim::{Device, HidDevice};
+		let valid = Envelope::parse(FILE, KdfParams::DEBUG).unwrap();
+		for (change_cost, change_slots, expected) in
+			[(false, false, 1), (true, false, 2), (false, true, 2)]
+		{
+			let mut damaged = valid.clone();
+			damaged.ciphertext[0] ^= 1;
+			if change_cost {
+				damaged.kdf.t_cost += 1;
+			}
+			if change_slots {
+				damaged.slots.pop();
+			}
+			let mut device = Device::Hid(HidDevice::new(daily_key()));
+			let copies = [
+				Ok((damaged, vault::Source::Remote)),
+				Ok((valid.clone(), vault::Source::Local)),
+			];
+			ARENA_ENTRIES.set(0);
+			let opened = Vault::open_candidates(
+				"recovered",
+				b"correct horse battery staple",
+				&fixture_pepper(),
+				copies.into_iter(),
+				Some(1),
+				|c| assert_slots(&mut device, c.slots, Some(PIN), 0),
+			)
+			.unwrap();
+			assert!(opened.uploads_paused);
+			assert_eq!(opened.source(), Source::Local);
+			assert_eq!(opened.meta("db_name").as_deref(), Some("recovered"));
+			assert_eq!(ARENA_ENTRIES.get(), expected);
+		}
+		let mut reads = 0;
+		let copies = [valid.clone(), valid].into_iter().map(|copy| {
+			reads += 1;
+			Ok((copy, vault::Source::Remote))
+		});
+		let result = Vault::open_candidates(
+			"recovered",
+			b"master",
+			&fixture_pepper(),
+			copies,
+			None,
+			|_| Derived::Canceled,
+		);
+		assert_eq!(result.err(), Some(Error::Invalid("unlock canceled")));
+		assert_eq!(reads, 1);
 	}
 
 	#[test]

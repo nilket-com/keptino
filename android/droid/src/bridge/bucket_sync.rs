@@ -95,6 +95,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 	seen: JObjectArray,
 	observations: JObjectArray,
 	pred: JString,
+	opened: JString,
 ) -> jobjectArray {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let local = if local.is_null() {
@@ -120,7 +121,18 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 			});
 		}
 		let decision = sync::decide(local, History { predecessor, floor }, &buckets);
+		let (states, records) = if opened.is_null() {
+			(decision.states.clone(), decision.records.clone())
+		} else {
+			sync::settle(
+				local,
+				&buckets,
+				&decision,
+				&summary(&string(env, &opened)?)?,
+			)
+		};
 		let (kind, choices) = match decision.choice {
+			Choice::Newest(c) => ("newest", c),
 			Choice::Fork(c) => ("fork", c),
 			Choice::Open(c) => ("open", c),
 			Choice::Rollback(c) => ("rollback", c),
@@ -135,7 +147,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 			.collect::<Vec<_>>()
 			.join(",");
 		let mut rows = vec![kind.to_owned(), order];
-		for (state, record) in decision.states.iter().zip(decision.records) {
+		for (state, record) in states.iter().zip(records) {
 			let state = match state {
 				State::Pending => "pending",
 				State::Missing => "missing",
@@ -147,6 +159,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 			let verified = match record {
 				Some(Verified::Object(d)) => hex(&d),
 				Some(Verified::Absent) => "-".to_owned(),
+				Some(Verified::Never) => "new".to_owned(),
 				_ => String::new(),
 			};
 			rows.push(format!("{state}:{verified}"));
@@ -161,6 +174,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 	seen: JString,
 	observation: JString,
 	pred: JString,
+	local: JString,
 ) -> jni::sys::jstring {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let verified = verified(&string(env, &seen)?)?;
@@ -170,6 +184,17 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 		} else {
 			Some(digest(&string(env, &pred)?)?)
 		};
+		if !local.is_null()
+			&& let Found::Object(held) = &found
+			&& sync::not_behind(held, &summary(&string(env, &local)?)?)
+		{
+			let result = if sync::hold_line(verified, held.digest).is_some() {
+				"diverged:new"
+			} else {
+				"diverged:"
+			};
+			return Ok(env.new_string(result).map_err(jni_error)?.into_raw());
+		}
 		let decision = match sync::before_upload(verified, &found, predecessor) {
 			Write::IfAbsent => "ifAbsent",
 			Write::IfMatches(_) => "ifMatches",
@@ -177,5 +202,117 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 			Write::Hold(_) => "hold",
 		};
 		Ok(env.new_string(decision).map_err(jni_error)?.into_raw())
+	})
+}
+
+/// Fetch one candidate per attempt. Both callbacks use the calling thread's JNIEnv;
+/// each borrow ends before the KDF or the next Java callback.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_openCandidates<'local>(
+	mut env: JNIEnv<'local>,
+	_: JObject<'local>,
+	name: JString<'local>,
+	password: JByteArray<'local>,
+	pepper: JByteArray<'local>,
+	count: jint,
+	local_index: jint,
+	mem: jint,
+	reader: JObject<'local>,
+	io: JObject<'local>,
+) -> jlong {
+	use libkeptino::{
+		format::Envelope,
+		vault::{Derived, OpenError, Source, UnlockError},
+	};
+	guard(&mut env, 0, |env| {
+		let name = string(env, &name)?;
+		let password = bytes(env, &password)?;
+		let pepper = bytes(env, &pepper)?;
+		let pepper = pepper
+			.as_slice()
+			.try_into()
+			.map_err(|_| Error::Invalid("pepper must be 32 bytes"))?;
+		let default_cost = KdfParams::memory_only(mem_kib(mem)?);
+		let shared = std::cell::RefCell::new(env);
+		let copies = (0..count).map(|i| {
+			let mut env = shared.borrow_mut();
+			let array = env
+				.call_method(&reader, "read", "(I)[B", &[JValue::Int(i)])
+				.and_then(|v| v.l())
+				.map_err(|err| UnlockError::Derive(jni_error(err)))?;
+			let array = env.auto_local(JByteArray::from(array));
+			if array.is_null() {
+				return Err(UnlockError::Unavailable);
+			}
+			let bytes = bytes(&env, &array).map_err(UnlockError::Derive)?;
+			let envelope = Envelope::parse(&bytes, default_cost)
+				.map_err(|err| UnlockError::Open(OpenError::Format(err)))?;
+			Ok((
+				envelope,
+				if i == local_index {
+					Source::Local
+				} else {
+					Source::Remote
+				},
+			))
+		});
+		let vault = Vault::open_candidates(
+			&name,
+			&password,
+			pepper,
+			copies,
+			usize::try_from(local_index).ok(),
+			|candidate| {
+				if io.is_null() {
+					Derived::Unavailable
+				} else {
+					crate::fido::resolve(
+						&mut AndroidKey {
+							env: *shared.borrow_mut(),
+							io: &io,
+						},
+						candidate.slots,
+					)
+				}
+			},
+		)?;
+		Ok(register(vault))
+	})
+}
+
+/// Android can deny hard links in an app's private directory. Install the synced
+/// temporary file atomically with the same no-replacement guarantee (API 30).
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_renameNoReplace(
+	mut env: JNIEnv,
+	_: JObject,
+	temp: JString,
+	destination: JString,
+) -> jint {
+	guard(&mut env, -1, |env| {
+		let path = |env: &mut JNIEnv, value: &JString| {
+			std::ffi::CString::new(string(env, value)?.as_bytes())
+				.map_err(|_| Error::Invalid("invalid file name"))
+		};
+		let from = path(env, &temp)?;
+		let to = path(env, &destination)?;
+		// Both paths are NUL-terminated and stay live throughout the call.
+		let result = unsafe {
+			libc::renameat2(
+				libc::AT_FDCWD,
+				from.as_ptr(),
+				libc::AT_FDCWD,
+				to.as_ptr(),
+				libc::RENAME_NOREPLACE as _,
+			)
+		};
+		Ok(if result == 0 {
+			0
+		} else {
+			std::io::Error::last_os_error()
+				.raw_os_error()
+				.unwrap_or(libc::EIO)
+		})
 	})
 }

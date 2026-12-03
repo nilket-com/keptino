@@ -54,6 +54,7 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
             Text("Storage", style = MaterialTheme.typography.headlineMedium)
         }
         Text(vm.dbName, style = MaterialTheme.typography.titleLarge)
+        vm.displacedCopy?.takeIf { vm.unlocked }?.let { DisplacedCopy(vm, it, authenticate) }
         if (vm.bucketRows.isEmpty()) Text("This vault is saved locally. Add a bucket to sync it.")
         for (row in vm.bucketRows) {
             val p = row.profile
@@ -102,6 +103,29 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
             confirmButton = { TextButton(onClick = { confirm = null; vm.replaceBucket(profile, other.stamp.digest) }) { Text("Replace copy") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } })
     }
+}
+
+@Composable
+private fun DisplacedCopy(vm: VaultViewModel, stamp: BucketStamp, authenticate: suspend (Cipher) -> Cipher) {
+    var keep by remember(stamp) { mutableStateOf(false) }
+    var discard by remember(stamp) { mutableStateOf(false) }
+    var fresh by remember(stamp) { mutableStateOf("") }
+    HorizontalDivider()
+    Text("Displaced copy", style = MaterialTheme.typography.titleMedium)
+    Text("Revision ${stamp.revision} · ${stamp.displayTime}")
+    Text(stamp.digest)
+    TextButton(enabled = !vm.busy, onClick = { keep = true }) { Text("Keep as a new vault") }
+    TextButton(enabled = !vm.busy, onClick = { discard = true }) { Text("Discard displaced copy") }
+    if (keep) AlertDialog(onDismissRequest = { keep = false }, title = { Text("Keep as a new vault") },
+        text = { Input("New vault name", fresh, { fresh = it }) },
+        confirmButton = { TextButton(enabled = validVaultName(fresh), onClick = {
+            keep = false; vm.keepDisplaced(stamp.digest, fresh, authenticate)
+        }) { Text("Keep") } }, dismissButton = { TextButton(onClick = { keep = false }) { Text("Cancel") } })
+    if (discard) AlertDialog(onDismissRequest = { discard = false }, title = { Text("Discard the displaced copy?") },
+        text = { Text("Remove the retained revision ${stamp.revision} from this device?") },
+        confirmButton = { TextButton(onClick = {
+            discard = false; vm.discardDisplaced(stamp.digest)
+        }) { Text("Discard") } }, dismissButton = { TextButton(onClick = { discard = false }) { Text("Cancel") } })
 }
 
 @Composable
