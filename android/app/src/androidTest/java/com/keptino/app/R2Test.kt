@@ -107,7 +107,7 @@ class R2Test {
             override fun disconnect() {}
             override fun usingProxy() = false
         } }
-        assertEquals("R2 vault is too large", assertThrows(IllegalStateException::class.java) { oversize.fetch("main") }.message)
+        assertEquals("Cloudflare R2 vault is too large", assertThrows(IllegalStateException::class.java) { oversize.fetch("main") }.message)
     }
 
     @Test fun settingsRemainSafeAcrossUpgradesAndDowngrades() {

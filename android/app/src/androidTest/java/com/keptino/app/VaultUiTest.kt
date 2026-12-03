@@ -411,7 +411,7 @@ class VaultUiTest {
         val storage = VaultStorage(context)
         val mock = args.getString("s3ProxyPort")
         val twoBuckets = args.containsKey("r2ProxyPort")
-        val savedText = if (twoBuckets) "Saved locally · 2 of 2 buckets synced" else if (mock == null) "Saved locally" else "Saved locally and to Backblaze"
+        val savedText = if (twoBuckets) "Saved locally. Synced to Backblaze and R2 backup." else if (mock == null) "Saved locally" else "Saved locally and to Backblaze"
         // An installation upgraded from the previous release: the first unlock migrates its setup.
         LegacySettings.clear(context)
         LegacySettings.write(context, if (mock == null) Settings(pepper) else S3Fixture.settings(pepper)); pepper.fill(0)
@@ -451,7 +451,7 @@ class VaultUiTest {
             }
             if (twoBuckets) {
                 openStorage()
-                compose.onNodeWithContentDescription("Sync backblaze").assertIsOn()
+                compose.onNodeWithContentDescription("Sync Backblaze").assertIsOn()
                 toggle("R2 backup", true)
                 compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
             }
@@ -519,13 +519,13 @@ class VaultUiTest {
             if (twoBuckets) {
                 openStorage()
                 toggle("R2 backup", false)
-                toggle("backblaze", false)
+                toggle("Backblaze", false)
                 compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
                 compose.onNodeWithContentDescription("Lock").performClick()
                 unlock()
                 openStorage()
                 compose.onNodeWithContentDescription("Sync R2 backup").assertIsOff()
-                compose.onNodeWithContentDescription("Sync backblaze").assertIsOff()
+                compose.onNodeWithContentDescription("Sync Backblaze").assertIsOff()
                 compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
             }
             // Both calls run on the main thread before the save can publish its result.

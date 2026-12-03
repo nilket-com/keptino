@@ -12,6 +12,7 @@ data class BucketProfile(val name: String, val provider: String, val bucket: Str
                          val keyId: String, val appKey: String, val endpoint: String = "") {
     override fun toString() = "$name ($provider)"
     internal val label get() = providerNames.getValue(provider)
+    internal val displayName get() = if (name == provider) label else name
     init {
         require(name.isNotBlank() && name.length <= 64 && name.none(Char::isISOControl)) { "Enter a profile name of up to 64 characters" }
         require(provider in providerNames) { "Unknown storage provider" }

@@ -44,7 +44,9 @@ internal data class BucketRecord(val verified: String, val status: BucketStatus,
 internal data class BucketRow(val profile: BucketProfile, val enabled: Boolean, val status: BucketStatus, val detail: String) {
     val message get() = if (detail.isEmpty()) status.label else "${status.label} · $detail"
 }
-internal data class BucketChoice(val profile: String?, val stamp: BucketStamp)
+internal data class BucketChoice(val profile: String?, val stamp: BucketStamp, val displayName: String) {
+    constructor(profile: BucketProfile?, stamp: BucketStamp) : this(profile?.name, stamp, profile?.displayName ?: "local copy")
+}
 internal data class BucketDecision(val fork: Boolean, val choices: List<BucketChoice>, val states: List<String>)
 internal data class BucketObservation(val stamp: BucketStamp?, val reachable: Boolean, val etag: String?) {
     val wire get() = if (reachable) stamp?.wire ?: "-" else "?"
@@ -121,7 +123,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         val choices = answer[1].split(',').filter(String::isNotEmpty).map { token ->
             val index = token.toInt()
             if (index < 0) BucketChoice(null, checkNotNull(localStamp))
-            else BucketChoice(profiles[index].name, checkNotNull(found[index].stamp))
+            else BucketChoice(profiles[index], checkNotNull(found[index].stamp))
         }
         val states = answer.drop(2).mapIndexed { index, state ->
             val other = found[index].stamp
@@ -136,7 +138,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         val conflicts = profiles.mapIndexedNotNull { index, profile ->
             val stamp = found[index].stamp ?: return@mapIndexedNotNull null
             if (states[index].substringBefore(':') in listOf("conflict", "other") && stamp.revision >= floor && stamp != localStamp)
-                BucketChoice(profile.name, stamp) else null
+                BucketChoice(profile, stamp) else null
         }
         val localSide = if (conflicts.isNotEmpty() && localStamp != null && localStamp.revision >= floor)
             listOf(BucketChoice(null, localStamp)) else emptyList()

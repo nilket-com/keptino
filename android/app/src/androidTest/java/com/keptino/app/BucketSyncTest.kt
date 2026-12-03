@@ -218,6 +218,19 @@ class BucketSyncTest {
         assertThrows(IllegalStateException::class.java) { storage.requireUnusedName(name) }
     }
 
+    @Test fun displayNamesDistinguishProviderDefaultsFromNamedBuckets() {
+        assertEquals("Backblaze", b2.copy(name = "backblaze").displayName)
+        assertEquals("Cloudflare R2", r2.copy(name = "r2").displayName)
+        assertEquals("Amazon S3", aws.displayName)
+        assertEquals("Google Cloud Storage", gcs.displayName)
+        assertEquals("Custom S3", aws.copy(name = "s3", provider = "s3", endpoint = "https://storage.example.org").displayName)
+        assertEquals("home", b2.displayName)
+        assertEquals("r2", b2.copy(name = "r2").displayName)
+        val stamp = BucketStamp.of(edit())
+        assertEquals("Cloudflare R2", BucketChoice(r2.copy(name = "r2"), stamp).displayName)
+        assertEquals("backup", BucketChoice(r2, stamp).displayName)
+    }
+
     @Test fun setupKeepsProfilesAndExplicitSelectionsWhenTheDefaultChanges() {
         val replacement = Settings(pepper, "new-id", "new-key", "backblaze", bucket = "another-bucket", region = "us-west-004")
         val merged = Settings.parse(settings.changeDefault(replacement).encode())

@@ -8,7 +8,7 @@ internal fun createVault(storage: VaultStorage, name: String, password: ByteArra
                          strength: Strength = Strength.standard,
                          newHandle: () -> Long = { Core.create(name, password, pepper, strength.mib, strength.passes) },
                          checkActive: () -> Unit): CreatedVault {
-    val service = if (remote?.label == "Cloudflare R2") "R2" else remote?.label
+    val service = remote?.label
     require(password.isNotEmpty()) { "Enter a master password." }
     check(remote == null || remote.conditional) { "Backblaze cannot safely reserve a new vault name. Create locally, then enable Backblaze in Storage." }
     storage.requireUnusedName(name)

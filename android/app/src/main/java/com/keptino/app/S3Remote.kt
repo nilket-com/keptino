@@ -21,8 +21,7 @@ internal class S3Remote(private val profile: BucketProfile,
     constructor(settings: Settings, connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }) :
         this(requireNotNull(settings.default), connect)
     val conditional = profile.provider != "backblaze"
-    override val label = profile.label
-    private val service = if (profile.provider == "r2") "R2" else label
+    override val label = profile.displayName
 
     private fun request(name: String, body: ByteArray? = null): HttpURLConnection {
         require(validVaultName(name)) { "Invalid vault name" }
@@ -62,14 +61,14 @@ internal class S3Remote(private val profile: BucketProfile,
         try {
             val code = conn.responseCode
             if (code == 404) {
-                val missing = conn.errorStream?.use { it.readBounded(MAX_METADATA_BYTES, "$service error") }
+                val missing = conn.errorStream?.use { it.readBounded(MAX_METADATA_BYTES, "$label error") }
                 if (missing != null && missingKey(missing)) return RemoteObject(null)
             }
-            check(code == 200) { "$service download failed (HTTP $code)." }
-            check(conn.contentLengthLong <= MAX_VAULT_BODY_BYTES) { "$service vault is too large" }
-            val body = conn.inputStream.use { it.readBounded(MAX_VAULT_BODY_BYTES, "$service vault") }
+            check(code == 200) { "$label download failed (HTTP $code)." }
+            check(conn.contentLengthLong <= MAX_VAULT_BODY_BYTES) { "$label vault is too large" }
+            val body = conn.inputStream.use { it.readBounded(MAX_VAULT_BODY_BYTES, "$label vault") }
             val bytes = java.util.Base64.getDecoder().decode(body)
-            check(bytes.size <= MAX_VAULT_BYTES) { "$service vault is too large" }
+            check(bytes.size <= MAX_VAULT_BYTES) { "$label vault is too large" }
             return RemoteObject(bytes, conn.getHeaderField("ETag"))
         } finally { conn.disconnect() }
     }
@@ -77,7 +76,7 @@ internal class S3Remote(private val profile: BucketProfile,
     override fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean {
         val etag = previous.etag
         if (conditional && previous.bytes != null) require(etag != null && etag != "\"*\"" && etag.matches(Regex("\"[!#-~]+\""))) {
-            "$service returned no strong ETag. Reopen before uploading."
+            "$label returned no strong ETag. Reopen before uploading."
         }
         require(bytes.size <= MAX_VAULT_BYTES)
         val body = Base64.encode(bytes, Base64.NO_WRAP)
@@ -93,7 +92,7 @@ internal class S3Remote(private val profile: BucketProfile,
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
             if (conditional && code in listOf(404, 409, 412)) return false
-            check(code in 200..299) { "$service upload failed (HTTP $code)." }
+            check(code in 200..299) { "$label upload failed (HTTP $code)." }
             return true
         } finally { conn.disconnect() }
     }

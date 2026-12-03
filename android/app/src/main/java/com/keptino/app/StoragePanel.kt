@@ -33,12 +33,12 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
             HorizontalDivider()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(p.name, style = MaterialTheme.typography.titleMedium)
-                    Text("${p.label} · ${p.bucket}")
+                    Text(p.displayName, style = MaterialTheme.typography.titleMedium)
+                    Text(if (p.name == p.provider) p.bucket else "${p.label} · ${p.bucket}")
                     Text(if (row.enabled) row.message else "Sync off")
                 }
                 Switch(row.enabled, { vm.switchBucket(p, it, authenticate) }, enabled = !vm.busy && !vm.dirty && !vm.editing,
-                    modifier = Modifier.semantics { contentDescription = "Sync ${p.name}" })
+                    modifier = Modifier.semantics { contentDescription = "Sync ${p.displayName}" })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(enabled = !vm.busy, onClick = { original = p; editing = true }) { Text("Change keys") }
@@ -65,7 +65,7 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
     }
     confirm?.let { other ->
         val profile = vm.bucketRows.first { it.profile.name == other.profile }.profile
-        AlertDialog(onDismissRequest = { confirm = null }, title = { Text("Replace the copy in ${profile.name}?") },
+        AlertDialog(onDismissRequest = { confirm = null }, title = { Text("Replace the copy in ${profile.displayName}?") },
             text = { Text("Replace revision ${other.stamp.revision} in this bucket with the device’s revision ${vm.savedRevision}?") },
             confirmButton = { TextButton(onClick = { confirm = null; vm.replaceBucket(profile, other.stamp.digest) }) { Text("Replace copy") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } })
@@ -83,7 +83,7 @@ private fun BucketProfileDialog(original: BucketProfile?, close: () -> Unit, sav
     var secret by remember { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = close, title = { Text(if (original == null) "Add bucket" else "Change keys for $name") },
+    AlertDialog(onDismissRequest = close, title = { Text(if (original == null) "Add bucket" else "Change keys for ${original.displayName}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (original == null) {

@@ -463,7 +463,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                     OutlinedButton(enabled = !vm.busy, onClick = {
                         vm.unlock(password.take(), false, authenticate, securityKey(), choice = choice)
                         masterVisible = false
-                    }) { Text("Open ${choice.profile ?: "local copy"} · revision ${choice.stamp.revision} · ${choice.stamp.displayTime}") }
+                    }) { Text("Open ${choice.displayName} · revision ${choice.stamp.revision} · ${choice.stamp.displayTime}") }
                 }
                 if (vm.adoptName == vm.dbName && !offline) {
                     var confirm by remember(vm.dbName) { mutableStateOf(false) }

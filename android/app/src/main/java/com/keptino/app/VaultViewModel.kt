@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.icu.text.ListFormatter
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LiveData
@@ -15,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.util.Locale
 import javax.crypto.Cipher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -133,7 +135,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         } }
         if (started == generation) {
             sync.update(saved); showBuckets(sync)
-            status = "Saved ${profile.name}"
+            status = "Saved ${profile.displayName}"
         }
     }
     internal fun switchBucket(profile: BucketProfile, on: Boolean, authenticate: suspend (Cipher) -> Cipher) = task { started ->
@@ -151,10 +153,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         confirmEmptyBucket = false
         showBuckets(sync)
         if (on && file != null) withContext(Dispatchers.IO) { sync.enable(profile, file) { started == generation } }
-        if (started == generation) { showBuckets(sync); status = if (on) "Sync enabled for ${profile.name}" else "Sync disabled for ${profile.name}" }
+        if (started == generation) { showBuckets(sync); status = if (on) "Sync enabled for ${profile.displayName}" else "Sync disabled for ${profile.displayName}" }
     }
     internal fun reviewChoice(profile: BucketProfile): BucketChoice? =
-        buckets?.observed?.get(profile.name)?.stamp?.let { BucketChoice(profile.name, it) }
+        buckets?.observed?.get(profile.name)?.stamp?.let { BucketChoice(profile, it) }
 
     internal fun openBucketCopy(choice: BucketChoice) {
         if (busy || dirty || editing || !unlocked) return
@@ -199,7 +201,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var editing by mutableStateOf(false); private set
     var inEntry by mutableStateOf(false); private set
     var pendingNames by mutableStateOf(emptySet<String>()); private set
-    val syncLabel get() = sessionSync?.label ?: bucketRows.filter { it.enabled }.joinToString { it.profile.name }.ifEmpty { "Local" }
+    val syncLabel get() = sessionSync?.label ?: bucketRows.filter { it.enabled }.joinToString { it.profile.displayName }.ifEmpty { "Local" }
     internal suspend fun rows(): List<EntryRow> {
         val opened = handle
         return withContext(Dispatchers.Default) {
@@ -342,7 +344,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     check(candidates.isNotEmpty()) {
                         val problems = group.rows.filter { it.enabled && it.status in setOf(BucketStatus.Pending, BucketStatus.Conflict) }
                         if (problems.isEmpty()) "No database found. Check the name, import a vault, or choose Create vault."
-                        else problems.joinToString("\n") { "${it.profile.name} · ${it.message}" }
+                        else problems.joinToString("\n") { "${it.profile.displayName} · ${it.message}" }
                     }
                     var failure: Exception? = null
                     var accepted: BucketChoice? = null
@@ -870,8 +872,14 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 if (!group.current()) status = "Saved locally. Storage settings changed. Reopen the vault before syncing."
                 else if (active.isNotEmpty()) {
                     val synced = active.count { it.status == BucketStatus.Synced }
-                    status = if (active.size == 1 && synced == 1) "Saved locally and to ${active.single().profile.label}"
-                        else "Saved locally · $synced of ${active.size} buckets synced"
+                    status = when {
+                        synced < active.size -> "Saved locally · $synced of ${active.size} buckets synced"
+                        active.size == 1 -> "Saved locally and to ${active.single().profile.displayName}"
+                        else -> {
+                            val names = ListFormatter.getInstance(Locale.ENGLISH).format(active.map { it.profile.displayName })
+                            "Saved locally. Synced to $names."
+                        }
+                    }
                 }
             }
             return
