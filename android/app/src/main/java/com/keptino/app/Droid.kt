@@ -31,7 +31,7 @@ data class BitcoinInspection(
 
 object Core {
     init { System.loadLibrary("droid") }
-    @JvmStatic external fun signR2(put: Boolean, account: String, bucket: String, name: String,
+    @JvmStatic external fun signStorage(put: Boolean, r2: Boolean, location: String, bucket: String, name: String,
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>
     @JvmStatic external fun preflight(): Array<String>
     @JvmStatic external fun derivePepper(seed: ByteArray, memKib: Int): ByteArray

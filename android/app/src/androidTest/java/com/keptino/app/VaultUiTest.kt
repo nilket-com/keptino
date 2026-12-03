@@ -84,9 +84,9 @@ class VaultUiTest {
         val replacement = args.getString("newPassword")!!
         val pepper = pepper()
         val storage = VaultStorage(context)
-        val settings = Settings(pepper, "test-key-id", "test-app-key", args.getString("mockBaseUrl")!!)
-        val client = Backblaze(settings)
-        val original = checkNotNull(client.download(name))
+        val settings = S3Fixture.settings(pepper)
+        val client = S3Remote(settings)
+        val original = checkNotNull(client.fetch(name).bytes)
         val stale = CloudSession(client, name, original, offline = false, initiallyPaused = false)
         LegacySettings.clear(context)
         LegacySettings.write(context, settings)
@@ -123,7 +123,7 @@ class VaultUiTest {
                 submit("incorrect")
                 compose.waitUntil(90_000) { shown("Decryption failure.") }
                 org.junit.Assert.assertArrayEquals(before, storage.read(name))
-                org.junit.Assert.assertArrayEquals(original, client.download(name))
+                org.junit.Assert.assertArrayEquals(original, client.fetch(name).bytes)
                 submit(current)
                 compose.waitUntil(90_000) { !shown("Save password change") && shown("Saved locally and to Backblaze") }
             }
@@ -131,7 +131,7 @@ class VaultUiTest {
             assertFalse(original.contentEquals(successor))
             assertFalse(kotlinx.coroutines.runBlocking { stale.upload(original) { true } })
             assertTrue(stale.paused)
-            org.junit.Assert.assertArrayEquals(successor, client.download(name))
+            org.junit.Assert.assertArrayEquals(successor, client.fetch(name).bytes)
             fun opens(file: ByteArray, password: String) {
                 val h = Core.open(name, password.toByteArray(), pepper, file, null, PRODUCTION_MEMORY_KIB)
                 try { assertTrue(Core.query(h, "bank")) } finally { Core.close(h) }
@@ -409,11 +409,11 @@ class VaultUiTest {
         val pepper = pepper()
         val name = args.getString("dbName") ?: "interop"
         val storage = VaultStorage(context)
-        val mock = args.getString("mockBaseUrl")
+        val mock = args.getString("s3ProxyPort")
         val savedText = if (mock == null) "Saved locally" else "Saved locally and to Backblaze"
         // An installation upgraded from the previous release: the first unlock migrates its setup.
         LegacySettings.clear(context)
-        LegacySettings.write(context, if (mock == null) Settings(pepper) else Settings(pepper, "test-key-id", "test-app-key", mock)); pepper.fill(0)
+        LegacySettings.write(context, if (mock == null) Settings(pepper) else S3Fixture.settings(pepper)); pepper.fill(0)
         if (mock == null) storage.write(name, fixture) else {
             storage.file(name).delete()
             java.io.File(storage.file(name).path + ".bak").delete()

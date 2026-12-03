@@ -4,11 +4,12 @@ package com.keptino.app
 internal data class CreatedVault(val handle: Long, val file: ByteArray)
 
 internal fun createVault(storage: VaultStorage, name: String, password: ByteArray, pepper: ByteArray,
-                         r2: R2?, key: AndroidSecurityKey?,
+                         r2: S3Remote?, key: AndroidSecurityKey?,
                          strength: Strength = Strength.standard,
                          newHandle: () -> Long = { Core.create(name, password, pepper, strength.mib, strength.passes) },
                          checkActive: () -> Unit): CreatedVault {
     require(password.isNotEmpty()) { "Enter a master password." }
+    check(r2 == null || r2.conditional) { "Backblaze cannot safely reserve a new vault name. Use R2 or local-only settings." }
     storage.requireUnusedName(name)
     if (r2 != null) check(r2.fetch(name).bytes == null) { "This vault already exists in R2. Use Unlock." }
     checkActive()

@@ -158,8 +158,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun changeSetup() { if (!busy && !unlocked) { configured = false; status = "Leave both pepper fields empty to keep the saved pepper" } }
-    fun setup(seed: ByteArray, pepperHex: ByteArray, keyIdInput: String, appKeyInput: String, authUrl: String, authenticate: suspend (Cipher) -> Cipher,
-              provider: String = "b2", account: String = "", bucket: String = "") = task(seed, pepperHex) { started ->
+    fun setup(seed: ByteArray, pepperHex: ByteArray, keyIdInput: String, appKeyInput: String, authenticate: suspend (Cipher) -> Cipher,
+              provider: String, account: String, bucket: String, region: String) = task(seed, pepperHex) { started ->
         // Backblaze keys never contain whitespace; keyboards and pastes often add some.
         val keyId = keyIdInput.trim(); val appKey = appKeyInput.trim()
         require((keyId.isBlank() && appKey.isBlank()) || (keyId.isNotBlank() && appKey.isNotBlank())) { "Enter both access keys or leave both empty" }
@@ -176,7 +176,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         try {
-            withContext(Dispatchers.IO) { storage.writeSettings(Settings(pepper, keyId, appKey, authUrl, provider, account.trim(), bucket.trim()), authenticate) }
+            val settings = when {
+                provider == "r2" -> Settings(pepper, keyId, appKey, provider, account = account.trim(), bucket = bucket.trim())
+                keyId.isEmpty() && bucket.isBlank() && region.isBlank() -> Settings(pepper)
+                else -> Settings(pepper, keyId, appKey, "backblaze", bucket = bucket.trim(), region = Settings.backblazeRegion(region))
+            }
+            withContext(Dispatchers.IO) { storage.writeSettings(settings, authenticate) }
             configured = true
             refreshKeyProtection()
             if (started == generation) status = "Setup saved"
@@ -191,7 +196,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         val cache = getApplication<Application>().cacheDir
         val (token, received) = withContext(Dispatchers.IO) { UsbSetup.receive(cache) }
         try {
-            val found = withContext(Dispatchers.IO) { R2(received).fetch(name).bytes != null }
+            val found = withContext(Dispatchers.IO) { S3Remote(received).fetch(name).bytes != null }
             check(started == generation) { "Setup canceled" }
             withContext(Dispatchers.IO) { storage.writeSettings(received, authenticate) }
             withContext(Dispatchers.IO) { UsbSetup.receipt(cache, token, if (found) "found" else "empty") }
@@ -231,7 +236,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             settings = openedSettings
             if (started != generation) return@task
             refreshKeyProtection()
-            val sync = openedSettings.remote()
+            val legacyOffline = offline && openedSettings.provider == "legacy-b2"
+            val sync = if (legacyOffline) null else openedSettings.remote()
             val cloudSession = withContext(Dispatchers.IO + NonCancellable) {
                 val local = storage.read(name)
                 val remote = if (offline) null else sync?.fetch(name)?.bytes
@@ -272,6 +278,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             sessionSync = cloudSession
             handle = pendingHandle; pendingHandle = 0L; unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
             status = if (Core.source(handle) == 2) "Opened remote database" else "Opened local database"
+            if (legacyOffline) status += ". " + Settings.LEGACY_MESSAGE
             if (sessionSync?.paused == true) status += ". The local and remote copies need reconciliation. Uploads paused."
             Core.clear(handle); refresh()
         } catch (error: DifferentVault) {
@@ -300,7 +307,6 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             settings = authorized
             val remote = authorized.remote()
             check(remote == null || !offline) { "Go online to check the bucket before creating a vault." }
-            check(remote == null || remote is R2) { "Backblaze cannot safely reserve a new vault name. Use R2 or local-only settings." }
             withContext(Dispatchers.IO + NonCancellable) {
                 val active = { check(started == generation) { "Creation canceled." } }
                 active()

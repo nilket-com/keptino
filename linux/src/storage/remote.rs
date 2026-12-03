@@ -2,8 +2,6 @@ use super::secret::SecretMemory;
 use base64ct::{Base64, Encoding};
 use libkeptino::s3;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
-use serde::Deserialize;
-use sha1::{Digest, Sha1};
 use std::{
 	fs, io,
 	path::Path,
@@ -15,7 +13,10 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
 const BAD_CREDENTIAL: &str = "Invalid storage credential. Run setup with --configure-storage.";
-const B2_AUTH_URL: &str = "https://api.backblazeb2.com/b2api/v2/b2_authorize_account";
+/// A Backblaze credential from before ADR 0085, made for the native API,
+/// which sends the application key itself with every authorization.
+const BACKBLAZE_NATIVE: &str =
+	"Backblaze now uses its S3-compatible API. Run setup with --configure-storage backblaze.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
@@ -99,20 +100,36 @@ impl Provider {
 			.timeout(Duration::from_secs(30))
 			.build()
 			.map_err(|_| "Cannot initialize the storage connection.")?;
+		self.build(&client, credentials, db_name, body, precondition)?
+			.send()
+			.await
+			.map_err(|_| format!("Could not reach {} storage.", self.name()))
+	}
+
+	/// The signed request for the vault object. Every provider signs with
+	/// SigV4, so the secret never leaves this machine (ADR 0085).
+	fn build(
+		self,
+		client: &Client,
+		credentials: &[u8],
+		db_name: &str,
+		body: Option<String>,
+		precondition: Precondition<'_>,
+	) -> Result<RequestBuilder> {
 		let fields: Vec<_> = std::str::from_utf8(credentials)
 			.map_err(|_| BAD_CREDENTIAL)?
 			.split('\0')
 			.collect();
 		let key = format!("{db_name}.keptino");
-		let req = match fields.as_slice() {
-			[_, id, secret] if self == Self::Backblaze && !id.is_empty() && !secret.is_empty() => {
-				backblaze_request(&client, id, secret, &s3::encode_segment(&key), body).await?
-			}
-			[bucket, location, id, secret] if matches!(self, Self::Aws | Self::Gcs | Self::R2) => {
+		match fields.as_slice() {
+			[_, _, _] if self == Self::Backblaze => Err(BACKBLAZE_NATIVE.into()),
+			[bucket, location, id, secret]
+				if matches!(self, Self::Backblaze | Self::Aws | Self::Gcs | Self::R2) =>
+			{
 				let (endpoint, region) = self.endpoint(location)?;
 				let endpoint = s3::validate_endpoint(&endpoint).map_err(|_| BAD_CREDENTIAL)?;
 				s3_request(
-					&client,
+					client,
 					&endpoint,
 					bucket,
 					&key,
@@ -121,12 +138,12 @@ impl Provider {
 					secret,
 					body,
 					precondition,
-				)?
+				)
 			}
 			[..] if self == Self::S3 => {
 				let (endpoint, bucket, region, id, secret) = s3_fields(&fields)?;
 				s3_request(
-					&client,
+					client,
 					&endpoint,
 					bucket,
 					&key,
@@ -135,13 +152,10 @@ impl Provider {
 					secret,
 					body,
 					precondition,
-				)?
+				)
 			}
-			_ => return Err(BAD_CREDENTIAL.into()),
-		};
-		req.send()
-			.await
-			.map_err(|_| format!("Could not reach {} storage.", self.name()))
+			_ => Err(BAD_CREDENTIAL.into()),
+		}
 	}
 
 	fn endpoint(self, location: &str) -> Result<(String, &str)> {
@@ -153,6 +167,7 @@ impl Provider {
 			return Err(BAD_CREDENTIAL.into());
 		}
 		match self {
+			Self::Backblaze => Ok((format!("https://s3.{location}.backblazeb2.com"), location)),
 			Self::Aws => {
 				let domain = if location.starts_with("cn-") {
 					"amazonaws.com.cn"
@@ -184,11 +199,11 @@ impl Provider {
 			.map(str::to_owned);
 		if status == StatusCode::NOT_FOUND {
 			let bytes = bounded_body(resp, "storage response").await?;
-			if self.missing_key(&bytes) {
+			if s3::is_missing_key(&bytes) {
 				return Ok(Fetched {
 					bytes: None,
 					etag: None,
-					conditional: self != Self::Backblaze,
+					conditional: self.conditional(),
 				});
 			}
 		} else if status == StatusCode::OK {
@@ -198,7 +213,7 @@ impl Provider {
 			return Ok(Fetched {
 				bytes: Some(data),
 				etag,
-				conditional: self != Self::Backblaze,
+				conditional: self.conditional(),
 			});
 		}
 		Err(format!(
@@ -208,16 +223,11 @@ impl Provider {
 		))
 	}
 
-	fn missing_key(self, bytes: &[u8]) -> bool {
-		if self == Self::Backblaze {
-			#[derive(Deserialize)]
-			struct StorageError {
-				code: String,
-			}
-			serde_json::from_slice::<StorageError>(bytes).is_ok_and(|e| e.code == "not_found")
-		} else {
-			s3::is_missing_key(bytes)
-		}
+	/// Whether the store honors `If-Match` and `If-None-Match` on an upload.
+	/// Backblaze's S3 API refuses `If-None-Match` on `PUT`, so its saves stay
+	/// unconditional, as they were on its native API (ADR 0018, ADR 0085).
+	fn conditional(self) -> bool {
+		self != Self::Backblaze
 	}
 }
 
@@ -226,8 +236,9 @@ impl Provider {
 pub(super) struct Fetched {
 	pub bytes: Option<Vec<u8>>,
 	pub etag: Option<String>,
-	/// Whether the store speaks S3, where a replacement must be conditioned
-	/// on a strong entity tag from the very fetch that was compared.
+	/// Whether the store honors preconditions, so a replacement must be
+	/// conditioned on a strong entity tag from the very fetch that was
+	/// compared.
 	pub conditional: bool,
 }
 
@@ -456,77 +467,6 @@ fn s3_request(
 	Ok(req)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct B2Authorization {
-	authorization_token: String,
-	download_url: String,
-	api_url: String,
-	allowed: B2Bucket,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct B2Bucket {
-	bucket_id: String,
-	bucket_name: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct B2Upload {
-	authorization_token: String,
-	upload_url: String,
-}
-
-async fn b2_json<T: serde::de::DeserializeOwned>(req: RequestBuilder) -> Result<T> {
-	let resp = req.send().await.map_err(|_| "Could not reach Backblaze.")?;
-	if !resp.status().is_success() {
-		return Err(format!(
-			"Backblaze request failed (HTTP {}).",
-			resp.status().as_u16()
-		));
-	}
-	resp.json()
-		.await
-		.map_err(|_| "Invalid Backblaze response. Check the bucket-scoped application key.".into())
-}
-
-async fn backblaze_request(
-	client: &Client,
-	id: &str,
-	secret: &str,
-	key: &str,
-	body: Option<String>,
-) -> Result<RequestBuilder> {
-	let auth: B2Authorization =
-		b2_json(client.get(B2_AUTH_URL).basic_auth(id, Some(secret))).await?;
-	if let Some(body) = body {
-		let upload: B2Upload = b2_json(
-			client
-				.post(format!("{}/b2api/v2/b2_get_upload_url", auth.api_url))
-				.header("Authorization", auth.authorization_token)
-				.json(&serde_json::json!({ "bucketId": auth.allowed.bucket_id })),
-		)
-		.await?;
-		let checksum = hex::encode(Sha1::digest(body.as_bytes()));
-		Ok(client
-			.post(upload.upload_url)
-			.header("Authorization", upload.authorization_token)
-			.header("X-Bz-File-Name", key)
-			.header("Content-Type", "text/plain")
-			.header("X-Bz-Content-Sha1", checksum)
-			.header("X-Bz-Info-Author", "Keptino")
-			.header("X-Bz-Server-Side-Encryption", "AES256")
-			.body(body))
-	} else {
-		Ok(client
-			.get(format!(
-				"{}/file/{}/{key}",
-				auth.download_url, auth.allowed.bucket_name
-			))
-			.header("Authorization", auth.authorization_token))
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -648,7 +588,8 @@ mod tests {
 				.unwrap_err();
 			assert!(err.contains("no usable entity tag"), "{unusable:?}: {err}");
 		}
-		// Backblaze has its own API and no conditional write; nothing is required.
+		// Backblaze refuses preconditions; nothing is required (ADR 0085).
+		assert!(!Provider::Backblaze.conditional());
 		assert_eq!(
 			fetched(Some(vec![1]), None, false).precondition().unwrap(),
 			Precondition::None
@@ -656,13 +597,109 @@ mod tests {
 	}
 
 	#[test]
-	fn only_provider_missing_object_errors_can_start_a_vault() {
-		for provider in [Provider::Aws, Provider::Gcs, Provider::R2, Provider::S3] {
-			assert!(provider.missing_key(b"<Error><Code>NoSuchKey</Code></Error>"));
-			assert!(!provider.missing_key(b"<Error><Code>NoSuchBucket</Code></Error>"));
-			assert!(!provider.missing_key(b""));
+	fn only_a_missing_object_can_start_a_vault() {
+		assert!(s3::is_missing_key(b"<Error><Code>NoSuchKey</Code></Error>"));
+		assert!(!s3::is_missing_key(
+			b"<Error><Code>NoSuchBucket</Code></Error>"
+		));
+		assert!(!s3::is_missing_key(
+			b"<Error><Code>AccessDenied</Code></Error>"
+		));
+		assert!(!s3::is_missing_key(b""));
+		// The native API's answer means nothing on the S3 API.
+		assert!(!s3::is_missing_key(br#"{"code":"not_found"}"#));
+	}
+
+	const B2: &[u8] = b"vaults\0us-west-004\0b2keyid\0b2appkey";
+
+	#[test]
+	fn backblaze_signs_with_sigv4_and_never_sends_its_key() {
+		let client = Client::new();
+		for (body, precondition) in [
+			(None, Precondition::None),
+			(Some("ZmFrZQ=="), Precondition::None),
+		] {
+			let req = Provider::Backblaze
+				.build(
+					&client,
+					B2,
+					"Team vault",
+					body.map(String::from),
+					precondition,
+				)
+				.unwrap()
+				.build()
+				.unwrap();
+			assert_eq!(req.url().scheme(), "https");
+			assert_eq!(req.url().host_str(), Some("s3.us-west-004.backblazeb2.com"));
+			assert_eq!(req.url().path(), "/vaults/Team%20vault.keptino");
+			assert_eq!(
+				req.method(),
+				if body.is_some() {
+					Method::PUT
+				} else {
+					Method::GET
+				}
+			);
+			let headers = req.headers();
+			assert_eq!(headers["host"], "s3.us-west-004.backblazeb2.com");
+			let auth = headers["authorization"].to_str().unwrap();
+			assert!(
+				auth.starts_with("AWS4-HMAC-SHA256 Credential=b2keyid/"),
+				"{auth}"
+			);
+			assert!(auth.contains("/us-west-004/s3/aws4_request"), "{auth}");
+			assert!(!auth.contains("b2appkey"));
+			for (name, value) in headers {
+				let value = value.to_str().unwrap_or_default();
+				assert!(!value.contains("b2appkey"), "{name}");
+				assert!(!value.starts_with("Basic "), "{name}");
+			}
+			assert!(headers.get("if-match").is_none());
+			assert!(headers.get("if-none-match").is_none());
 		}
-		assert!(Provider::Backblaze.missing_key(br#"{"code":"not_found"}"#));
-		assert!(!Provider::Backblaze.missing_key(br#"{"code":"unauthorized"}"#));
+	}
+
+	#[test]
+	fn a_native_backblaze_credential_is_refused_before_any_request() {
+		let client = Client::new();
+		let err = Provider::Backblaze
+			.build(
+				&client,
+				b"keptino-key\0b2keyid\0b2appkey",
+				"vault",
+				None,
+				Precondition::None,
+			)
+			.err()
+			.unwrap();
+		assert_eq!(err, BACKBLAZE_NATIVE);
+	}
+
+	#[test]
+	fn a_backblaze_region_must_be_a_plain_label() {
+		assert_eq!(
+			Provider::Backblaze.endpoint("eu-central-003").unwrap(),
+			(
+				"https://s3.eu-central-003.backblazeb2.com".to_string(),
+				"eu-central-003"
+			)
+		);
+		let client = Client::new();
+		for bad in [
+			"vaults\0\0id\0secret",
+			"vaults\0US-WEST-004\0id\0secret",
+			"vaults\0us-west-004.evil.com\0id\0secret",
+			"vaults\0us-west-004/x\0id\0secret",
+			"Vaults\0us-west-004\0id\0secret",
+			"vaults\0us-west-004\0\0secret",
+			"vaults\0us-west-004\0id\0",
+			"vaults\0us-west-004\0id\0secret\0extra",
+		] {
+			let err = Provider::Backblaze
+				.build(&client, bad.as_bytes(), "vault", None, Precondition::None)
+				.err();
+			assert_eq!(err.as_deref(), Some(BAD_CREDENTIAL), "{bad:?}");
+		}
 	}
 }

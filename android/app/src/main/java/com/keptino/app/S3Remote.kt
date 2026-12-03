@@ -16,13 +16,15 @@ interface VaultRemote {
     fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean
 }
 
-internal class R2(private val settings: Settings,
+internal class S3Remote(private val settings: Settings,
                   private val connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }) : VaultRemote {
-    override val label = "Cloudflare R2"
+    val conditional = settings.provider == "r2"
+    override val label = if (conditional) "Cloudflare R2" else "Backblaze"
+    private val service = if (conditional) "R2" else "Backblaze"
 
     private fun request(name: String, body: ByteArray? = null): HttpURLConnection {
         require(validVaultName(name)) { "Invalid vault name" }
-        val (url, date, hash, authorization) = Core.signR2(body != null, settings.account, settings.bucket, name,
+        val (url, date, hash, authorization) = Core.signStorage(body != null, conditional, if (conditional) settings.account else settings.region, settings.bucket, name,
             settings.keyId, settings.appKey, body ?: byteArrayOf(), System.currentTimeMillis() / 1000)
         return connect(URL(url)).apply {
             connectTimeout = 15000
@@ -58,36 +60,38 @@ internal class R2(private val settings: Settings,
         try {
             val code = conn.responseCode
             if (code == 404) {
-                val missing = conn.errorStream?.use { it.readBounded(MAX_METADATA_BYTES, "R2 error") }
+                val missing = conn.errorStream?.use { it.readBounded(MAX_METADATA_BYTES, "$service error") }
                 if (missing != null && missingKey(missing)) return RemoteObject(null)
             }
-            check(code == 200) { "R2 download failed (HTTP $code)." }
-            check(conn.contentLengthLong <= MAX_VAULT_BODY_BYTES) { "R2 vault is too large" }
-            val body = conn.inputStream.use { it.readBounded(MAX_VAULT_BODY_BYTES, "R2 vault") }
+            check(code == 200) { "$service download failed (HTTP $code)." }
+            check(conn.contentLengthLong <= MAX_VAULT_BODY_BYTES) { "$service vault is too large" }
+            val body = conn.inputStream.use { it.readBounded(MAX_VAULT_BODY_BYTES, "$service vault") }
             val bytes = java.util.Base64.getDecoder().decode(body)
-            check(bytes.size <= MAX_VAULT_BYTES) { "R2 vault is too large" }
+            check(bytes.size <= MAX_VAULT_BYTES) { "$service vault is too large" }
             return RemoteObject(bytes, conn.getHeaderField("ETag"))
         } finally { conn.disconnect() }
     }
 
     override fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean {
         val etag = previous.etag
-        if (previous.bytes != null) require(etag != null && etag != "\"*\"" && etag.matches(Regex("\"[!#-~]+\""))) {
+        if (conditional && previous.bytes != null) require(etag != null && etag != "\"*\"" && etag.matches(Regex("\"[!#-~]+\""))) {
             "R2 returned no strong ETag. Reopen before uploading."
         }
         require(bytes.size <= MAX_VAULT_BYTES)
         val body = Base64.encode(bytes, Base64.NO_WRAP)
         val conn = request(name, body)
         try {
-            if (previous.bytes == null) conn.setRequestProperty("If-None-Match", "*")
-            else conn.setRequestProperty("If-Match", etag)
+            if (conditional) {
+                if (previous.bytes == null) conn.setRequestProperty("If-None-Match", "*")
+                else conn.setRequestProperty("If-Match", etag)
+            }
             conn.setRequestProperty("Content-Type", "text/plain")
             conn.doOutput = true
             conn.setFixedLengthStreamingMode(body.size)
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
-            if (code in listOf(404, 409, 412)) return false
-            check(code in 200..299) { "R2 upload failed (HTTP $code)." }
+            if (conditional && code in listOf(404, 409, 412)) return false
+            check(code in 200..299) { "$service upload failed (HTTP $code)." }
             return true
         } finally { conn.disconnect() }
     }

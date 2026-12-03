@@ -13,7 +13,7 @@ Android keeps each installation's private files and Keystore settings separate.
 1. Open each vault in the old app (`com.digisafe.app`), save your edits and use
    **Export saved vault** to put the encrypted file in Downloads or another folder you can access.
 2. Install Keptino and configure it with the original pepper seed or pepper value.
-   Enter your Backblaze credentials again if you use sync.
+   For Backblaze sync, enter the bucket name, S3 region, key ID and application key.
 3. Enter the same database name, choose **Import Linux vault**, select the exported
    `.digisafe` file and unlock with the original master password. Check the entries
    before removing the old app. Keptino uses `.keptino` for new saves and exports.
@@ -198,9 +198,8 @@ Local-only settings create the file on the phone. With R2 configured,
 leave **Open local copy only** unchecked. Keptino reserves the name in R2
 before saving the local copy. If another device wins the race, Keptino
 tries to unlock that device's copy. If the connection drops during creation,
-use **Unlock** to check whether R2 received it. The Backblaze native upload
-API cannot reserve a name, so Android offers creation with local-only or R2
-settings.
+use **Unlock** to check whether R2 received it. Backblaze B2 cannot reserve a name with a conditional PUT. Create a Backblaze
+vault on Linux, then open it on Android.
 
 ## Open an existing Linux vault
 
@@ -209,8 +208,11 @@ settings.
    an existing vault. Do not paste real credentials into test fixtures or logs.
 2. For sync, use the same provider and bucket as Linux. R2 settings can be
    transferred over USB as described above. For Backblaze B2, enter the
-   bucket-restricted application key ID and application key. Leave sync disabled
-   to use local import and export.
+   bucket name, S3 region (or the regional S3 endpoint from the bucket page), and
+   bucket-restricted key ID and application key. To replace an older Backblaze
+   setup, choose **Change setup** and leave both pepper fields empty to keep
+   your saved pepper. **Open local copy only** works with the saved pepper while
+   cloud setup is pending. Leave all Backblaze fields empty for local import and export.
 3. Enter the database name used on Linux. Unlock with sync enabled to download
    the encrypted vault, or import a Linux `.keptino` file. Import refuses to
    overwrite an existing local file.
@@ -339,9 +341,8 @@ The native core owns master keys and the vault. Kotlin requests secret fields on
 on reveal or copy. Revealed/edited text still passes through JVM/Compose strings,
 which cannot be reliably wiped. Locking clears application references.
 
-The debug build allows plain HTTP only for the emulator host (`10.0.2.2`) and
-loopback in the B2 client, for the local mock. Release requires HTTPS. No real
-Backblaze account is needed for local import/export or automated mock tests.
+Both builds use HTTPS for cloud requests. The instrumentation tests trust a temporary
+certificate for their isolated RustFS bucket in the test process.
 
 ## Verification
 
@@ -394,11 +395,11 @@ The command inherits the managed emulator's `ANDROID_SERIAL`. The full suite
 sets a temporary test PIN (default `1234`, configurable with `--device-pin`)
 and clears it at the end. It exercises the real system
 credential prompt, canceled reads and writes, and migration of legacy setup.
-The script starts an isolated Backblaze
-mock and connects through `adb reverse`; it does not depend on emulator host-IP
-routing. It checks native error handling, Keystore/local storage, the Linux debug
-fixture and B2 upload/download. The visible editor opens the unmarked 4 MiB
-fixture from local storage and from the mock bucket. Linux reopens all five
+Install `rustfs`, `openssl` and a `curl` build with `--aws-sigv4` on the host.
+The script starts a temporary RustFS server and reaches its HTTPS endpoint through
+`adb reverse`. It checks native error handling, Keystore/local storage, the Linux
+debug fixture and signed Backblaze reads and writes. The visible editor opens the unmarked 4 MiB
+fixture from local storage and from the temporary bucket. Linux reopens all five
 Android outputs using the public pepper in `droid/tests/fixtures/manifest.json`.
 Logs and outputs are under `build/reports/interop/`.
 

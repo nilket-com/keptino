@@ -20,7 +20,7 @@ class CreateVaultTest {
     private val password = "correct horse battery staple".toByteArray()
     private val pepper = "3cd9546c0999a233094b17ca466b70e94cb3dc10cdf9a718d35ad025c4da2ae1".hexToByteArray()
     private fun name() = "phone-" + UUID.randomUUID()
-    private fun create(name: String, remote: R2? = null) =
+    private fun create(name: String, remote: S3Remote? = null) =
         createVault(storage, name, password, pepper, remote, null) {}
 
     private class Reply(url: URL, val status: Int, val data: ByteArray) : HttpURLConnection(url) {
@@ -35,10 +35,18 @@ class CreateVaultTest {
     }
 
     private val missing = "<Error><Code>NoSuchKey</Code></Error>".toByteArray()
-    private fun remote(responses: List<Pair<Int, ByteArray>>, requests: MutableList<Reply> = mutableListOf()): R2 {
+    @Test fun backblazeCreateRefusesBeforeTouchingEitherCopy() {
+        val settings = Settings(pepper, "fixture-id", "fixture-key", "backblaze", bucket = "fixture", region = "us-west-004")
+        val remote = S3Remote(settings) { error("Unexpected network access") }
+        val name = "refuse-b2-" + java.util.UUID.randomUUID()
+        assertThrows(IllegalStateException::class.java) { create(name, remote) }
+        assertNull(storage.read(name))
+    }
+
+    private fun remote(responses: List<Pair<Int, ByteArray>>, requests: MutableList<Reply> = mutableListOf()): S3Remote {
         val settings = Settings(pepper, "fixture-id", "fixture-key", provider = "r2", account = "a".repeat(32), bucket = "fixture")
         val replies = responses.iterator()
-        return R2(settings) {
+        return S3Remote(settings) {
             val (code, body) = replies.next()
             Reply(it, code, body).also(requests::add)
         }

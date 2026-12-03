@@ -1258,11 +1258,12 @@ pub extern "system" fn Java_com_keptino_app_Core_prepareKeys<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_keptino_app_Core_signR2<'local>(
+pub extern "system" fn Java_com_keptino_app_Core_signStorage<'local>(
 	mut env: JNIEnv<'local>,
 	_this: JObject<'local>,
 	put: jboolean,
-	account: JString<'local>,
+	r2: jboolean,
+	location: JString<'local>,
 	bucket: JString<'local>,
 	name: JString<'local>,
 	id: JString<'local>,
@@ -1271,15 +1272,36 @@ pub extern "system" fn Java_com_keptino_app_Core_signR2<'local>(
 	seconds: jlong,
 ) -> jobjectArray {
 	guard(&mut env, std::ptr::null_mut(), |env| {
-		let account = string(env, &account)?;
-		if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
-			return Err(Error::Invalid("invalid R2 account ID"));
-		}
-		let endpoint = libkeptino::s3::validate_endpoint(&format!(
-			"https://{}.r2.cloudflarestorage.com",
-			account.to_ascii_lowercase()
-		))
-		.map_err(|_| Error::Invalid("invalid R2 endpoint"))?;
+		let location = string(env, &location)?;
+		let (url, region) = if r2 != 0 {
+			if location.len() != 32 || !location.bytes().all(|b| b.is_ascii_hexdigit()) {
+				return Err(Error::Invalid("invalid R2 account ID"));
+			}
+			(
+				format!(
+					"https://{}.r2.cloudflarestorage.com",
+					location.to_ascii_lowercase()
+				),
+				"auto",
+			)
+		} else {
+			if location.is_empty()
+				|| location.len() > 63
+				|| location.starts_with('-')
+				|| location.ends_with('-')
+				|| !location
+					.bytes()
+					.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+			{
+				return Err(Error::Invalid("invalid Backblaze region"));
+			}
+			(
+				format!("https://s3.{}.backblazeb2.com", location.as_str()),
+				location.as_str(),
+			)
+		};
+		let endpoint = libkeptino::s3::validate_endpoint(&url)
+			.map_err(|_| Error::Invalid("invalid storage endpoint"))?;
 		let signed = libkeptino::s3::sign(
 			if put != 0 {
 				libkeptino::s3::Method::Put
@@ -1289,13 +1311,13 @@ pub extern "system" fn Java_com_keptino_app_Core_signR2<'local>(
 			&endpoint,
 			&string(env, &bucket)?,
 			&format!("{}.keptino", string(env, &name)?.as_str()),
-			"auto",
+			region,
 			&string(env, &id)?,
 			&string(env, &secret)?,
 			&bytes(env, &body)?,
 			u64::try_from(seconds).map_err(|_| Error::Invalid("invalid system time"))?,
 		)
-		.map_err(|_| Error::Invalid("invalid R2 request"))?;
+		.map_err(|_| Error::Invalid("invalid storage request"))?;
 		string_array(
 			env,
 			vec![

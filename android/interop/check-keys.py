@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from s3_fixture import Fixture
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
@@ -38,14 +39,14 @@ def peer(command):
 
 with tempfile.TemporaryDirectory() as bucket, \
         peer(["cargo", "run", "--quiet", "--locked", "-p", "droid", "--example", "fixture-key"]) as key, \
-        peer([sys.executable, "android/interop/b2mock.py", "--dir", bucket, "--port", "0",
-              "--key-id", "test-key-id", "--app-key", "test-app-key"]) as cloud:
+        peer([sys.executable, "android/interop/s3_fixture.py", "--dir", bucket]) as cloud:
+    fixture_args = [item for key, value in Fixture(bucket, cloud).args().items() for item in ("-e", key, value)]
     package = "com.keptino.app.keycheck" if args.installed_keycheck else "com.keptino.app"
     if not args.installed_keycheck:
         for apk in ("debug/app-debug.apk", "androidTest/debug/app-debug-androidTest.apk"):
             subprocess.run([*adb, "install", "-r", args.apk_dir / apk], check=True)
     result = subprocess.run([*adb, "shell", "am", "instrument", "-w", "-r", "-e", "port", str(key),
-                             "-e", "mockBaseUrl", f"http://127.0.0.1:{cloud}", "-e", "class",
+                             *fixture_args, "-e", "class",
                              "com.keptino.app.SecurityKeyTest",
                              f"{package}.test/androidx.test.runner.AndroidJUnitRunner"],
                             capture_output=True, text=True, timeout=300, check=True)

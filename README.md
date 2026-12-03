@@ -276,13 +276,15 @@ private bucket. S3-compatible providers (`r2`, `gcs`, `aws`, and custom `s3`)
 use Keptino's pure-Rust Signature Version 4 code over HTTPS (plaintext HTTP is
 refused in release builds) with `If-Match` / `If-None-Match` preconditions so
 writes refuse concurrent overwrites from another device. Backblaze B2
-(`backblaze`) uses the B2 native API over HTTPS with a pre-upload check and
-unconditional upload.
+(`backblaze`) uses B2's S3-compatible API with the same SigV4 signing on both
+Linux and Android, so the application key never leaves the device; B2 answers
+`501 NotImplemented` to `If-Match` and `If-None-Match` on `PUT`, so its uploads
+stay unconditional after a pre-upload check (ADR 0085).
 
 | Provider | What to provision | Free storage terms |
 | --- | --- | --- |
 | Cloudflare R2 (`r2`) | Standard bucket in the default jurisdiction and an Object Read & Write token scoped to that bucket. Enter bucket name, account ID, access key ID, and secret access key. [R2 setup](https://developers.cloudflare.com/r2/get-started/s3/) | 10 GB-month/month with free operation allowances. [R2 pricing](https://developers.cloudflare.com/r2/pricing/) |
-| Backblaze B2 (`backblaze`) | Read/write application key restricted to the vault bucket. Enter key name, ID, and application key. | First 10 GB free. [B2 pricing](https://www.backblaze.com/cloud-storage/pricing) |
+| Backblaze B2 (`backblaze`) | Read/write application key restricted to the vault bucket, made after May 2020 (the master key cannot use the S3-compatible API). Enter bucket name, the bucket's S3 endpoint (e.g. `s3.us-west-004.backblazeb2.com`), key ID, and application key. Credentials saved for the native B2 API before ADR 0085 are refused on both Linux and Android until re-entered. | First 10 GB free. [B2 pricing](https://www.backblaze.com/cloud-storage/pricing) |
 | Google Cloud Storage (`gcs`) | Standard bucket, service account with Storage Object User, and an HMAC key. Enter bucket name, location (e.g. `us-central1`), HMAC access ID, and secret. [HMAC keys](https://cloud.google.com/storage/docs/authentication/hmackeys) | 5 GB-month/month across `us-central1`, `us-east1`, and `us-west1`. [Google Cloud pricing](https://cloud.google.com/storage/pricing) |
 | Amazon S3 (`aws`) | General-purpose bucket and an IAM key pair with `s3:GetObject`, `s3:PutObject`, and `s3:ListBucket`. Enter bucket name, AWS region, access key ID, and secret access key. [S3 permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) | New-customer free plan for up to six months. [S3 pricing](https://aws.amazon.com/s3/pricing/) |
 | Custom S3 (`s3`) | Any S3-compatible store (such as RustFS or MinIO) with a trusted `https://` certificate. Enter endpoint URL, bucket, region (`us-east-1` default), and key pair. | Self-hosted |
@@ -331,6 +333,7 @@ on `/usr/bin/keptino`, and seals your pepper and provider credentials via
 `CAP_IPC_LOCK`).
 
 - **Re-enter Backblaze credentials**: `./linux/setup.sh --reset-backblaze`
+  (bucket, S3 endpoint, key ID, application key)
 - **Recover an invalid pepper credential**: `./linux/setup.sh --restore-pepper`
   and enter the original pepper seed (also recovers after an
   `Unexpected TPM PCR state of the system` error; if the seed is unavailable,
@@ -364,7 +367,7 @@ provisioning (`--debug --r2`).
 - **Security review and honest assessment**:
   [doc/security-review-vs-keepassxc-2026-11-26.md](doc/security-review-vs-keepassxc-2026-11-26.md)
   compares Keptino against KeePassXC on both design and assurance, with an
-  explicit self-assessment caveat and status through ADR 0083.
+  explicit self-assessment caveat and status through ADR 0085.
 - **Supply-chain controls**: `Cargo.lock` pins dependencies under a seven-day
   cooldown (`.cargo/config.toml`, Cargo 1.100+). `cargo audit` checks
   advisories against accepted entries in `.cargo/audit.toml`.

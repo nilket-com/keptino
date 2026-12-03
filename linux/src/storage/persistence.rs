@@ -348,9 +348,10 @@ pub async fn create(
 		Ok(bytes) => bytes,
 		Err(err) => return fail(&database, format!("Not created: {err}")),
 	};
-	// A store that speaks S3 refuses the write if any object appeared since
-	// the fetch. Backblaze cannot, so it is asked once more just before an
-	// unconditional upload; the window left is named in ADR 0018.
+	// A store that honors preconditions refuses the write if any object
+	// appeared since the fetch. Backblaze's S3 API refuses them (ADR 0085),
+	// so it is asked once more just before an unconditional upload; the
+	// window left is named in ADR 0018.
 	if !fetched.conditional {
 		match provider.fetch(&dir, db_name).await {
 			Ok(again) if again.bytes.is_none() => {}

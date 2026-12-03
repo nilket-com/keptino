@@ -38,7 +38,7 @@ class R2Test {
         val body = java.util.Base64.getEncoder().encode(vault)
         var code = 200
         lateinit var last: Reply
-        val r2 = R2(settings) { url -> Reply(url, code, body, "\"old\"").also { last = it } }
+        val r2 = S3Remote(settings) { url -> Reply(url, code, body, "\"old\"").also { last = it } }
         val objectRead = r2.fetch("vaultdebug")
         assertArrayEquals(vault, objectRead.bytes)
         assertEquals("https://$account.r2.cloudflarestorage.com/keptino-test/vaultdebug.keptino", last.url.toString())
@@ -57,13 +57,30 @@ class R2Test {
         }
     }
 
+    @Test fun backblazeUsesRegionalScopeAndUnconditionalPut() {
+        val b2 = Settings(ByteArray(32), "fixture-id", "fixture-secret", "backblaze", bucket = "fixture", region = "us-west-004")
+        lateinit var last: Reply
+        val client = S3Remote(Settings.parse(b2.encode())) { Reply(it, 200, "AQ==".toByteArray()).also { reply -> last = reply } }
+        val saved = client.fetch("my vault")
+        assertArrayEquals(byteArrayOf(1), saved.bytes)
+        assertEquals("https://s3.us-west-004.backblazeb2.com/fixture/my%20vault.keptino", last.url.toString())
+        assertTrue(last.getRequestProperty("Authorization").contains("/us-west-004/s3/aws4_request"))
+        assertFalse(last.instanceFollowRedirects)
+        assertTrue(client.put("my vault", byteArrayOf(2), saved))
+        assertNull(last.getRequestProperty("If-Match"))
+        assertNull(last.getRequestProperty("If-None-Match"))
+        assertArrayEquals("Ag==".toByteArray(), last.sent.toByteArray())
+        assertEquals("us-west-004", Settings.backblazeRegion("https://s3.us-west-004.backblazeb2.com/"))
+        assertThrows(IllegalArgumentException::class.java) { Settings.backblazeRegion("https://elsewhere.invalid") }
+    }
+
     @Test fun missingDeniedAndOversizeAreDistinct() {
-        fun remote(code: Int, xml: String) = R2(settings) { Reply(it, code, xml.toByteArray()) }
+        fun remote(code: Int, xml: String) = S3Remote(settings) { Reply(it, code, xml.toByteArray()) }
         assertNull(remote(404, "<Error><Code>NoSuchKey</Code></Error>").fetch("main").bytes)
         for ((code, body) in listOf(404 to "<Error><Code>NoSuchBucket</Code></Error>", 403 to "", 302 to "")) {
             assertThrows(IllegalStateException::class.java) { remote(code, body).fetch("main") }
         }
-        val oversize = R2(settings) { object : HttpURLConnection(it) {
+        val oversize = S3Remote(settings) { object : HttpURLConnection(it) {
             override fun getResponseCode() = 200
             override fun getContentLengthLong() = MAX_VAULT_BODY_BYTES.toLong() + 1
             override fun getInputStream() = error("body was read")
@@ -75,16 +92,20 @@ class R2Test {
     }
 
     @Test fun settingsRemainSafeAcrossUpgradesAndDowngrades() {
-        val legacy = JSONObject(Settings(ByteArray(32), "old-id", "old-secret").encode().decodeToString())
+        val legacy = JSONObject(Settings(ByteArray(32)).encode().decodeToString())
         legacy.remove("provider")
-        assertTrue(Settings.parse(legacy.toString().toByteArray()).remote() is Backblaze)
+        assertNull(Settings.parse(legacy.toString().toByteArray()).remote())
+        legacy.put("keyId", "old-id").put("appKey", "old-secret")
+        val retired = Settings.parse(legacy.toString().toByteArray())
+        assertEquals(Settings.LEGACY_MESSAGE, assertThrows(IllegalStateException::class.java) { retired.remote() }.message)
+        assertFalse(retired.encode().decodeToString().contains("old-secret"))
         val encoded = settings.encode()
         val previousReader = JSONObject(encoded.decodeToString())
         assertEquals("", previousReader.getString("keyId"))
         assertEquals("", previousReader.getString("appKey"))
         val restored = Settings.parse(encoded)
         assertEquals("fixture-secret", restored.appKey)
-        assertTrue(restored.remote() is R2)
+        assertTrue(restored.remote()?.conditional == true)
     }
 
     @Test fun streamFromAppPrivateFifo() = runBlocking {

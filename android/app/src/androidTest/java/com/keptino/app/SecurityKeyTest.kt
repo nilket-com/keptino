@@ -151,9 +151,9 @@ class SecurityKeyTest {
     }
 
     @Test fun offlineRekeyAndRestartRecheckTheBucket() = kotlinx.coroutines.runBlocking {
-        val url = InstrumentationRegistry.getArguments().getString("mockBaseUrl")
+        val url = InstrumentationRegistry.getArguments().getString("s3ProxyPort")
         org.junit.Assume.assumeNotNull(url)
-        val client = Backblaze(Settings(ByteArray(0), "test-key-id", "test-app-key", url!!))
+        val client = S3Remote(S3Fixture.settings(ByteArray(0)))
         val name = "rekey-" + java.util.UUID.randomUUID()
         val original = byteArrayOf(1)
         val successor = byteArrayOf(2)
@@ -161,21 +161,21 @@ class SecurityKeyTest {
         assertEquals("?", offline.predecessor)
         offline.rekeyCommitted()
         assertFalse(offline.upload(successor) { true })
-        assertNull(client.download(name))
+        assertNull(client.fetch(name).bytes)
         offline.allowEmpty()
-        client.upload(name, original)
+        client.put(name, original, RemoteObject(null))
         assertFalse(offline.upload(successor) { true })
-        assertArrayEquals(original, client.download(name))
+        assertArrayEquals(original, client.fetch(name).bytes)
 
         fun restart() = CloudSession(client, name, successor, offline = true, initiallyPaused = false,
             pendingPredecessor = fingerprint(original))
         assertFalse(restart().upload(successor) { false })
-        assertArrayEquals(original, client.download(name))
+        assertArrayEquals(original, client.fetch(name).bytes)
         assertTrue(restart().upload(successor) { true })
         val stale = restart()
         assertFalse(stale.upload(original) { true })
         assertTrue(stale.paused)
-        assertArrayEquals(successor, client.download(name))
+        assertArrayEquals(successor, client.fetch(name).bytes)
     }
 
     @Test fun interruptedMarkerAndAdoptionPreserveBothGenerations() {

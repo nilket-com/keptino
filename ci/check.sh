@@ -24,4 +24,5 @@ run linux/verify-release-test.sh
 # Advisories: the accepted list in .cargo/audit.toml applies; a finding fails the gate.
 run cargo audit
 run python3 -B ci/test_commit_subjects.py
+run python3 -B linux/test_setup.py
 run python3 -B ci/commit_subjects.py --repo . --commit HEAD

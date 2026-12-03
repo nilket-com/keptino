@@ -297,7 +297,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
     }
     var keyId by remember { mutableStateOf("") }
     var appKey by remember { mutableStateOf("") }
-    var authUrl by remember { mutableStateOf("https://api.backblazeb2.com") }
+    var region by remember { mutableStateOf("") }
     var offline by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     var settingsAfterLock by remember { mutableStateOf(false) }
@@ -419,17 +419,20 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                 SecretInput("Pepper seed", seed, enabled = !vm.busy)
                 SecretInput("Or original pepper (hex)", pepper, enabled = !vm.busy)
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(r2, { r2 = it; keyId = ""; appKey = "" }, enabled = !vm.busy)
+                    Checkbox(r2, { r2 = it; keyId = ""; appKey = ""; bucket = ""; region = ""; account = "" }, enabled = !vm.busy)
                     Text("Use Cloudflare R2")
                 }
                 if (r2) {
                     Input("R2 account ID", account, { account = it }, enabled = !vm.busy)
                     Input("R2 bucket name", bucket, { bucket = it }, enabled = !vm.busy)
-                } else Text("Backblaze sync (optional)")
+                } else {
+                    Text("Backblaze sync (optional)")
+                    Input("Backblaze bucket name", bucket, { bucket = it }, enabled = !vm.busy)
+                    Input("Backblaze S3 region or endpoint", region, { region = it }, enabled = !vm.busy)
+                }
                 Input(if (r2) "R2 access key ID" else "Application key ID", keyId, { keyId = it }, enabled = !vm.busy)
                 Input(if (r2) "R2 secret access key" else "Application key", appKey, { appKey = it }, secret = true, enabled = !vm.busy)
-                if (BuildConfig.DEBUG && !r2) Input("Backblaze API base URL", authUrl, { authUrl = it }, enabled = !vm.busy)
-                Button(enabled = !vm.busy, onClick = { vm.setup(seed.take(), pepper.take(), keyId, appKey, authUrl, authenticate, if (r2) "r2" else "b2", account, bucket); appKey = "" }) { Text("Save setup") }
+                Button(enabled = !vm.busy, onClick = { vm.setup(seed.take(), pepper.take(), keyId, appKey, authenticate, if (r2) "r2" else "backblaze", account, bucket, region); appKey = "" }) { Text("Save setup") }
             } else if (!settings) {
                 var keyHint by remember(vm.dbName) { mutableStateOf(false) }
                 LaunchedEffect(vm.dbName) { kotlinx.coroutines.delay(300); keyHint = vm.localKeyHint(vm.dbName) }

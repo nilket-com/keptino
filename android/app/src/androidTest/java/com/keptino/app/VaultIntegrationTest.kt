@@ -57,10 +57,10 @@ class VaultIntegrationTest {
             }
             assertTrue(storage.configured())
             val saved = prompt.run(credential, { enterPin() }) { auth -> storage.settings(auth) }
-            assertTrue(saved.remote() is R2)
+            assertTrue(saved.remote()?.conditional == true)
             assertArrayEquals(expected.pepper, saved.pepper)
             assertEquals(expected.appKey, saved.appKey)
-            val remote = R2(saved) { url ->
+            val remote = S3Remote(saved) { url ->
                 assertEquals("https://${expected.account}.r2.cloudflarestorage.com/fixture/$name.keptino", url.toString())
                 object : java.net.HttpURLConnection(url) {
                     override fun getResponseCode(): Int {
@@ -176,7 +176,7 @@ class VaultIntegrationTest {
         val storage = VaultStorage(context)
         LegacySettings.clear(context)
         val pepper = pepper()
-        val written = Settings(pepper, "fake-id", "fake-key", "http://10.0.2.2:8765")
+        val written = Settings(pepper, "fake-id", "fake-key", "backblaze", bucket = "fixture", region = "us-west-004")
         prompter().use { prompt ->
             prompt.run(credential, { enterPinOnce() }) { auth -> storage.writeSettings(written, auth) }
             assertTrue(storage.configured())
@@ -189,11 +189,11 @@ class VaultIntegrationTest {
             try { prompt.run(credential, { cancel() }) { auth -> storage.settings(auth) }; fail("Cancelled prompt released settings") }
             catch (e: Exception) { assertCancelled(e) }
             val read = prompt.run(credential, { enterPinOnce() }) { auth -> storage.settings(auth) }
-            assertArrayEquals(pepper, read.pepper); assertEquals("fake-id", read.keyId); assertEquals("fake-key", read.appKey); assertEquals("http://10.0.2.2:8765", read.authUrl)
+            assertArrayEquals(pepper, read.pepper); assertEquals("fake-id", read.keyId); assertEquals("fake-key", read.appKey); assertEquals("us-west-004", read.region)
 
             // A cancelled write changes nothing on disk.
             val before = files.associate { it.name to it.readBytes() }
-            try { prompt.run(credential, { cancel() }) { auth -> storage.writeSettings(Settings(pepper, "other-id", "other-key"), auth) }; fail("Cancelled prompt wrote settings") }
+            try { prompt.run(credential, { cancel() }) { auth -> storage.writeSettings(written.copy(keyId = "other-id", appKey = "other-key"), auth) }; fail("Cancelled prompt wrote settings") }
             catch (e: Exception) { assertCancelled(e) }
             val after = settingsFiles().associate { it.name to it.readBytes() }
             assertEquals(before.keys, after.keys)
@@ -211,22 +211,23 @@ class VaultIntegrationTest {
         val storage = VaultStorage(context)
         LegacySettings.clear(context)
         val pepper = pepper()
-        val legacy = Settings(pepper, "legacy-id", "legacy-key", "http://10.0.2.2:8765")
-        val legacyBytes = LegacySettings.write(context, legacy)
+        val legacyBytes = LegacySettings.writeNative(context, pepper)
         assertTrue(LegacySettings.stillLegacy(context)); assertTrue(storage.configured())
         prompter().use { prompt ->
             val migrated = prompt.run(credential, { enterPinOnce() }) { auth -> storage.settings(auth) }
-            assertArrayEquals(pepper, migrated.pepper); assertEquals("legacy-id", migrated.keyId); assertEquals("legacy-key", migrated.appKey); assertEquals("http://10.0.2.2:8765", migrated.authUrl)
+            assertArrayEquals(pepper, migrated.pepper)
+            assertEquals("legacy-b2", migrated.provider)
+            assertEquals(Settings.LEGACY_MESSAGE, assertThrows(IllegalStateException::class.java) { migrated.remote() }.message)
             assertFalse("The legacy file must not stay readable after migration", LegacySettings.stillLegacy(context))
             assertTrue(storage.configured())
             for (file in settingsFiles()) assertFalse(file.name, file.readBytes().contentEquals(legacyBytes))
             // The migrated setup opens again with one prompt and the same values.
             val again = prompt.run(credential, { enterPinOnce() }) { auth -> storage.settings(auth) }
-            assertArrayEquals(pepper, again.pepper); assertEquals("legacy-id", again.keyId); assertEquals("legacy-key", again.appKey)
+            assertArrayEquals(pepper, again.pepper); assertEquals("legacy-b2", again.provider); assertEquals("", again.appKey)
             migrated.pepper.fill(0); again.pepper.fill(0)
 
             // Cancelling the migration prompt leaves the legacy setup intact and usable.
-            LegacySettings.clear(context); LegacySettings.write(context, legacy)
+            LegacySettings.clear(context); LegacySettings.writeNative(context, pepper)
             try { prompt.run(credential, { cancel() }) { auth -> storage.settings(auth) }; fail("Cancelled migration released settings") }
             catch (e: Exception) { assertCancelled(e) }
             assertTrue("A cancelled migration must keep the legacy settings", LegacySettings.stillLegacy(context))
@@ -245,13 +246,20 @@ class VaultIntegrationTest {
         val name = args.getString("dbName") ?: "interop"
         val entry = args.getString("entry") ?: "example"
         val pepper = pepper()
-        val h = Core.open(name, password, pepper, encoded, null, mem)
+        val remote = if (args.containsKey("s3ProxyPort")) S3Remote(S3Fixture.settings(ByteArray(0))) else null
+        val downloaded = remote?.let { checkNotNull(it.fetch(name).bytes) }
+        if (remote != null) assertArrayEquals(encoded, downloaded)
+        val h = Core.open(name, password, pepper, if (remote == null) encoded else null, downloaded, mem)
         try {
             assertTrue("Linux entry not found", Core.query(h, entry))
             val oldUsername = text(h, 2)
             set(h, 3, "android-edited-password 🔑"); assertEquals(1, Core.commit(h))
             val saved = Core.save(h)
             VaultStorage(context).write("android-roundtrip", saved)
+            if (remote != null) {
+                val session = CloudSession(remote, name, downloaded, offline = false, initiallyPaused = false)
+                assertTrue(runBlocking { session.upload(saved) { true } })
+            }
             val reopened = Core.open(name, password, pepper, saved, null, mem)
             try { assertTrue(Core.query(reopened, entry)); assertEquals("android-edited-password 🔑", text(reopened, 3)); assertEquals(oldUsername, text(reopened, 2)) }
             finally { Core.close(reopened) }
@@ -259,8 +267,8 @@ class VaultIntegrationTest {
     }
 
     @Test fun cloudSessionPreservesRemoteChangesAcrossRetries() = runBlocking {
-        org.junit.Assume.assumeTrue("Pass mockBaseUrl to exercise B2 sync", args.containsKey("mockBaseUrl"))
-        val client = Backblaze(Settings(ByteArray(0), "test-key-id", "test-app-key", args.getString("mockBaseUrl")!!))
+        org.junit.Assume.assumeTrue("Pass s3ProxyPort to exercise B2 sync", args.containsKey("s3ProxyPort"))
+        val client = S3Remote(S3Fixture.settings(ByteArray(0)))
         val name = "conflict-" + java.util.UUID.randomUUID()
         val original = byteArrayOf(1)
         val edit = byteArrayOf(2)
@@ -268,28 +276,27 @@ class VaultIntegrationTest {
         val session = CloudSession(client, name, original, offline = true, initiallyPaused = false)
         assertTrue(session.upload(original) { true }) // First upload from an offline vault to an empty bucket.
         assertFalse(session.upload(edit) { false }) // Lock during the remote check.
-        assertArrayEquals(original, client.download(name))
+        assertArrayEquals(original, client.fetch(name).bytes)
         assertTrue(session.upload(edit) { true })
-        client.upload(name, concurrent)
+        client.put(name, concurrent, RemoteObject(null))
         repeat(2) {
             assertFalse(session.upload(edit) { true })
             assertTrue(session.paused)
-            assertArrayEquals(concurrent, client.download(name))
+            assertArrayEquals(concurrent, client.fetch(name).bytes)
         }
         val fallback = CloudSession(client, name, concurrent, offline = false, initiallyPaused = true)
         assertFalse(fallback.upload(edit) { true })
-        assertArrayEquals(concurrent, client.download(name))
+        assertArrayEquals(concurrent, client.fetch(name).bytes)
     }
 
     @Test fun backblazeMockRoundTrip() {
-        org.junit.Assume.assumeTrue("Pass mockBaseUrl to exercise B2 sync", args.containsKey("mockBaseUrl"))
-        val base = args.getString("mockBaseUrl")!!
-        val settings = Settings(pepper(), args.getString("mockKeyId") ?: "test-key-id", args.getString("mockAppKey") ?: "test-app-key", base)
-        val b2 = Backblaze(settings)
+        org.junit.Assume.assumeTrue("Pass s3ProxyPort to exercise B2 sync", args.containsKey("s3ProxyPort"))
+        val settings = S3Fixture.settings(pepper())
+        val b2 = S3Remote(settings)
         val bytes = ByteArray(50000) { (it % 251).toByte() }
-        b2.upload("android-mock-test", bytes)
-        assertArrayEquals(bytes, b2.download("android-mock-test"))
-        assertNull(b2.download("missing-android-mock-test"))
+        b2.put("android-mock-test", bytes, RemoteObject(null))
+        assertArrayEquals(bytes, b2.fetch("android-mock-test").bytes)
+        assertNull(b2.fetch("missing-android-mock-test").bytes)
         settings.pepper.fill(0)
     }
 }

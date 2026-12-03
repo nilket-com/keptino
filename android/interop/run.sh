@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Proves the Android core and the Linux application read each other's
-# vaults, using the Linux storage code unmodified against a mock Backblaze.
+# vaults, using the Linux storage code unmodified against a signed TLS RustFS bucket.
 #
 #   ./run.sh              debug KDF (4 MiB), a few seconds
 #   ./run.sh release      release KDF (4 GiB of memory per unlock)
@@ -21,40 +21,30 @@ target_dir=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import js
 
 PASSWORD='correct horse battery staple'
 PEPPER_SEED='digisafe test pepper seed'
-KEY_ID=mock-key-id
-APP_KEY=mock-app-key
+KEY_ID=test-key-id
+APP_KEY=test-app-key
+region=keptino-test
+bucket=mobile-interop-bucket
 
 work=$(mktemp -d)
 mock_pid=
 cleanup() {
-	[[ -n "$mock_pid" ]] && kill "$mock_pid" 2>/dev/null
+	if [[ -n "$mock_pid" ]]; then kill "$mock_pid" 2>/dev/null || true; wait "$mock_pid" || true; fi
 	rm -rf -- "$work"
 }
 trap cleanup EXIT
 
 say() { printf '\n== %s\n' "$*"; }
 
-# A CA the Linux code is told to trust, and a certificate for Backblaze's
-# hosts signed by it.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
-	-subj '/CN=Keptino test CA' -addext 'basicConstraints=critical,CA:TRUE' \
-	-addext 'keyUsage=critical,keyCertSign' \
-	-keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-	-subj '/CN=api.backblazeb2.com' -keyout "$work/tls.key" -out "$work/tls.csr" 2>/dev/null
-openssl x509 -req -in "$work/tls.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -days 2 \
-	-extfile <(printf 'subjectAltName=DNS:api.backblazeb2.com,DNS:*.backblazeb2.com\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n') \
-	-out "$work/tls.pem" 2>/dev/null
-
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-python3 b2mock.py --dir "$work/bucket" --port "$port" --key-id "$KEY_ID" --app-key "$APP_KEY" \
-	--tls-cert "$work/tls.pem" --tls-key "$work/tls.key" >"$work/mock.out" 2>"$work/mock.log" &
+python3 s3_fixture.py --dir "$work" >"$work/address" &
 mock_pid=$!
-for _ in $(seq 50); do
-	grep -q listening "$work/mock.out" 2>/dev/null && break
-	sleep 0.1
+for _ in $(seq 300); do
+    [[ -s "$work/address" ]] && break
+    kill -0 "$mock_pid" || exit 1
+    sleep 0.1
 done
-mock="http://127.0.0.1:$port"
+[[ -s "$work/address" ]]
+mock="http://$(cat "$work/address")"
 
 # What linux/setup.sh stores, minus the TPM: `systemd-creds decrypt` is
 # replaced by a script that prints the file.
@@ -73,7 +63,7 @@ mkdir -p "$work/bin" "$work/home/.config/keptino"
 printf '#!/bin/sh\nexec cat "$4"\n' >"$work/bin/systemd-creds"
 chmod +x "$work/bin/systemd-creds"
 printf '%s\n' "$pepper" >"$work/home/.config/keptino/pepper.cred"
-printf 'mock\0%s\0%s' "$KEY_ID" "$APP_KEY" >"$work/home/.config/keptino/backblaze.cred"
+printf '%s\0%s\0%s\0%s' "$bucket" "$region" "$KEY_ID" "$APP_KEY" >"$work/home/.config/keptino/backblaze.cred"
 
 linux() {
 	env HOME="$work/home" PATH="$work/bin:$PATH" SSL_CERT_FILE="$work/ca.pem" \
@@ -82,23 +72,17 @@ linux() {
 }
 android() { "$bin/android-vault" "$@"; }
 
-# The phone's side of a sync, as plain B2 calls.
-b2_token() {
-	curl -fsS -u "$KEY_ID:$APP_KEY" "$mock/b2api/v2/b2_authorize_account" |
-		python3 -c 'import json, sys; print(json.load(sys.stdin)["authorizationToken"])'
+s3_object() {
+    curl -fsS --noproxy "" --proxy "$mock" --cacert "$work/ca.pem" \
+        --aws-sigv4 "aws:amz:$region:s3" -u "$KEY_ID:$APP_KEY" \
+        "https://s3.$region.backblazeb2.com/$bucket/$1.keptino" "${@:2}"
 }
-b2_download() { # <db> <file>
-	curl -fsS -H "Authorization: $(b2_token)" "$mock/file/keptino/$1.keptino" | base64 -d >"$2"
+s3_download() {
+    s3_object "$1" | base64 -d >"$2"
 }
-b2_upload() { # <db> <file>
-	local reply url token
-	reply=$(curl -fsS -H "Authorization: $(b2_token)" -d '{"bucketId":"mockbucket0001"}' "$mock/b2api/v2/b2_get_upload_url")
-	url=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["uploadUrl"])' <<<"$reply")
-	token=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["authorizationToken"])' <<<"$reply")
-	base64 -w 0 "$2" >"$work/upload.b64"
-	curl -fsS -o /dev/null -H "Authorization: $token" -H "X-Bz-File-Name: $1.keptino" \
-		-H 'Content-Type: text/plain' -H "X-Bz-Content-Sha1: $(sha1sum <"$work/upload.b64" | cut -d' ' -f1)" \
-		--data-binary "@$work/upload.b64" "$url"
+s3_upload() {
+    base64 -w 0 "$2" >"$work/upload.b64"
+    s3_object "$1" -X PUT --data-binary "@$work/upload.b64" -o /dev/null
 }
 
 same() { # <description> <json> <json>
@@ -178,9 +162,10 @@ roundtrip() { # <profile> <mem-kib> <format> [fixture directory]
 	else
 		say "[$profile] Seed both copies with the historical fixture"
 		cp "../droid/tests/fixtures/linux-$profile$suffix.keptino" "$file"
-		b2_upload "$db" "$file"
+		s3_upload "$db" "$file"
 	fi
-	cmp <(base64 -d "$work/bucket/$db.keptino") "$file"
+	s3_download "$db" "$phone"
+	cmp "$phone" "$file"
 	echo 'ok: the bucket holds base64 of the local file'
 	local written
 	written=$(linux read "$db" "$PASSWORD")
@@ -201,7 +186,7 @@ roundtrip() { # <profile> <mem-kib> <format> [fixture directory]
 	fi
 
 	say "[$profile] Android downloads and opens it"
-	b2_download "$db" "$phone"
+	s3_download "$db" "$phone"
 	same 'Android reads the Linux vault' "$written" "$(android read "$phone" "$PASSWORD" "$pepper" "$mem")"
 	if android read "$phone" 'wrong password' "$pepper" "$mem" >/dev/null 2>&1; then
 		echo 'MISMATCH: a wrong password opened the vault'
@@ -216,7 +201,7 @@ roundtrip() { # <profile> <mem-kib> <format> [fixture directory]
 	{"name": "phone-only", "username": "bob", "password": "new entry", "pin": "77", "note": "", "url": "", "tags": "phone, work"}
 ]
 JSON
-	b2_upload "$db" "$phone"
+	s3_upload "$db" "$phone"
 	local edited
 	edited=$(android read "$phone" "$PASSWORD" "$pepper" "$mem")
 
@@ -236,7 +221,7 @@ JSON
 	linux write "$db" "$PASSWORD" <<'JSON'
 [{"name": "phone-only", "username": "bob", "password": "changed on the desktop", "pin": "77", "note": "", "url": "", "tags": "phone, work"}]
 JSON
-	b2_download "$db" "$phone"
+	s3_download "$db" "$phone"
 	local final
 	final=$(android read "$phone" "$PASSWORD" "$pepper" "$mem")
 	same 'Android reads the vault Linux saved over its own' "$(linux read "$db" "$PASSWORD")" "$final"
@@ -251,7 +236,7 @@ check() { # <file> <profile>
 	cargo build --quiet --locked "${flag[@]}"
 	bin=$target_dir/$profile
 	# Only in the bucket, so Linux must fetch and decrypt it.
-	base64 -w 0 "$1" >"$work/bucket/$db.keptino"
+	s3_upload "$db" "$1"
 	linux read "$db" "${3:-$PASSWORD}" || { cat "$work/linux.log" >&2; exit 1; }
 }
 
@@ -262,7 +247,7 @@ case "${1:-debug}" in
 		cargo build --quiet --locked --bin linux-vault
 		linux create "$db" "$PASSWORD" <entries.json
 		printf '%s' "${4:?test replacement password}" | linux rotate "$db" "$PASSWORD"
-		b2_download "$db" "${3:?output file}"
+		s3_download "$db" "${3:?output file}"
 		;;
 	check)
 		check "${2:?vault file}" "${3:-debug}" "${4:-$PASSWORD}"
@@ -271,7 +256,7 @@ case "${1:-debug}" in
 	debug)
 		for form in 1 2 unmarked; do roundtrip debug 4096 "$form"; done
 		cp ../droid/tests/fixtures/android-v040-kinds.keptino "$work/kinds.keptino"
-		b2_upload kinds "$work/kinds.keptino"
+		s3_upload kinds "$work/kinds.keptino"
 		same 'both heads read the v0.4.0 mixed-kind fixture' \
 		    "$(linux read kinds "$PASSWORD")" "$(android read "$work/kinds.keptino" "$PASSWORD" "$pepper" 4096)"
 		;;

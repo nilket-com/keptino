@@ -1,6 +1,6 @@
 # Keptino Audit Guide
 
-A map for an independent security reviewer inspecting Keptino (as of ADR 0083,
+A map for an independent security reviewer inspecting Keptino (as of ADR 0085,
 on `main` since `v0.4.0`). For the project's own comparison against KeePassXC
 and its self-assessment caveat, see
 [security-review-vs-keepassxc-2026-11-26.md](security-review-vs-keepassxc-2026-11-26.md),
@@ -15,8 +15,10 @@ Keptino separates two distinct threat classes:
   local disk, or a FIDO2 security key before authentication succeeds. The
   shared vault and authenticator parsers in `libkeptino` are pure Rust
   (`#![forbid(unsafe_code)]`) and wired into the nine ADR 0026 fuzz targets;
-  platform network/transport stacks and Android's cloud-response JSON parsing
-  sit outside `libkeptino` and outside that fuzz suite.
+  platform network/transport stacks and Android's capped S3 error-body
+  `XmlPullParser` (`S3Remote.kt`) sit outside `libkeptino` and outside that
+  fuzz suite (Linux uses the Rust scan in `libkeptino/src/s3.rs`; Android's
+  remaining JSON parsing is local Keystore-wrapped settings only).
 - **Trusted-code / supply-chain exposure**: third-party code running inside
   the vault process with access to decrypted plaintext or network sockets.
   Because the vault process syncs with the user's bucket, Landlock and the
@@ -45,8 +47,10 @@ in GUI widget buffers (`iced` / Compose) while a field is revealed or edited.
 
 The shared vault and authenticator parsers in `libkeptino` are covered by the
 nine ADR 0026 fuzz targets (`libkeptino/src/fuzz.rs`). Platform HTTP/TLS
-stacks, OS USB/NFC drivers, and Android's cloud-response JSON parsing sit
-outside `libkeptino` and are not covered by these targets:
+stacks, OS USB/NFC drivers, and Android's capped S3 error-body `XmlPullParser`
+(`S3Remote.kt`) sit outside `libkeptino` and are not covered by these targets
+(Linux uses the Rust scan in `libkeptino/src/s3.rs`; Android's remaining JSON
+parsing is local Keystore-wrapped settings only):
 
 | Boundary | Code | Fuzz target | Key invariants to audit |
 | --- | --- | --- | --- |
@@ -85,8 +89,12 @@ succeeds):
   `libkeptino/src/vault.rs`): plaintext envelope metadata is duplicated inside
   the XChaCha20-Poly1305 ciphertext; opening fails unless both copies match
   exactly. Saves advance a monotonic `revision` checked against the device's
-  trusted last-seen revision floor. S3-compatible sync uses `If-Match` /
-  `If-None-Match` preconditions; Backblaze B2 uses a pre-upload check.
+  trusted last-seen revision floor. Every cloud sync provider — including
+  Backblaze B2 over its S3-compatible API (ADR 0085) — signs requests with
+  `libkeptino::s3` SigV4 so storage secrets never cross the wire; AWS, GCS, R2,
+  and custom S3 use `If-Match` / `If-None-Match` preconditions, while Backblaze
+  B2 returns `501 NotImplemented` to `PUT` preconditions and stays unconditional
+  after a pre-upload check.
 - **Password verification before rekey** (ADR 0041–0043, ADR 0061–0062):
   - Linux (`Database::is_master_key`, `persistence::verify_password`,
     `storage/keys.rs`): constant-time check against the open master key before

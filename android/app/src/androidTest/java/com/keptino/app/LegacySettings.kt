@@ -39,10 +39,14 @@ object LegacySettings {
      * protected settings from an earlier test are removed first, so the application
      * sees a pre-upgrade installation and nothing else.
      */
-    fun write(context: Context, settings: Settings): ByteArray {
+    fun write(context: Context, settings: Settings) = writePlain(context, settings.encode())
+
+    fun writeNative(context: Context, pepper: ByteArray) = writePlain(context, JSONObject()
+        .put("pepper", Base64.encodeToString(pepper, Base64.NO_WRAP))
+        .put("keyId", "legacy-id").put("appKey", "legacy-key").put("authUrl", "").toString().toByteArray())
+
+    private fun writePlain(context: Context, plain: ByteArray): ByteArray {
         context.filesDir.listFiles { f -> f.name.startsWith("settings-v2") }?.forEach { it.delete() }
-        val plain = JSONObject().put("pepper", Base64.encodeToString(settings.pepper, Base64.NO_WRAP))
-            .put("keyId", settings.keyId).put("appKey", settings.appKey).put("authUrl", settings.authUrl).toString().toByteArray()
         val bytes = try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, freshLegacyKey()) }
             cipher.iv + cipher.doFinal(plain)

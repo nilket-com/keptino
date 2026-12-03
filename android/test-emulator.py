@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 
+from interop.s3_fixture import fixture
+
 root = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 target = parser.add_mutually_exclusive_group(required=True)
@@ -172,70 +174,64 @@ with session as serial:
     device_pin = None if args.no_device_pin else args.device_pin
     if device_pin: set_device_pin(device_pin)
     try:
-      with tempfile.TemporaryDirectory(prefix='keptino-b2-test-') as directory:
-          with socket.socket() as sock:
-              sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-          with (report / 'b2mock.log').open('w') as log:
-              mock = subprocess.Popen([sys.executable, str(root / 'interop/b2mock.py'), '--dir', directory, '--bucket-name', 'mobile-interop-bucket', '--port', str(port), '--key-id', 'test-key-id', '--app-key', 'test-app-key'], stdout=log, stderr=log)
-              try:
-                  for _ in range(100):
-                      if mock.poll() is not None: raise RuntimeError('B2 mock exited')
-                      try:
-                          with socket.create_connection(('127.0.0.1', port), timeout=.2): break
-                      except OSError: time.sleep(.05)
-                  else: raise RuntimeError('B2 mock did not start')
-                  call(adb, '-s', serial, 'reverse', f'tcp:{port}', f'tcp:{port}')
-                  common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
-                  if device_pin:
-                      instrument('randomized-keypad', 'com.keptino.app.SecretKeypadTest', {})
-                      instrument('entry-kinds', 'com.keptino.app.EntryKindsTest', {})
-                      instrument('bitcoin-backup', 'com.keptino.app.BitcoinBackupTest', {})
-                  # The signing rehearsal spans APK installs and has its own runner.
-                  native_tests = 'com.keptino.app.VaultIntegrationTest'
-                  instrument('native-debug-and-b2', native_tests, dict(common, fixture='linux-debug.keptino',
-                             dbName='vaultdebug', memoryKib=4096, mockBaseUrl=f'http://127.0.0.1:{port}',
-                             notClass=native_tests + '#signingUpdateKeepsVaultAndSettings'))
-                  collect('android-roundtrip.keptino', 'android-debug-roundtrip.keptino')
-                  for form, label in [('v2', 'format-2'), ('unmarked', 'unmarked')]:
-                      instrument('native-' + label, 'com.keptino.app.VaultIntegrationTest#linuxFixtureEditAndExport',
-                                 dict(common, fixture=f'linux-debug-{form}.keptino', dbName=f'vaultdebug-{form}', memoryKib=8192))
-                      collect('android-roundtrip.keptino', f'android-{label}-roundtrip.keptino')
-                  if device_pin is None:
-                      print('No device PIN: the production UI runs need the credential prompt and are skipped', flush=True)
-                  else:
-                      # Each run starts from revision 1. Use fresh local names so a
-                      # prior run's trusted revision survives and cannot mask a regression.
-                      run_id = Path(directory).name
-                      local_name = run_id + '-local'
-                      remote_name = run_id + '-remote'
-                      instrument('strength-create', 'com.keptino.app.CreateVaultTest#createRecordsSelectedStrengthAndRefusesOversizedArena', {})
-                      instrument('strength-form', 'com.keptino.app.CreateVaultDialogTest', {})
-                      instrument('strength-change', 'com.keptino.app.VaultUiTest#changeStrengthAuthenticatesAndSaves', {})
-                      rotation_name = run_id + '-rotation'
-                      linux_password = 'fixture changed on Linux'
-                      android_password = 'fixture changed on Android'
-                      rotated = report / (rotation_name + '.keptino')
-                      call(str(root / 'interop/run.sh'), 'rotation-fixture', rotation_name, str(rotated), linux_password)
-                      rotation_object = Path(directory) / rotated.name
-                      rotation_object.write_bytes(base64.b64encode(rotated.read_bytes()))
-                      instrument('password-change', 'com.keptino.app.VaultUiTest#rotateLinuxPasswordAndRefuseStaleUpload',
-                                 dict(common, dbName=rotation_name, linuxPassword=linux_password, newPassword=android_password,
-                                      mockBaseUrl=f'http://127.0.0.1:{port}'))
-                      rotated.write_bytes(base64.b64decode(rotation_object.read_bytes(), validate=True))
-                      instrument('generate-and-delete', 'com.keptino.app.VaultUiTest#generateRevertAndConfirmDelete', common)
-                      instrument('screen-off', 'com.keptino.app.VaultUiTest#screenOffLocksVaultUnlessDisabled', {})
-                      instrument('health-report', 'com.keptino.app.VaultUiTest#healthReportUsesSetEntriesAndClosesOnLock', {})
-                      instrument('credential-cancel', 'com.keptino.app.VaultUiTest#cancelledCredentialPromptKeepsVaultLocked', {})
-                      instrument('production-ui', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', dict(common, uiFixture=ui_fixture, dbName=local_name))
-                      collect('android-ui-roundtrip.keptino', 'android-ui-roundtrip.keptino')
-                      (Path(directory) / (remote_name + '.keptino')).write_bytes(base64.b64encode((root / 'droid/tests/fixtures' / ui_fixture).read_bytes()))
-                      instrument('production-ui-b2', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', dict(common, uiFixture=ui_fixture, dbName=remote_name, mockBaseUrl=f'http://127.0.0.1:{port}'))
-                      (report / 'android-b2-roundtrip.keptino').write_bytes(base64.b64decode((Path(directory) / (remote_name + '.keptino')).read_bytes(), validate=True))
-              finally:
-                  subprocess.run([adb, '-s', serial, 'reverse', '--remove', f'tcp:{port}'], check=False)
-                  mock.terminate()
-                  try: mock.wait(timeout=5)
-                  except subprocess.TimeoutExpired: mock.kill(); mock.wait()
+      with tempfile.TemporaryDirectory(prefix='keptino-s3-') as directory, fixture(directory) as bucket:
+          port = bucket.port
+          try:
+              call(adb, '-s', serial, 'reverse', f'tcp:{port}', f'tcp:{port}')
+              common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
+              instrument('signed-storage', 'com.keptino.app.R2Test', {})
+              instrument('backblaze-create-refusal', 'com.keptino.app.CreateVaultTest#backblazeCreateRefusesBeforeTouchingEitherCopy', {})
+              if device_pin:
+                  instrument('randomized-keypad', 'com.keptino.app.SecretKeypadTest', {})
+                  instrument('entry-kinds', 'com.keptino.app.EntryKindsTest', {})
+                  instrument('bitcoin-backup', 'com.keptino.app.BitcoinBackupTest', {})
+              # The signing rehearsal spans APK installs and has its own runner.
+              native_tests = 'com.keptino.app.VaultIntegrationTest'
+              original = (root / 'droid/tests/fixtures/linux-debug.keptino').read_bytes()
+              bucket.request('PUT', 'vaultdebug.keptino', base64.b64encode(original))
+              instrument('native-debug-and-b2', native_tests, dict(common, fixture='linux-debug.keptino',
+                         dbName='vaultdebug', memoryKib=4096, **bucket.args(),
+                         notClass=native_tests + '#signingUpdateKeepsVaultAndSettings'))
+              collect('android-roundtrip.keptino', 'android-debug-roundtrip.keptino')
+              edited = base64.b64decode(bucket.request('GET', 'vaultdebug.keptino'), validate=True)
+              if edited == original or edited != (report / 'android-debug-roundtrip.keptino').read_bytes():
+                  raise RuntimeError('Android did not publish its saved Linux vault to the bucket')
+              for form, label in [('v2', 'format-2'), ('unmarked', 'unmarked')]:
+                  instrument('native-' + label, 'com.keptino.app.VaultIntegrationTest#linuxFixtureEditAndExport',
+                             dict(common, fixture=f'linux-debug-{form}.keptino', dbName=f'vaultdebug-{form}', memoryKib=8192))
+                  collect('android-roundtrip.keptino', f'android-{label}-roundtrip.keptino')
+              if device_pin is None:
+                  print('No device PIN: the production UI runs need the credential prompt and are skipped', flush=True)
+              else:
+                  # Each run starts from revision 1. Use fresh local names so a
+                  # prior run's trusted revision survives and cannot mask a regression.
+                  run_id = Path(directory).name
+                  local_name = run_id + '-local'
+                  remote_name = run_id + '-remote'
+                  instrument('strength-create', 'com.keptino.app.CreateVaultTest#createRecordsSelectedStrengthAndRefusesOversizedArena', {})
+                  instrument('strength-form', 'com.keptino.app.CreateVaultDialogTest', {})
+                  instrument('strength-change', 'com.keptino.app.VaultUiTest#changeStrengthAuthenticatesAndSaves', {})
+                  rotation_name = run_id + '-rotation'
+                  linux_password = 'fixture changed on Linux'
+                  android_password = 'fixture changed on Android'
+                  rotated = report / (rotation_name + '.keptino')
+                  call(str(root / 'interop/run.sh'), 'rotation-fixture', rotation_name, str(rotated), linux_password)
+                  bucket.request("PUT", rotated.name, base64.b64encode(rotated.read_bytes()))
+                  instrument('password-change', 'com.keptino.app.VaultUiTest#rotateLinuxPasswordAndRefuseStaleUpload',
+                             dict(common, dbName=rotation_name, linuxPassword=linux_password, newPassword=android_password,
+                                  **bucket.args()))
+                  rotated.write_bytes(base64.b64decode(bucket.request("GET", rotated.name), validate=True))
+                  instrument('generate-and-delete', 'com.keptino.app.VaultUiTest#generateRevertAndConfirmDelete', common)
+                  instrument('screen-off', 'com.keptino.app.VaultUiTest#screenOffLocksVaultUnlessDisabled', {})
+                  instrument('health-report', 'com.keptino.app.VaultUiTest#healthReportUsesSetEntriesAndClosesOnLock', {})
+                  instrument('credential-cancel', 'com.keptino.app.VaultUiTest#cancelledCredentialPromptKeepsVaultLocked', {})
+                  instrument('production-ui', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', dict(common, uiFixture=ui_fixture, dbName=local_name))
+                  collect('android-ui-roundtrip.keptino', 'android-ui-roundtrip.keptino')
+                  bucket.request('PUT', remote_name + '.keptino', base64.b64encode((root / 'droid/tests/fixtures' / ui_fixture).read_bytes()))
+                  instrument('production-ui-b2', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', dict(common, uiFixture=ui_fixture, dbName=remote_name, **bucket.args()))
+                  (report / 'android-b2-roundtrip.keptino').write_bytes(base64.b64decode(bucket.request('GET', remote_name + '.keptino'), validate=True))
+          finally:
+              subprocess.run([adb, '-s', serial, 'reverse', '--remove', f'tcp:{port}'], check=False)
     finally:
         if device_pin: clear_device_pin(device_pin)
 print('Android output files: ' + str(report))

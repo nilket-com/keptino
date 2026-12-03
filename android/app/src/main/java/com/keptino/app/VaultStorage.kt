@@ -13,9 +13,6 @@ import android.util.AtomicFile
 import android.util.Base64
 import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.KeyStore
@@ -36,41 +33,77 @@ const val PRODUCTION_MEMORY_KIB = 4194304
 const val MAX_VAULT_BYTES = 64 * 1024 * 1024
 /** A vault body travels base64-encoded: four thirds of the file budget, plus line breaks a server may add. */
 const val MAX_VAULT_BODY_BYTES = MAX_VAULT_BYTES / 3 * 4 + 64 * 1024
-/** Authorization and upload-URL responses are small JSON objects. */
+/** Bound the S3 error response separately from the vault body. */
 const val MAX_METADATA_BYTES = 64 * 1024
 
-data class Settings(val pepper: ByteArray, val keyId: String = "", val appKey: String = "", val authUrl: String = "https://api.backblazeb2.com",
-                    val provider: String = "b2", val account: String = "", val bucket: String = "") {
+data class Settings(val pepper: ByteArray, val keyId: String = "", val appKey: String = "",
+                    val provider: String = "local", val account: String = "", val bucket: String = "",
+                    val region: String = "") {
     override fun toString() = "Keptino settings ($provider)"
+
     internal fun encode(): ByteArray {
-        // Older Android readers always treat keyId/appKey as B2 credentials.
+        // Leave legacy credential fields empty so older readers cannot transmit a signing key.
         val json = JSONObject().put("pepper", Base64.encodeToString(pepper, Base64.NO_WRAP))
-            .put("keyId", if (provider == "b2") keyId else "").put("appKey", if (provider == "b2") appKey else "")
-            .put("authUrl", authUrl).put("provider", provider)
-        if (provider == "r2") json.put("r2Access", keyId).put("r2Secret", appKey).put("account", account).put("bucket", bucket)
+            .put("keyId", "").put("appKey", "").put("authUrl", "")
+            .put("provider", if (provider == "local") "b2" else provider)
+        when (provider) {
+            "r2" -> json.put("r2Access", keyId).put("r2Secret", appKey).put("account", account).put("bucket", bucket)
+            "backblaze" -> json.put("b2Access", keyId).put("b2Secret", appKey).put("region", region).put("bucket", bucket)
+        }
         return json.toString().toByteArray()
     }
 
     companion object {
+        internal const val LEGACY_MESSAGE = "Backblaze setup has changed. Use Change setup to enter the bucket, S3 region, and new application key. Leave the pepper fields empty to keep the saved pepper."
+        private val regionPattern = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+        internal fun backblazeRegion(input: String): String {
+            val value = input.trim().lowercase().removeSuffix("/")
+            val endpoint = Regex("(?:https://)?s3\\.([a-z0-9-]+)\\.backblazeb2\\.com").matchEntire(value)
+            val region = endpoint?.groupValues?.get(1) ?: value
+            require(regionPattern.matches(region)) { "Enter the Backblaze S3 region or endpoint from the bucket page" }
+            return region
+        }
+
         internal fun parse(plain: ByteArray): Settings {
             val json = JSONObject(String(plain, Charsets.UTF_8))
-            val provider = json.optString("provider", "b2")
-            return Settings(Base64.decode(json.getString("pepper"), Base64.DEFAULT),
-                json.getString(if (provider == "r2") "r2Access" else "keyId"),
-                json.getString(if (provider == "r2") "r2Secret" else "appKey"),
-                json.getString("authUrl"), provider, json.optString("account"), json.optString("bucket"))
+            val pepper = Base64.decode(json.getString("pepper"), Base64.DEFAULT)
+            try {
+                return when (val provider = json.optString("provider", "b2")) {
+                    "r2" -> Settings(pepper, json.getString("r2Access"), json.getString("r2Secret"), provider,
+                        account = json.getString("account"), bucket = json.getString("bucket"))
+                    "backblaze" -> Settings(pepper, json.getString("b2Access"), json.getString("b2Secret"), provider,
+                        bucket = json.getString("bucket"), region = json.getString("region"))
+                    "b2" -> if (json.getString("keyId").isEmpty() && json.getString("appKey").isEmpty()) Settings(pepper)
+                            else Settings(pepper, provider = "legacy-b2")
+                    "legacy-b2" -> Settings(pepper, provider = provider)
+                    else -> error("Unknown sync provider")
+                }
+            } catch (e: Exception) { pepper.fill(0); throw e }
         }
     }
+
     init {
-        require(provider in setOf("b2", "r2")) { "Unknown sync provider" }
-        if (provider == "r2") {
-            require(account.matches(Regex("[0-9a-fA-F]{32}"))) { "Enter the 32-character R2 account ID" }
-            require(bucket.matches(Regex("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"))) { "Invalid R2 bucket name" }
-            require(keyId.isNotBlank() && appKey.isNotBlank()) { "Enter both R2 access keys" }
+        when (provider) {
+            "r2" -> {
+                require(account.matches(Regex("[0-9a-fA-F]{32}"))) { "Enter the 32-character R2 account ID" }
+                require(bucket.matches(Regex("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"))) { "Invalid R2 bucket name" }
+                require(keyId.isNotBlank() && appKey.isNotBlank()) { "Enter both R2 access keys" }
+            }
+            "backblaze" -> {
+                require(regionPattern.matches(region)) { "Invalid Backblaze S3 region" }
+                require(bucket.matches(Regex("[a-z0-9][a-z0-9.-]{4,61}[a-z0-9]")) && ".." !in bucket) { "Invalid Backblaze bucket name" }
+                require(keyId.isNotBlank() && appKey.isNotBlank()) { "Enter both Backblaze access keys" }
+            }
+            "local", "legacy-b2" -> require(keyId.isEmpty() && appKey.isEmpty())
+            else -> error("Unknown sync provider")
         }
     }
-    fun remote(): VaultRemote? = if (!sync) null else if (provider == "r2") R2(copy(pepper = byteArrayOf())) else Backblaze(copy(pepper = byteArrayOf()))
-    val sync: Boolean get() = keyId.isNotBlank() && appKey.isNotBlank()
+
+    internal fun remote(): S3Remote? = when (provider) {
+        "legacy-b2" -> error(LEGACY_MESSAGE)
+        "local" -> null
+        else -> S3Remote(copy(pepper = byteArrayOf()))
+    }
 }
 
 internal fun validVaultName(name: String) = name.isNotEmpty() && '/' !in name && '\u0000' !in name
@@ -211,7 +244,7 @@ class VaultStorage(private val context: Context) {
         try {
             replaceSettings(authenticate) {
                 val plain = decryptCipher(legacyAlias, bytes, 0).doFinal(bytes, 12, bytes.size - 12)
-                try { migrated = Settings.parse(plain); plain } catch (e: Exception) { plain.fill(0); throw e }
+                try { Settings.parse(plain).also { migrated = it }.encode() } finally { plain.fill(0) }
             }
             checkNotNull(migrated)
         } catch (e: Exception) {
@@ -386,72 +419,6 @@ internal fun java.io.InputStream.readBounded(limit: Int, label: String): ByteArr
         if (count < 0) return output.toByteArray()
         check(count <= limit - output.size()) { "$label is too large" }
         output.write(buffer, 0, count)
-    }
-}
-
-/** B2 carries base64 of the Linux .keptino file, not the raw file. */
-class Backblaze(private val settings: Settings) : VaultRemote {
-    override val label = "Backblaze"
-    override fun fetch(name: String) = RemoteObject(download(name))
-    override fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean { upload(name, bytes); return true }
-    private fun checkedUrl(value: String): URL {
-        val url = URL(value)
-        require(url.protocol == "https" || (BuildConfig.DEBUG && url.protocol == "http" && url.host in listOf("10.0.2.2", "127.0.0.1", "localhost"))) { "Backblaze requires HTTPS" }
-        require(url.userInfo == null) { "Credentials in URLs are not supported" }
-        return url
-    }
-    private fun request(stage: String, url: String, token: String, body: ByteArray? = null, headers: Map<String, String> = emptyMap(), missingOk: Boolean = false, limit: Int = MAX_METADATA_BYTES): ByteArray? {
-        val conn = checkedUrl(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15000; conn.readTimeout = 30000; conn.instanceFollowRedirects = false
-        conn.setRequestProperty("Authorization", token)
-        headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-        try {
-            if (body != null) { conn.requestMethod = "POST"; conn.doOutput = true; conn.setFixedLengthStreamingMode(body.size); conn.outputStream.use { it.write(body) } }
-            val code = conn.responseCode
-            if (code == 404 && missingOk) return null
-            if (code !in 200..299) {
-                // B2 error bodies are small JSON objects: {"status":401,"code":"bad_auth_token","message":"..."}
-                val detail = try {
-                    val text = conn.errorStream?.use { String(it.readBounded(4096, "Backblaze error")) }.orEmpty()
-                    val json = JSONObject(text)
-                    listOf(json.optString("code"), json.optString("message")).filter { it.isNotBlank() }.joinToString(": ")
-                } catch (_: Exception) { "" }
-                error("Backblaze $stage failed (HTTP $code${if (detail.isEmpty()) "" else ", $detail"})")
-            }
-            // Refuse a declared oversize before reading a byte; a body without a
-            // declared length is still cut off at the same limit while reading.
-            val declared = conn.contentLengthLong
-            check(declared <= limit) { "Backblaze $stage response is too large" }
-            return conn.inputStream.use { it.readBounded(limit, "Backblaze $stage response") }
-        } finally { conn.disconnect() }
-    }
-    private fun authorize(): JSONObject {
-        val basic = Base64.encodeToString("${settings.keyId}:${settings.appKey}".toByteArray(), Base64.NO_WRAP)
-        return JSONObject(String(request("authorization", settings.authUrl.trimEnd('/') + "/b2api/v2/b2_authorize_account", "Basic $basic")!!))
-    }
-    private fun bucketField(auth: JSONObject, field: String): String {
-        val value = auth.getJSONObject("allowed").opt(field) as? String
-        require(!value.isNullOrBlank()) { "Use a Backblaze application key restricted to the vault bucket." }
-        return value
-    }
-    private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
-
-    fun download(name: String): ByteArray? {
-        val auth = authorize()
-        val bucket = encode(bucketField(auth, "bucketName"))
-        val file = encode("$name.keptino")
-        val body = request("download", auth.getString("downloadUrl").trimEnd('/') + "/file/$bucket/$file", auth.getString("authorizationToken"), missingOk = true, limit = MAX_VAULT_BODY_BYTES) ?: return null
-        return Base64.decode(body, Base64.DEFAULT).also { require(it.size <= MAX_VAULT_BYTES) { "Remote vault is too large" } }
-    }
-    fun upload(name: String, bytes: ByteArray) {
-        val auth = authorize()
-        val body = JSONObject().put("bucketId", bucketField(auth, "bucketId")).toString().toByteArray()
-        val upload = JSONObject(String(request("upload URL request", auth.getString("apiUrl") + "/b2api/v2/b2_get_upload_url", auth.getString("authorizationToken"), body, mapOf("Content-Type" to "application/json"))!!))
-        val encoded = Base64.encode(bytes, Base64.NO_WRAP)
-        val digest = MessageDigest.getInstance("SHA-1").digest(encoded).joinToString("") { "%02x".format(it) }
-        request("upload", upload.getString("uploadUrl"), upload.getString("authorizationToken"), encoded, mapOf(
-            "X-Bz-File-Name" to encode("$name.keptino"),
-            "Content-Type" to "text/plain", "X-Bz-Content-Sha1" to digest, "X-Bz-Info-Author" to "Keptino", "X-Bz-Server-Side-Encryption" to "AES256"))
     }
 }
 

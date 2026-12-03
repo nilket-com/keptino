@@ -16,7 +16,8 @@ fi
 # ~/.config/keptino/storage-provider (identifier plus newline); an absent file
 # means the legacy Backblaze configuration. Each provider keeps its own
 # <provider>.cred, encrypted by systemd-creds --user --name=<provider>.
-#   backblaze: key name, key ID, application key          (3 NUL-separated fields)
+#   backblaze: bucket, region, application key ID, key     (4 NUL-separated fields;
+#              the S3-compatible API, ADR 0085)
 #   aws:       bucket, region, access key ID, secret        (4 NUL-separated fields)
 #   gcs:       bucket, location, HMAC access ID, HMAC secret
 #   r2:        bucket, account ID (32 hex), access key ID, secret
@@ -53,7 +54,7 @@ provider_label() {
 
 provider_hint() {
     case $1 in
-        backblaze) printf 'Use an application key restricted to the vault bucket.\n' ;;
+        backblaze) printf 'Use an application key restricted to the vault bucket, made after May 2020; the master application key cannot use the S3-compatible API. The bucket page shows its S3 endpoint, such as s3.us-west-004.backblazeb2.com.\n' ;;
         aws) printf 'Use an IAM access key pair granted s3:GetObject and s3:PutObject on vault objects and s3:ListBucket on the bucket, so a first unlock can tell a missing vault from denied access.\n' ;;
         gcs) printf 'Use an HMAC key for a service account with Storage Object User (roles/storage.objectUser) on a Standard bucket; enter its location, e.g. us-central1.\n' ;;
         r2) printf 'Use an Object Read & Write API token scoped to a Standard bucket in the default jurisdiction; the account ID is on the R2 overview page.\n' ;;
@@ -110,6 +111,7 @@ validate_dns_label() {
 validate_bucket() {
     local provider=$1 bucket=$2 pattern
     case $provider in
+        backblaze) pattern='^[a-z0-9][a-z0-9.-]{4,61}[a-z0-9]$' ;;
         aws) pattern='^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' ;;
         r2)  pattern='^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$' ;;
         gcs) pattern='^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$' ;;
@@ -128,16 +130,19 @@ encrypt_credential() {
     chmod 600 -- "$temp_dir/$name.cred"
 }
 
-provision_backblaze() {
-    printf "Provisioning Backblaze API Bundle...\n"
-    provider_hint backblaze
-    local key_name key_id app_key
-    ask_field key_name "Enter API Key Name:" yes
-    ask_field key_id "Enter API Key ID:"
-    ask_field app_key "Enter App Secret Key:"
-    printf '%s\0%s\0%s' "$key_name" "$key_id" "$app_key" | encrypt_credential backblaze
-    unset key_name key_id app_key
-    mv -- "$temp_dir/backblaze.cred" "$config_dir/backblaze.cred"
+# Sets location to the region of a Backblaze S3 endpoint, given as the
+# bucket page shows it (s3.us-west-004.backblazeb2.com) or as the region.
+backblaze_region() {
+    local value=${1,,}
+    value=${value#https://}
+    value=${value%/}
+    if [[ $value =~ ^s3\.([a-z0-9-]+)\.backblazeb2\.com$ ]]; then
+        value=${BASH_REMATCH[1]}
+    elif [[ $value == *[./:]* ]]; then
+        fail "Invalid Backblaze endpoint '$1': expected s3.<region>.backblazeb2.com, such as s3.us-west-004.backblazeb2.com."
+    fi
+    validate_dns_label 'Backblaze region' "$value" 'us-west-004'
+    location=$value
 }
 
 provision_object_store() {
@@ -154,6 +159,10 @@ provision_object_store() {
         gcs)
             ask_field location "Enter bucket location (e.g. us-central1 or us):" yes
             validate_dns_label 'bucket location' "$location" 'us-central1, europe-west1 or us'
+            ;;
+        backblaze)
+            ask_field location "Enter the bucket's S3 endpoint (e.g. s3.us-west-004.backblazeb2.com):" yes
+            backblaze_region "$location"
             ;;
         r2)
             ask_field location "Enter Cloudflare account ID (32 hex characters):" yes
@@ -195,8 +204,7 @@ provision_s3() {
 
 provision_provider() {
     case $1 in
-        backblaze) provision_backblaze ;;
-        aws|gcs|r2) provision_object_store "$1" ;;
+        backblaze|aws|gcs|r2) provision_object_store "$1" ;;
         s3) provision_s3 ;;
         *) fail "Unknown storage provider: $1" ;;
     esac
@@ -393,7 +401,7 @@ if [[ -n "${1:-}" ]]; then
             ;;
         --reset-backblaze)
             require_credential_tools systemd-creds systemd-ask-password
-            provision_backblaze
+            provision_object_store backblaze
             read_storage_provider
             printf 'Backblaze credentials updated. Pepper unchanged.\n'
             if [[ $active_provider != backblaze ]]; then
@@ -451,9 +459,8 @@ check_credential_encryption
 # Returns 0 when <name>.cred decrypts and has the expected field count; the
 # plaintext only ever crosses a pipe, never a file or argv.
 credential_format_ok() {
-    local name=$1 credential=$2 expected_separators=2 separators
+    local name=$1 credential=$2 expected_separators=3 separators
     case $name in
-        backblaze) expected_separators=2 ;;
         s3) expected_separators=4 ;;
         *) expected_separators=3 ;;
     esac
@@ -494,6 +501,9 @@ for name in pepper "$active_provider"; do
         fi
         unset pepper
     elif ! credential_format_ok "$name" "$credential"; then
+        if [[ $name == backblaze ]]; then
+            printf 'Backblaze credentials made before ADR 0085 are for the native API, which sent the key with every request.\n' >&2
+        fi
         printf 'Saved %s credential has an unexpected format. Run %s --configure-storage %s to re-enter it.\n' \
             "$name" "$0" "$name" >&2
         exit 1
