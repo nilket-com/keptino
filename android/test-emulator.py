@@ -193,6 +193,8 @@ with session as serial:
               common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
               instrument('signed-storage', 'com.keptino.app.R2Test', {})
               instrument('bucket-switches', 'com.keptino.app.BucketSyncTest', {})
+              if device_pin:
+                  instrument('bucket-drafts', 'com.keptino.app.BucketDraftTest', {})
               with tempfile.TemporaryDirectory(prefix='keptino-r2-') as r2dir, fixture(
                       r2dir, host='a' * 32 + '.r2.cloudflarestorage.com', region='auto') as r2:
                   call(adb, '-s', serial, 'reverse', f'tcp:{r2.port}', f'tcp:{r2.port}')

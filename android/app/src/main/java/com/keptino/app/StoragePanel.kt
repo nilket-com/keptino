@@ -1,6 +1,7 @@
 package com.keptino.app
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,12 +15,38 @@ import androidx.compose.ui.unit.dp
 import com.keptino.app.ui.theme.Nautilus as N
 import javax.crypto.Cipher
 
+// Only the activity's view model owns these fields. Android saved state must never serialize them.
+internal class BucketDraft(profile: BucketProfile? = null) {
+    val existingName = profile?.displayName
+    var name by mutableStateOf(profile?.name.orEmpty())
+    var provider by mutableStateOf(profile?.provider ?: "backblaze")
+        private set
+    var bucket by mutableStateOf(profile?.bucket.orEmpty())
+    var location by mutableStateOf(profile?.location.orEmpty())
+    var endpoint by mutableStateOf(profile?.endpoint.orEmpty())
+    var keyId by mutableStateOf(profile?.keyId.orEmpty())
+    var secret by mutableStateOf("")
+
+    fun chooseProvider(code: String) {
+        if (code == provider) return
+        provider = code
+        location = ""
+        endpoint = ""
+        keyId = ""
+        secret = ""
+    }
+
+    fun profile(): BucketProfile {
+        val region = if (provider == "backblaze") Settings.backblazeRegion(location) else location.trim().lowercase()
+        return BucketProfile(name.trim(), provider, bucket.trim(), region, keyId.trim(), secret.trim(), endpoint.trim().removeSuffix("/"))
+    }
+}
+
 @Composable
 internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> Cipher) {
-    var editing by remember { mutableStateOf(false) }
-    var original by remember { mutableStateOf<BucketProfile?>(null) }
+    val draft = vm.editingBucket
     var confirm by remember { mutableStateOf<BucketChoice?>(null) }
-    BackHandler(!editing && confirm == null) { vm.closeStorage() }
+    BackHandler(draft == null && confirm == null) { vm.closeStorage() }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -41,7 +68,7 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
                     modifier = Modifier.semantics { contentDescription = "Sync ${p.displayName}" })
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(enabled = !vm.busy, onClick = { original = p; editing = true }) { Text("Change keys") }
+                TextButton(enabled = !vm.busy, onClick = { vm.editingBucket = BucketDraft(p) }) { Text("Change keys") }
             }
             if (row.enabled && row.status == BucketStatus.Conflict && vm.unlocked && !vm.dirty && !vm.editing) {
                 vm.reviewChoice(p)?.let { other ->
@@ -53,14 +80,14 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
                 }
             }
         }
-        OutlinedButton(enabled = !vm.busy, onClick = { original = null; editing = true }) { Text("Add bucket") }
+        OutlinedButton(enabled = !vm.busy, onClick = { vm.editingBucket = BucketDraft() }) { Text("Add bucket") }
         if (vm.unlocked && vm.bucketRows.any { it.enabled && it.status == BucketStatus.Pending })
             OutlinedButton(enabled = !vm.busy, onClick = vm::retryBuckets) { Text("Retry pending buckets") }
         if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (vm.status.isNotEmpty()) Readout(vm.status)
     }
-    if (editing) BucketProfileDialog(original, { editing = false }) { profile ->
-        editing = false
+    if (draft != null) BucketProfileDialog(draft, { vm.editingBucket = null }) { profile ->
+        vm.editingBucket = null
         vm.addProfile(profile, authenticate)
     }
     confirm?.let { other ->
@@ -73,50 +100,49 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
 }
 
 @Composable
-private fun BucketProfileDialog(original: BucketProfile?, close: () -> Unit, save: (BucketProfile) -> Unit) {
-    var name by remember { mutableStateOf(original?.name.orEmpty()) }
-    var provider by remember { mutableStateOf(original?.provider ?: "backblaze") }
-    var bucket by remember { mutableStateOf(original?.bucket.orEmpty()) }
-    var location by remember { mutableStateOf(original?.location.orEmpty()) }
-    var endpoint by remember { mutableStateOf(original?.endpoint.orEmpty()) }
-    var id by remember { mutableStateOf(original?.keyId.orEmpty()) }
-    var secret by remember { mutableStateOf("") }
+private fun BucketProfileDialog(draft: BucketDraft, close: () -> Unit, save: (BucketProfile) -> Unit) {
+    val activity = LocalActivity.current
+    // The dialog owns its window, so edits do not reach MainActivity.onUserInteraction.
+    fun edit(change: (String) -> Unit): (String) -> Unit = { value ->
+        activity?.onUserInteraction()
+        change(value)
+    }
     var menu by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = close, title = { Text(if (original == null) "Add bucket" else "Change keys for ${original.displayName}") },
+    AlertDialog(onDismissRequest = close, title = { Text(draft.existingName?.let { "Change keys for $it" } ?: "Add bucket") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (original == null) {
-                    Input("Profile name", name, { name = it })
+                if (draft.existingName == null) {
+                    Input("Profile name", draft.name, edit { draft.name = it })
                     Box {
-                        OutlinedButton(onClick = { menu = true }) { Text(providerNames.getValue(provider)) }
+                        OutlinedButton(onClick = { menu = true }) { Text(providerNames.getValue(draft.provider)) }
                         DropdownMenu(menu, { menu = false }) {
                             providerNames.forEach { (code, label) ->
                                 DropdownMenuItem(text = { Text(label) }, onClick = {
-                                    provider = code; location = ""; endpoint = ""; id = ""; secret = ""; menu = false
+                                    activity?.onUserInteraction()
+                                    draft.chooseProvider(code)
+                                    menu = false
                                 })
                             }
                         }
                     }
-                    Input("Bucket name", bucket, { bucket = it })
-                    if (provider == "s3") Input("HTTPS endpoint", endpoint, { endpoint = it })
-                    val label = when (provider) {
+                    Input("Bucket name", draft.bucket, edit { draft.bucket = it })
+                    if (draft.provider == "s3") Input("HTTPS endpoint", draft.endpoint, edit { draft.endpoint = it })
+                    val label = when (draft.provider) {
                         "r2" -> "R2 account ID"
                         "backblaze" -> "S3 region or endpoint"
                         else -> "Signing region"
                     }
-                    Input(label, location, { location = it })
-                } else Text("${original.label} · ${original.bucket}")
-                Input("Access key ID", id, { id = it })
-                Input("Secret access key", secret, { secret = it }, secret = true)
+                    Input(label, draft.location, edit { draft.location = it })
+                } else Text("${providerNames.getValue(draft.provider)} · ${draft.bucket}")
+                Input("Access key ID", draft.keyId, edit { draft.keyId = it })
+                Input("Secret access key", draft.secret, edit { draft.secret = it }, secret = true)
                 if (error.isNotEmpty()) Text(error, color = N.rose)
             }
         },
         confirmButton = { TextButton(onClick = {
             try {
-                val region = if (provider == "backblaze") Settings.backblazeRegion(location) else location.trim().lowercase()
-                val profile = BucketProfile(name.trim(), provider, bucket.trim(), region, id.trim(), secret.trim(), endpoint.trim().removeSuffix("/"))
-                secret = ""; save(profile)
+                save(draft.profile())
             } catch (e: IllegalArgumentException) { error = e.message ?: "Check the profile fields" }
         }) { Text("Save profile") } },
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } })

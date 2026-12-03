@@ -206,7 +206,7 @@ class MainActivity : ComponentActivity() {
         if (ready) {
             vm.maskRevealedFields()
             vm.closeInspect()
-            if (vm.storagePanel && !vm.busy) vm.closeStorage()
+            if (vm.storagePanel && vm.editingBucket == null && !vm.busy) vm.closeStorage()
             vm.cancelKeyOperation(background = true)
         }
     }
@@ -292,17 +292,11 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
     var masterVisible by remember { mutableStateOf(false) }
     val seed = rememberSecretDraft()
     val pepper = rememberSecretDraft()
-    var r2 by remember { mutableStateOf(false) }
-    var account by remember { mutableStateOf("") }
-    var bucket by remember { mutableStateOf("") }
     var creating by remember { mutableStateOf(false) }
     var confirmUsb by remember { mutableStateOf(false) }
     LaunchedEffect(requestR2, vm.unlocked, vm.busy) {
         if (requestR2 && !vm.unlocked && !vm.busy) { confirmUsb = true; handledR2() }
     }
-    var keyId by remember { mutableStateOf("") }
-    var appKey by remember { mutableStateOf("") }
-    var region by remember { mutableStateOf("") }
     var offline by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     var settingsAfterLock by remember { mutableStateOf(false) }
@@ -318,7 +312,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { creating = false; password.clear(); masterVisible = false; seed.clear(); pepper.clear(); appKey = "" }
+            if (event == Lifecycle.Event.ON_STOP) { creating = false; password.clear(); masterVisible = false; seed.clear(); pepper.clear() }
         }
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
@@ -425,23 +419,28 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
             if (!vm.configured) {
                 Text("Set up Keptino", style = MaterialTheme.typography.titleLarge)
                 Text("For your first vault, choose a pepper seed and keep it for setup on other devices. For an existing vault, use its original seed or 64-character hexadecimal pepper. Seed derivation requires 4 GiB of available memory.")
-                SecretInput("Pepper seed", seed, enabled = !vm.busy)
-                SecretInput("Or original pepper (hex)", pepper, enabled = !vm.busy)
+                val draft = vm.setupBucket
+                val r2 = draft.provider == "r2"
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Checkbox(r2, { r2 = it; keyId = ""; appKey = ""; bucket = ""; region = ""; account = "" }, enabled = !vm.busy)
+                    Checkbox(r2, { draft.chooseProvider(if (it) "r2" else "backblaze"); draft.bucket = "" }, enabled = !vm.busy)
                     Text("Use Cloudflare R2")
                 }
                 if (r2) {
-                    Input("R2 account ID", account, { account = it }, enabled = !vm.busy)
-                    Input("R2 bucket name", bucket, { bucket = it }, enabled = !vm.busy)
+                    Input("R2 account ID", draft.location, { draft.location = it }, enabled = !vm.busy)
+                    Input("R2 bucket name", draft.bucket, { draft.bucket = it }, enabled = !vm.busy)
                 } else {
                     Text("$BACKBLAZE_B2 sync (optional)")
-                    Input("$BACKBLAZE_B2 bucket name", bucket, { bucket = it }, enabled = !vm.busy)
-                    Input("$BACKBLAZE_B2 S3 region or endpoint", region, { region = it }, enabled = !vm.busy)
+                    Input("$BACKBLAZE_B2 bucket name", draft.bucket, { draft.bucket = it }, enabled = !vm.busy)
+                    Input("$BACKBLAZE_B2 S3 region or endpoint", draft.location, { draft.location = it }, enabled = !vm.busy)
                 }
-                Input(if (r2) "R2 access key ID" else "Application key ID", keyId, { keyId = it }, enabled = !vm.busy)
-                Input(if (r2) "R2 secret access key" else "Application key", appKey, { appKey = it }, secret = true, enabled = !vm.busy)
-                Button(enabled = !vm.busy, onClick = { vm.setup(seed.take(), pepper.take(), keyId, appKey, authenticate, if (r2) "r2" else "backblaze", account, bucket, region); appKey = "" }) { Text("Save setup") }
+                Input(if (r2) "R2 access key ID" else "Application key ID", draft.keyId, { draft.keyId = it }, enabled = !vm.busy)
+                Input(if (r2) "R2 secret access key" else "Application key", draft.secret, { draft.secret = it }, secret = true, enabled = !vm.busy)
+                SecretInput("Pepper seed", seed, enabled = !vm.busy)
+                SecretInput("Or original pepper (hex)", pepper, enabled = !vm.busy)
+                Button(enabled = !vm.busy, onClick = {
+                    vm.setup(seed.take(), pepper.take(), draft.keyId, draft.secret, authenticate, draft.provider,
+                        draft.bucket, draft.location)
+                }) { Text("Save setup") }
             } else if (!settings) {
                 var keyHint by remember(vm.dbName) { mutableStateOf(false) }
                 LaunchedEffect(vm.dbName) { kotlinx.coroutines.delay(300); keyHint = vm.localKeyHint(vm.dbName) }

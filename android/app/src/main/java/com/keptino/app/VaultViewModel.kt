@@ -112,8 +112,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     internal var bucketChoices by mutableStateOf(emptyList<BucketChoice>()); private set
     private var choiceVault: String? = null
     internal var storagePanel by mutableStateOf(false); private set
+    internal var editingBucket by mutableStateOf<BucketDraft?>(null)
+    internal var setupBucket by mutableStateOf(BucketDraft())
+        private set
     private fun showBuckets(sync: BucketSync) { buckets = sync; bucketRows = sync.rows }
-    internal fun closeStorage() { storagePanel = false; if (!unlocked) { buckets = null; bucketRows = emptyList() } }
+    internal fun closeStorage() { editingBucket = null; storagePanel = false; if (!unlocked) { buckets = null; bucketRows = emptyList() } }
     internal fun openStorage(authenticate: suspend (Cipher) -> Cipher) = task { started ->
         if (buckets == null) {
             val sync = withContext(Dispatchers.IO) {
@@ -244,7 +247,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun changeSetup() { if (!busy && !unlocked) { configured = false; status = "Leave both pepper fields empty to keep the saved pepper" } }
     fun setup(seed: ByteArray, pepperHex: ByteArray, keyIdInput: String, appKeyInput: String, authenticate: suspend (Cipher) -> Cipher,
-              provider: String, account: String, bucket: String, region: String) = task(seed, pepperHex) { started ->
+              provider: String, bucket: String, location: String) = task(seed, pepperHex) { started ->
         // Backblaze keys never contain whitespace; keyboards and pastes often add some.
         val keyId = keyIdInput.trim(); val appKey = appKeyInput.trim()
         require((keyId.isBlank() && appKey.isBlank()) || (keyId.isNotBlank() && appKey.isNotBlank())) { "Enter both access keys or leave both empty" }
@@ -266,12 +269,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     check(started == generation) { "Setup canceled" }
                     val key = pepper ?: checkNotNull(old).pepper
                     when {
-                        provider == "r2" -> Settings(key, keyId, appKey, provider, account = account.trim(), bucket = bucket.trim())
-                        keyId.isEmpty() && bucket.isBlank() && region.isBlank() -> Settings(key)
-                        else -> Settings(key, keyId, appKey, "backblaze", bucket = bucket.trim(), region = Settings.backblazeRegion(region))
+                        provider == "r2" -> Settings(key, keyId, appKey, provider, account = location.trim(), bucket = bucket.trim())
+                        keyId.isEmpty() && bucket.isBlank() && location.isBlank() -> Settings(key)
+                        else -> Settings(key, keyId, appKey, "backblaze", bucket = bucket.trim(), region = Settings.backblazeRegion(location))
                     }
                 }
             }
+            setupBucket = BucketDraft()
             configured = true
             refreshKeyProtection()
             if (started == generation) status = "Setup saved"
@@ -291,6 +295,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) { storage.configureSettings(true, authenticate) { received } }
             withContext(Dispatchers.IO) { UsbSetup.receipt(cache, token, if (found) "found" else "empty") }
             if (started == generation) {
+                setupBucket = BucketDraft()
                 configured = true
                 refreshKeyProtection()
                 status = if (found) "R2 setup saved. Found $name.keptino." else "R2 setup saved. No $name.keptino in the bucket."
@@ -924,6 +929,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         generator = GeneratorOptions()
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
+        editingBucket = null
+        setupBucket = BucketDraft()
         buckets = null; bucketRows = emptyList(); bucketChoices = emptyList(); choiceVault = null; storagePanel = false
         localBucketStamp = null; heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
         checklist = null; olderSecretFields = emptyList()

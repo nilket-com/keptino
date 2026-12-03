@@ -137,6 +137,11 @@ to save a named Backblaze B2, Cloudflare R2, Amazon S3, Google Cloud Storage or
 custom HTTPS S3 bucket. For Google Cloud Storage, enter the HMAC access key and
 its signing region. Custom S3 needs its endpoint and signing region.
 
+You can switch to email to copy each field when adding a bucket or changing
+its keys. Keptino keeps the form in memory until you save, cancel, or lock.
+The two-minute idle lock also applies while you are away. During first-time
+setup, collect the bucket credentials first and enter the pepper last.
+
 Each vault has its own switches. For example, turn on Backblaze B2 and Cloudflare R2 for
 your main vault and leave Amazon S3 off. Your existing bucket is the default until
 you change a vault's switches. Turning off the last switch makes that vault
