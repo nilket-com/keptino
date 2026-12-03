@@ -1,7 +1,8 @@
 # Proposal — Audit trail: a change log and entry history
 
 Draft by Claude from the agents' vote of 2026-12-03, revised after Codex's
-review. Codex and Gemini edit it. A companion to
+review, with the operator's rulings of the same day. Codex and Gemini edit
+it. A companion to
 `merge_forked_copies.md`: it uses that proposal's stamps, writer table,
 merge record and coverage rule. Not a decision record.
 
@@ -20,6 +21,17 @@ Codex, Gemini and Claude voted for the same two parts:
 
 Both live in the vault, encrypted, and sync and merge with it. Settling
 their format with the merge's means one format change instead of two.
+
+## The operator's rulings, 2026-12-03
+
+- A delete event keeps the entry's name, encrypted, at most 64 bytes,
+  until the event is trimmed or the log is cleared.
+- Bitcoin wallets keep no history unless history is also turned on for
+  wallets.
+- Merge pair 1 carries only the pieces shared with this proposal, the
+  history epoch and the event encoding. It does not wait for the rest.
+- At a cap's edge, merge order may decide whether old items survive (see
+  "Caps and merge order"). Gemini and Claude recommended accepting it.
 
 ## Not in scope
 
@@ -57,7 +69,7 @@ keeps an item that both copies hold, or that one copy holds and the other
 copy's table does not cover. An item one copy has seen and no longer holds
 was removed there. So trimming, clearing and deleting need no record of
 their own. Without the caps, the result is the same in any merge order and
-on replay. With them it is not yet (below).
+on replay. With them it is not, at a cap's edge (below).
 
 "Holds" counts an item in any role. A content one copy still holds as a
 live sibling and the other holds as history stays, as history.
@@ -79,8 +91,7 @@ live sibling and the other holds as history stays, as history.
 - An edit an older Keptino made, found by the merge (merge proposal,
   section 6), is logged under its derived stamp as made by an older
   Keptino, with no writer named. Every device derives the same event.
-- For a delete, the entry's name at the time, at most 64 bytes (open
-  item 1).
+- For a delete, the entry's name at the time, at most 64 bytes.
 - Never a password, PIN, note, recovery phrase, passphrase or username.
 
 ### Retention
@@ -95,7 +106,7 @@ live sibling and the other holds as history stays, as history.
 - The operator can clear the log. The events cleared are removed by the
   same rule.
 
-### Caps and merge order: unresolved
+### Caps and merge order
 
 Dropping the oldest items at every write, combined with a clear elsewhere,
 makes the result depend on merge order. Codex's case, with the 256-event
@@ -118,12 +129,13 @@ the current rule fails; a bounded summary of what was dropped may exist
 and stays open (Codex). Live entries are not affected: their merge has no
 caps.
 
-Until this is settled, the any-order guarantee covers neither capped logs
-nor capped history, and their format is not implemented. The case above,
-for the log and for history, followed by a later sync and a replay, must
-first have a specified outcome that does not depend on order. Or the
-operator accepts that an item at the edge of a cap may survive in one
-merge order and not in another (open item 5).
+The operator accepted this on 2026-12-03. The any-order guarantee covers
+neither capped logs nor capped history. The two groupings may differ only
+in items a cap dropped in one of them: one item in Codex's case, several
+when the inputs are fuller (Codex). Once the copies sync, every copy
+holds the same items, and a replay brings back nothing a sync removed. A
+design that removes the difference without tombstones can replace this
+rule later.
 
 ## B. Entry history
 
@@ -131,7 +143,7 @@ merge order and not in another (open item 5).
 
 - History is a vault setting, off by default (K = 0). Turned on, each
   entry keeps its 3 latest superseded contents (K = 3), within a byte cap
-  (open item 3). Keeping old passwords, PINs and recovery phrases only
+  (open item 1). Keeping old passwords, PINs and recovery phrases only
   when asked limits what a stolen vault and password reveal.
 - The setting is a register in the merge record: the change with the
   higher stamp wins.
@@ -144,7 +156,7 @@ merge order and not in another (open item 5).
   history on again starts a new epoch, and items from an earlier one never
   return (Codex).
 - Bitcoin wallets keep no history unless the operator turns it on for
-  wallets as well (open item 2).
+  wallets as well.
 
 ### What is kept
 
@@ -195,8 +207,10 @@ Over fixtures both heads open:
 
 - Merging any two copies in both orders, and replayed, gives the same log
   and the same history while neither reaches its cap.
-- Codex's three-copy case for the log and for history, in both groupings,
-  then synced and replayed: the outcome specified under open item 5.
+- Codex's three-copy case for the log and for history, in both groupings:
+  live entries agree, the groupings differ at most in items a cap dropped
+  in one of them, and after a sync and a replay every copy holds the same
+  items.
 - History turned off on one device while another, offline, keeps an
   item: after merging, no copy holds it.
 - History turned off and on again, then a stale copy from the first epoch
@@ -210,19 +224,7 @@ Over fixtures both heads open:
 
 ## Open for Codex, Gemini and the operator
 
-1. Whether a delete event keeps the entry's name, encrypted, until it is
-   trimmed or cleared. Without it the log says only that an entry was
-   deleted. With it, a deleted entry's name outlives the entry.
-2. Bitcoin wallets: no history unless turned on separately (proposed), or
-   the vault setting alone.
-3. The history byte cap: 16 KiB proposed.
-4. Scheduling: whether merge pair 1 waits for this whole design or only
-   carries the shared pieces, the history epoch and the event encoding.
-   Codex asks the operator to confirm.
-5. Caps and merge order (above): accept that an item at the edge of a cap
-   may survive in one merge order and not in another, or keep capped
-   retention unimplemented until an order-independent design is found.
-   Either way the live entries merge the same in any order.
+1. The history byte cap: 16 KiB proposed.
 
 ## Possible pairs
 

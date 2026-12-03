@@ -337,9 +337,9 @@ The core merge, over fixtures both heads open:
 The operator asked on 2026-12-03 to design an audit trail together with
 the merge, and the agents chose its scope (`audit_trail.md`). It reuses
 stamps, writer ids and the merge record, and adds a history epoch and an
-event encoding. Pair 1 carries those shared pieces. Whether pair 1 also
-waits for the whole audit design is the operator's call. Estimates assume
-the 0087 to 0089 pattern.
+event encoding. Pair 1 carries those shared pieces and does not wait for the
+rest of the audit design (operator, 2026-12-03). Estimates assume the 0087
+to 0089 pattern.
 
 1. Core: entry ids, siblings, stamps, digests and the merge record with
    its writer table, history epoch and event encoding, written and kept by
