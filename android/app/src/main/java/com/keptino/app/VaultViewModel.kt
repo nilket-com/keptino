@@ -105,6 +105,89 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     internal var generator by mutableStateOf(GeneratorOptions())
     var keyProtection by mutableStateOf<String?>(null); private set
     private var sessionSync: CloudSession? = null
+    private var buckets: BucketSync? = null
+    internal var bucketRows by mutableStateOf(emptyList<BucketRow>()); private set
+    internal var bucketChoices by mutableStateOf(emptyList<BucketChoice>()); private set
+    private var choiceVault: String? = null
+    internal var storagePanel by mutableStateOf(false); private set
+    private fun showBuckets(sync: BucketSync) { buckets = sync; bucketRows = sync.rows }
+    internal fun closeStorage() { storagePanel = false; if (!unlocked) { buckets = null; bucketRows = emptyList() } }
+    internal fun openStorage(authenticate: suspend (Cipher) -> Cipher) = task { started ->
+        if (buckets == null) {
+            val sync = withContext(Dispatchers.IO) {
+                val settings = storage.settings(authenticate)
+                try { BucketSync(dbName, settings, storage) } finally { settings.pepper.fill(0) }
+            }
+            if (started != generation) return@task
+            showBuckets(sync)
+        }
+        val local = heldFile
+        localBucketStamp = withContext(Dispatchers.IO) { local?.let(BucketStamp::of) }
+        if (started == generation) storagePanel = true
+    }
+    internal fun addProfile(profile: BucketProfile, authenticate: suspend (Cipher) -> Cipher) = task { started ->
+        val sync = checkNotNull(buckets)
+        val saved = withContext(Dispatchers.IO) { storage.updateSettings(authenticate) {
+            check(started == generation) { "Setup canceled" }
+            it.withProfile(profile)
+        } }
+        if (started == generation) {
+            sync.update(saved); showBuckets(sync)
+            status = "Saved ${profile.name}"
+        }
+    }
+    internal fun switchBucket(profile: BucketProfile, on: Boolean, authenticate: suspend (Cipher) -> Cipher) = task { started ->
+        check(!dirty && !editing) { "Save or discard edits before changing storage." }
+        val sync = checkNotNull(buckets)
+        val file = heldFile
+        val saved = withContext(Dispatchers.IO) { storage.updateSettings(authenticate) { prior ->
+            check(started == generation && prior.profiles.contains(profile)) { "Storage setup changed. Reopen the vault." }
+            val enabled = prior.enabled(sync.name)
+            prior.copy(selections = prior.selections + (sync.name to if (on) enabled + profile.name else enabled - profile.name))
+        } }
+        if (started != generation) return@task
+        sync.update(saved)
+        sessionSync = null
+        confirmEmptyBucket = false
+        showBuckets(sync)
+        if (on && file != null) withContext(Dispatchers.IO) { sync.enable(profile, file) { started == generation } }
+        if (started == generation) { showBuckets(sync); status = if (on) "Sync enabled for ${profile.name}" else "Sync disabled for ${profile.name}" }
+    }
+    internal fun reviewChoice(profile: BucketProfile): BucketChoice? =
+        buckets?.observed?.get(profile.name)?.stamp?.let { BucketChoice(profile.name, it) }
+
+    internal fun openBucketCopy(choice: BucketChoice) {
+        if (busy || dirty || editing || !unlocked) return
+        val name = dbName
+        lock()
+        choiceVault = name
+        bucketChoices = listOf(choice)
+        status = "Enter the master password, then choose the bucket copy to open."
+    }
+
+    internal val savedRevision get() = heldRevision
+    internal fun canReplaceBucket(profile: BucketProfile): Boolean {
+        val sync = buckets ?: return false
+        val local = localBucketStamp ?: return false
+        return sync.canReplace(profile, local)
+    }
+    internal fun replaceBucket(profile: BucketProfile, expected: String) = task { started ->
+        val sync = checkNotNull(buckets)
+        val local = checkNotNull(heldFile)
+        check(unlocked && !dirty && !editing) { "Save or discard edits first" }
+        withContext(Dispatchers.IO) { sync.replace(profile, local, expected) { started == generation } }
+        if (started == generation) showBuckets(sync)
+    }
+    internal fun retryBuckets() = task { started ->
+        check(unlocked && !dirty && !editing) { "Save or discard edits before retrying." }
+        val group = checkNotNull(buckets)
+        withContext(Dispatchers.IO) { group.publishAll(checkNotNull(heldFile), pendingOnly = true) { started == generation } }
+        if (started == generation) {
+            showBuckets(group)
+            if (!group.current()) status = "Storage settings changed. Reopen the vault to retry."
+        }
+    }
+    private var localBucketStamp: BucketStamp? = null
     private var heldFile: ByteArray? = null
     var changingPassword by mutableStateOf(false); private set
     internal var recordedStrength by mutableStateOf<IntArray?>(null); private set
@@ -116,7 +199,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var editing by mutableStateOf(false); private set
     var inEntry by mutableStateOf(false); private set
     var pendingNames by mutableStateOf(emptySet<String>()); private set
-    val syncLabel get() = sessionSync?.label ?: "Local"
+    val syncLabel get() = sessionSync?.label ?: bucketRows.filter { it.enabled }.joinToString { it.profile.name }.ifEmpty { "Local" }
     internal suspend fun rows(): List<EntryRow> {
         val opened = handle
         return withContext(Dispatchers.Default) {
@@ -169,24 +252,29 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 ByteArray(32) { ((pepperHex[it * 2].toInt().toChar().digitToInt(16) shl 4) or
                     pepperHex[it * 2 + 1].toInt().toChar().digitToInt(16)).toByte() }
             } else if (seed.isEmpty() && storage.configured()) {
-                storage.settings(authenticate).pepper // Changing Backblaze credentials only; keep the saved pepper.
+                null
             } else {
                 require(seed.isNotEmpty()) { "Enter the original pepper seed or pepper value" }
                 Core.derivePepper(seed, PRODUCTION_MEMORY_KIB)
             }
         }
         try {
-            val settings = when {
-                provider == "r2" -> Settings(pepper, keyId, appKey, provider, account = account.trim(), bucket = bucket.trim())
-                keyId.isEmpty() && bucket.isBlank() && region.isBlank() -> Settings(pepper)
-                else -> Settings(pepper, keyId, appKey, "backblaze", bucket = bucket.trim(), region = Settings.backblazeRegion(region))
+            withContext(Dispatchers.IO) {
+                storage.configureSettings(pepper != null, authenticate) { old ->
+                    check(started == generation) { "Setup canceled" }
+                    val key = pepper ?: checkNotNull(old).pepper
+                    when {
+                        provider == "r2" -> Settings(key, keyId, appKey, provider, account = account.trim(), bucket = bucket.trim())
+                        keyId.isEmpty() && bucket.isBlank() && region.isBlank() -> Settings(key)
+                        else -> Settings(key, keyId, appKey, "backblaze", bucket = bucket.trim(), region = Settings.backblazeRegion(region))
+                    }
+                }
             }
-            withContext(Dispatchers.IO) { storage.writeSettings(settings, authenticate) }
             configured = true
             refreshKeyProtection()
             if (started == generation) status = "Setup saved"
         } finally {
-            pepper.fill(0)
+            pepper?.fill(0)
         }
     }
     fun importR2(authenticate: suspend (Cipher) -> Cipher) = task { started ->
@@ -198,7 +286,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val found = withContext(Dispatchers.IO) { S3Remote(received).fetch(name).bytes != null }
             check(started == generation) { "Setup canceled" }
-            withContext(Dispatchers.IO) { storage.writeSettings(received, authenticate) }
+            withContext(Dispatchers.IO) { storage.configureSettings(true, authenticate) { received } }
             withContext(Dispatchers.IO) { UsbSetup.receipt(cache, token, if (found) "found" else "empty") }
             if (started == generation) {
                 configured = true
@@ -220,10 +308,11 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         generation++
         status = if (unlocked) "Key change canceled" else "Unlock canceled"
     }
-    internal fun unlock(password: ByteArray, offline: Boolean, authenticate: suspend (Cipher) -> Cipher, key: AndroidSecurityKey, adopt: Boolean = false) = task(password) { started ->
+    internal fun unlock(password: ByteArray, offline: Boolean, authenticate: suspend (Cipher) -> Cipher, key: AndroidSecurityKey, adopt: Boolean = false, choice: BucketChoice? = null) = task(password) { started ->
         val name = dbName
         var selected: ByteArray? = null
         var emptyBucket = false
+        if (choice == null || choiceVault != name) bucketChoices = emptyList()
         if (adopt) check(adoptName == name && !offline) { "Reopen both copies before adopting." }
         activeKey = key
         var settings: Settings? = null
@@ -236,6 +325,72 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             settings = openedSettings
             if (started != generation) return@task
             refreshKeyProtection()
+            val group = withContext(Dispatchers.IO) { BucketSync(name, openedSettings, storage) }
+            // Existing SHA-256 password-change journals still finish through their original protocol.
+            val useProfiles = name in openedSettings.selections || !adopt && !openedSettings.legacyB2 &&
+                withContext(Dispatchers.IO) { storage.markers(name).isEmpty() }
+            if (useProfiles) {
+                val result = withContext(Dispatchers.IO + NonCancellable) {
+                    val local = storage.read(name)
+                    val decision = group.inspect(local, storage.revisionFloor(name), offline) { started == generation }
+                    val offered = decision.choices
+                    if (decision.fork && choice == null) return@withContext Pair(offered, null)
+                    val candidates = if (choice != null) {
+                        require(choiceVault == name && choice in offered) { "The copies changed. Unlock to check again." }
+                        listOf(choice)
+                    } else decision.choices
+                    check(candidates.isNotEmpty()) {
+                        val problems = group.rows.filter { it.enabled && it.status in setOf(BucketStatus.Pending, BucketStatus.Conflict) }
+                        if (problems.isEmpty()) "No database found. Check the name, import a vault, or choose Create vault."
+                        else problems.joinToString("\n") { "${it.profile.name} · ${it.message}" }
+                    }
+                    var failure: Exception? = null
+                    var accepted: BucketChoice? = null
+                    for (candidate in candidates) {
+                        check(started == generation && group.current()) { "Unlock canceled" }
+                        val bytes = try { group.candidate(candidate, local) } catch (e: Exception) { failure = e; continue }
+                        try {
+                            pendingHandle = Core.open(name, password, openedSettings.pepper,
+                                if (candidate.profile == null) bytes else null, if (candidate.profile != null) bytes else null,
+                                PRODUCTION_MEMORY_KIB, key)
+                        } catch (e: UnreadableCopy) { failure = e; continue }
+                        storage.acceptRevision(name, Core.revision(pendingHandle).toULong()) {
+                            check(started == generation && group.current()) { "Unlock canceled" }
+                            if (candidate.profile != null && !bytes.contentEquals(local)) {
+                                check(storage.read(name).contentEquals(local)) { "Local vault changed. Unlock again." }
+                                key.beginCommit()
+                                if (local == null) storage.write(name, bytes) else storage.adopt(name, local, bytes)
+                            }
+                        }
+                        group.opened(candidate, decision.states, failure != null || decision.fork, offline)
+                        selected = bytes
+                        accepted = candidate
+                        break
+                    }
+                    if (accepted == null) throw checkNotNull(failure)
+                    Pair(emptyList<BucketChoice>(), accepted)
+                }
+                if (started != generation) return@task
+                if (result.second == null) {
+                    choiceVault = name; bucketChoices = result.first
+                    status = "Enter the master password again and choose the copy to open."
+                    return@task
+                }
+                heldFile = selected
+                heldRevision = Core.revision(pendingHandle).toULong()
+                handle = pendingHandle; pendingHandle = 0L
+                sessionSync = null
+                unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
+                bucketChoices = emptyList(); choiceVault = null; adoptName = null; confirmEmptyBucket = false
+                showBuckets(group)
+                status = if (result.second!!.profile == null) "Opened local database" else "Opened remote database"
+                Core.clear(handle); refresh()
+                if (!offline && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
+                    withContext(Dispatchers.IO) { group.publishAll(checkNotNull(selected), pendingOnly = true, reachableOnly = true) { generation == started } }
+                    if (generation == started) showBuckets(group)
+                }
+                return@task
+            }
             val legacyOffline = offline && openedSettings.provider == "legacy-b2"
             val sync = if (legacyOffline) null else openedSettings.remote()
             val cloudSession = withContext(Dispatchers.IO + NonCancellable) {
@@ -257,10 +412,14 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 check(started == generation) { "Unlock canceled" }
                 storage.acceptRevision(name, Core.revision(pendingHandle).toULong()) {
                     check(started == generation) { "Unlock canceled" }
-                    if (adopt) {
+                    if (Core.source(pendingHandle) == 2 && !selected.contentEquals(local)) {
+                        check(storage.read(name).contentEquals(local)) { "Local vault changed. Unlock again." }
                         key.beginCommit()
-                        storage.adopt(name, checkNotNull(local), checkNotNull(remote))
+                        if (local == null) storage.write(name, checkNotNull(remote)) else storage.adopt(name, local, checkNotNull(remote))
                     }
+                }
+                openedSettings.default?.let { profile ->
+                    group.initializeLegacy(profile, remote, selected, !offline && !Core.uploadsPaused(pendingHandle) && !unknown)
                 }
                 if (identical && marker != null) storage.clearMarker(name, remote)
                 emptyBucket = !adopt && unknown && !offline && remote == null && !Core.uploadsPaused(pendingHandle)
@@ -275,6 +434,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             confirmEmptyBucket = emptyBucket
             adoptName = null
             heldRevision = Core.revision(pendingHandle).toULong()
+            showBuckets(group)
             sessionSync = cloudSession
             handle = pendingHandle; pendingHandle = 0L; unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
             status = if (Core.source(handle) == 2) "Opened remote database" else "Opened local database"
@@ -305,7 +465,9 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 try { authenticate(cipher) } finally { key.awaitingDeviceCredential = false }
             } }
             settings = authorized
-            val remote = authorized.remote()
+            val enabled = authorized.enabled(name)
+            check(enabled.size <= 1) { "Create locally or in one bucket, then enable the other buckets." }
+            val remote = if (name in authorized.selections) authorized.profiles.find { it.name in enabled }?.let { S3Remote(it) } else authorized.remote()
             check(remote == null || !offline) { "Go online to check the bucket before creating a vault." }
             withContext(Dispatchers.IO + NonCancellable) {
                 val active = { check(started == generation) { "Creation canceled." } }
@@ -318,14 +480,28 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             adoptName = null
             heldRevision = Core.revision(result.handle).toULong()
             heldFile = result.file
-            sessionSync = remote?.let { CloudSession(it, name, result.file, false, false) }
+            val group = withContext(Dispatchers.IO) {
+                BucketSync(name, authorized, storage).also { group ->
+                    if (Core.source(result.handle) == 2) storage.acceptRevision(name, heldRevision) {
+                        val local = storage.read(name)
+                        check(local == null || local.contentEquals(result.file)) { "Vault changed. Reopen before saving." }
+                        if (local == null) storage.write(name, result.file)
+                    }
+                    group.targets.singleOrNull()?.let { group.enable(it, result.file) { started == generation } }
+                }
+            }
+            check(started == generation) { "Creation canceled" }
+            showBuckets(group)
+            sessionSync = null
             handle = result.handle
             pending = null
             unlocked = true
             refresh()
             status = when {
-                Core.source(handle) == 2 -> "Another device created this vault. Opened the R2 copy."
-                remote != null -> "Vault created locally and in Cloudflare R2."
+                Core.source(handle) == 2 -> "Another device created this vault. Opened the ${remote?.label} copy."
+                remote != null && group.rows.any { it.enabled && it.status != BucketStatus.Synced } ->
+                    "Vault created locally. Check Storage for the bucket status."
+                remote != null -> "Vault created locally and in ${remote.label}."
                 else -> "Vault created locally."
             }
         } finally {
@@ -623,6 +799,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 storage.acceptRevision(name, Core.revision(prepared).toULong(), previous) {
                     check(started == generation) { "Key change canceled" }
                     key.beginCommit()
+                    if (rekey && sync == null) buckets?.prepareRekey(original, bytes)
                     if (rekey && sync != null) storage.writeRekey(name, storage.read(name), bytes,
                         if (sync.paused) "?" else sync.predecessor)
                     else storage.write(name, bytes)
@@ -684,14 +861,33 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun uploadSaved(name: String, encoded: ByteArray, started: Long) {
         status = "Saved locally"
+        val group = buckets
+        if (group != null && sessionSync == null) {
+            withContext(Dispatchers.IO) { group.publishAll(encoded) { started == generation } }
+            if (started == generation) {
+                showBuckets(group)
+                val active = bucketRows.filter { it.enabled }
+                if (!group.current()) status = "Saved locally. Storage settings changed. Reopen the vault before syncing."
+                else if (active.isNotEmpty()) {
+                    val synced = active.count { it.status == BucketStatus.Synced }
+                    status = if (active.size == 1 && synced == 1) "Saved locally and to ${active.single().profile.label}"
+                        else "Saved locally · $synced of ${active.size} buckets synced"
+                }
+            }
+            return
+        }
         if (sessionSync?.paused == true) {
             status = "Saved locally. Uploads paused until the copies are reconciled and reopened."
             return
         }
         sessionSync?.let { sync ->
             val result = try {
-                if (sync.upload(encoded) { started == generation }) {
-                    withContext(Dispatchers.IO) { storage.clearMarker(name, encoded) }
+                if (sync.upload(encoded) { started == generation && group?.current() != false }) {
+                    withContext(Dispatchers.IO) {
+                        storage.clearMarker(name, encoded)
+                        group?.targets?.singleOrNull()?.let { group.recordVerified(it, encoded) }
+                    }
+                    if (group != null && started == generation) showBuckets(group)
                     "Saved locally and to ${sync.label}"
                 }
                 else "Saved locally. The remote copy changed. Uploads paused. Reopen to reconcile."
@@ -720,7 +916,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         generator = GeneratorOptions()
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
-        heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
+        buckets = null; bucketRows = emptyList(); bucketChoices = emptyList(); choiceVault = null; storagePanel = false
+        localBucketStamp = null; heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
         checklist = null; olderSecretFields = emptyList()
         handle = 0; unlocked = false; fields = List(13) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"

@@ -2,7 +2,7 @@
 
 The Android application reads and writes Linux `.keptino` vaults. It uses a Rust
 core for the vault, key derivation and encryption; Kotlin handles the editor,
-Android Keystore, local files, Backblaze B2 and Cloudflare R2. The former plaintext JSON prototype
+Android Keystore, local files and sync to your storage buckets. The former plaintext JSON prototype
 is not used or automatically imported.
 
 ## Move an existing Android vault
@@ -129,6 +129,37 @@ has no recorded costs. New saves record the Argon2id memory, passes and lanes as
 ordinary TLV metadata. Android bounds these costs before derivation and checks
 them against the authenticated inner copy before opening the vault.
 
+## Choose which buckets sync
+
+Open a vault and choose **Vault actions → Storage**. You can also enter the vault
+name on the locked screen and open **Settings → Storage**. Choose **Add bucket**
+to save a named Backblaze B2, Cloudflare R2, AWS S3, Google Cloud Storage or
+custom HTTPS S3 bucket. For Google Cloud Storage, enter the HMAC access key and
+its signing region. Custom S3 needs its endpoint and signing region.
+
+Each vault has its own switches. For example, turn on Backblaze and R2 for
+your main vault and leave AWS off. Your existing bucket is the default until
+you change a vault's switches. Turning off the last switch makes that vault
+local-only. Turning a switch off keeps the key and the object in the bucket.
+The system credential prompts protect changes to the saved settings.
+
+When you enable a bucket, Keptino checks its copy. If the vault is locked,
+the first check runs at the next unlock. An empty bucket receives
+the saved vault, and Keptino reads it back before marking it synced. Matching
+bytes need no upload. Each row shows the revision, a pending transfer or a
+conflict. **Retry pending buckets** retries the affected buckets. A save
+writes locally first. Each enabled bucket checks its own last verified copy.
+Backblaze has a window between its check and upload in which a concurrent
+writer can be overwritten. Other providers use a conditional upload.
+
+When copies disagree, review their revisions and times. Choosing a bucket
+copy asks for the vault password and any enrolled security key. The previous
+local file stays in `<name>.keptino.1`. Keptino can offer to replace a bucket
+copy with the device's saved copy when both belong to this vault and have
+different revisions. A different salt or different bytes at the same revision
+prevents replacement. Recover a copy below the device's revision floor under
+a fresh vault name.
+
 ## Use your Linux R2 setup on Android
 
 An everyday release keeps existing R2 settings during an upgrade. On a fresh
@@ -194,12 +225,13 @@ After setup, choose **Create a new vault**, enter a new vault name, and enter th
 master password twice. Keptino uses the pepper in the phone's protected
 settings. Use the same pepper on Linux to open this vault there.
 
-Local-only settings create the file on the phone. With R2 configured,
-leave **Open local copy only** unchecked. Keptino reserves the name in R2
-before saving the local copy. If another device wins the race, Keptino
-tries to unlock that device's copy. If the connection drops during creation,
-use **Unlock** to check whether R2 received it. Backblaze B2 cannot reserve a name with a conditional PUT. Create a Backblaze
-vault on Linux, then open it on Android.
+With all switches off, creation saves the file on the phone. With one
+conditional-write bucket enabled, leave **Open local copy only** unchecked.
+Keptino reserves the name in that bucket before saving the local file. If
+another device wins the race, Keptino tries to open its copy. If the
+connection drops, use **Unlock** to check the bucket. To create a vault for
+Backblaze or several buckets, create it locally and enable the buckets in
+**Storage**.
 
 ## Open an existing Linux vault
 
@@ -249,10 +281,11 @@ locally and then syncs. The recorded strength and enrolled keys carry over.
 Use the new password on other devices. Earlier copies, including local
 generations and bucket versions, still open with their original password.
 
-A rekey changes the vault salt. On another device, **Adopt bucket copy**
-checks the downloaded vault and preserves the previous local bytes as
-`<name>.keptino.1`. After an offline rekey, uploads stay paused until the
-bucket copy is reconciled.
+A password change gives the vault a new salt. If another device changed
+the password, choose the bucket copy at unlock and enter its password.
+Keptino preserves the previous local file. A bucket that missed a local
+password change can catch up when it still holds the last verified copy.
+An independent edit in that bucket needs a decision before uploading.
 
 Create defaults to **Standard** (256 MiB, three passes). Strong uses 1 GiB
 and three passes. Desktop uses 4 GiB and one pass. Choose a preset or edit
@@ -398,10 +431,11 @@ credential prompt, canceled reads and writes, and migration of legacy setup.
 Install `rustfs`, `openssl` and a `curl` build with `--aws-sigv4` on the host.
 The script starts a temporary RustFS server and reaches its HTTPS endpoint through
 `adb reverse`. It checks native error handling, Keystore/local storage, the Linux
-debug fixture and signed Backblaze reads and writes. The visible editor opens the unmarked 4 MiB
-fixture from local storage and from the temporary bucket. Linux reopens all five
-Android outputs using the public pepper in `droid/tests/fixtures/manifest.json`.
-Logs and outputs are under `build/reports/interop/`.
+debug fixture and signed Backblaze and R2 reads and writes. The two-bucket case
+starts with a Linux vault, enables a second bucket and checks the Android edit
+against both encrypted objects. Linux reopens both copies independently, along
+with the single-bucket and local Android outputs using the public pepper in `droid/tests/fixtures/manifest.json`.
+Use `--storage-only` for the bucket checks. Logs and outputs are under `build/reports/interop/`.
 
 To exercise the 4 GiB Argon2id fixture through both editor paths, add
 `--argon2-4gib`. That run previously passed on the Android 17 (API 37)

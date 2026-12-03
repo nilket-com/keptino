@@ -1,0 +1,296 @@
+package com.keptino.app
+
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+
+/** The native stamp contains the digest of the full ciphertext, salt, revision and modification time. */
+internal data class BucketStamp(val wire: String) {
+    private val fields = wire.split(':')
+    val digest get() = fields[0]
+    val salt get() = fields[1]
+    private val recordedRevision get() = fields[2].toULongOrNull()
+    val revision get() = recordedRevision ?: 0uL
+    fun conflictsAtSameRevision(other: BucketStamp) = salt == other.salt && digest != other.digest &&
+        recordedRevision != null && recordedRevision == other.recordedRevision
+    val modified get() = fields[3]
+    val displayTime get() = runCatching { java.time.Instant.ofEpochSecond(modified.toLong()).toString() }.getOrDefault("unknown time")
+    init { require(fields.size == 4 && digest.length == 64 && salt.length == 64) }
+    companion object {
+        fun of(bytes: ByteArray) = BucketStamp(Core.syncStamp(bytes))
+    }
+}
+
+internal enum class BucketStatus(val label: String) {
+    New("Not yet synced"), Synced("Synced"), Pending("Pending"), Conflict("Conflict")
+}
+
+internal data class BucketRecord(val verified: String, val status: BucketStatus, val detail: String,
+                                 val etag: String? = null, val rekeySalt: String? = null, val predecessor: String? = null,
+                                 val predecessorSalt: String? = null) {
+    fun json() = JSONObject().put("verified", verified).put("status", status.name).put("detail", detail)
+        .put("etag", etag).put("rekeySalt", rekeySalt).put("predecessor", predecessor).put("predecessorSalt", predecessorSalt)
+    companion object {
+        fun from(json: JSONObject) = BucketRecord(json.getString("verified"), BucketStatus.valueOf(json.getString("status")),
+            json.getString("detail"), json.optional("etag"), json.optional("rekeySalt"), json.optional("predecessor"), json.optional("predecessorSalt"))
+        private fun JSONObject.optional(key: String) = if (isNull(key)) null else getString(key)
+    }
+}
+
+internal data class BucketRow(val profile: BucketProfile, val enabled: Boolean, val status: BucketStatus, val detail: String) {
+    val message get() = if (detail.isEmpty()) status.label else "${status.label} · $detail"
+}
+internal data class BucketChoice(val profile: String?, val stamp: BucketStamp)
+internal data class BucketDecision(val fork: Boolean, val choices: List<BucketChoice>, val states: List<String>)
+internal data class BucketObservation(val stamp: BucketStamp?, val reachable: Boolean, val etag: String?) {
+    val wire get() = if (reachable) stamp?.wire ?: "-" else "?"
+}
+
+/** All I/O runs on the caller's IO dispatcher. The shared Rust policy selects candidates and authorizes writes. */
+internal class BucketSync(val name: String, settings: Settings, private val storage: VaultStorage,
+                          private val connect: (BucketProfile) -> VaultRemote = { S3Remote(it) }) {
+    private var settings = settings.copy(pepper = byteArrayOf())
+    private val records = ConcurrentHashMap(storage.bucketRecords(name))
+    private val unwritten = ConcurrentHashMap.newKeySet<String>()
+    fun current() = settings.settingsVersion == VaultStorage.settingsVersion
+    private val enabled get() = settings.enabled(name)
+    val targets get() = settings.profiles.filter { it.name in enabled }
+    val rows get() = settings.profiles.map { p -> BucketRow(p, p.name in enabled, records[p.name]?.status ?: BucketStatus.New, records[p.name]?.detail.orEmpty()) }
+    val observed = ConcurrentHashMap<String, BucketObservation>()
+    private val paused = ConcurrentHashMap.newKeySet<String>().apply {
+        addAll(records.filterValues { it.status == BucketStatus.Conflict }.keys)
+    }
+    fun update(settings: Settings) { this.settings = settings.copy(pepper = byteArrayOf()) }
+
+    private fun verified(profile: BucketProfile) = records[profile.name]?.verified ?:
+        if (name !in settings.selections && profile.name == settings.defaultProfile) "legacy" else "new"
+
+    private fun record(profile: BucketProfile, status: BucketStatus, detail: String, digest: String = verified(profile),
+                       etag: String? = records[profile.name]?.etag, persist: Boolean = true) {
+        val old = records[profile.name]
+        val next = if (status == BucketStatus.Synced) BucketRecord(digest, status, detail, etag)
+            else BucketRecord(digest, status, detail, etag, old?.rekeySalt, old?.predecessor, old?.predecessorSalt)
+        if (!current() || next == old && (!persist || profile.name !in unwritten)) return
+        if (persist) {
+            storage.writeBucketRecord(name, profile.name, next)
+            unwritten.remove(profile.name)
+        } else unwritten.add(profile.name)
+        records[profile.name] = next
+    }
+
+    private fun observe(profile: BucketProfile, remote: RemoteObject, persist: Boolean = true): BucketObservation {
+        val stamp = try { remote.bytes?.let(BucketStamp::of) } catch (_: Exception) {
+            paused.add(profile.name)
+            record(profile, BucketStatus.Conflict, "unreadable vault in bucket", persist = persist)
+            return BucketObservation(null, false, remote.etag)
+        }
+        return BucketObservation(stamp, true, remote.etag)
+    }
+
+    private fun fetch(profile: BucketProfile, persist: Boolean = true): BucketObservation {
+        check(current() && profile.name in enabled) { "Storage setup changed. Reopen the vault." }
+        val found = try {
+            observe(profile, connect(profile).fetch(name), persist)
+        } catch (e: Exception) {
+            val status = if (profile.name in paused) BucketStatus.Conflict else BucketStatus.Pending
+            record(profile, status, e.message ?: "Bucket unavailable", persist = persist)
+            BucketObservation(null, false, null)
+        }
+        observed[profile.name] = found
+        return found
+    }
+
+    suspend fun inspect(local: ByteArray?, floor: ULong, offline: Boolean, active: () -> Boolean): BucketDecision {
+        val localStamp = local?.let { runCatching { BucketStamp.of(it) }.getOrNull() }
+        val profiles = targets
+        val found = coroutineScope {
+            val io = Dispatchers.IO.limitedParallelism(2)
+            profiles.map { profile -> async(io) {
+                check(active()) { "Unlock canceled" }
+                if (offline) BucketObservation(null, false, null) else fetch(profile, persist = false)
+            } }.awaitAll()
+        }
+        val answer = Core.syncDecide(localStamp?.wire, floor.toString(), profiles.map(::verified).toTypedArray(),
+            found.map { it.wire }.toTypedArray(),
+            profiles.firstNotNullOfOrNull { predecessor(it, localStamp, observed[it.name]?.stamp) })
+        require(answer[0] != "rollback") { "Revision $floor was already opened here. To recover an older copy, import it under a fresh name." }
+        val choices = answer[1].split(',').filter(String::isNotEmpty).map { token ->
+            val index = token.toInt()
+            if (index < 0) BucketChoice(null, checkNotNull(localStamp))
+            else BucketChoice(profiles[index].name, checkNotNull(found[index].stamp))
+        }
+        val states = answer.drop(2).mapIndexed { index, state ->
+            val other = found[index].stamp
+            when {
+                localStamp == null || other == null -> state
+                localStamp.salt != other.salt && predecessor(profiles[index], localStamp, other) == null -> "other:"
+                localStamp.conflictsAtSameRevision(other) -> "conflict:"
+                else -> state
+            }
+        }
+        // A never-synced bucket requires an explicit choice even when it is the only surviving copy.
+        val conflicts = profiles.mapIndexedNotNull { index, profile ->
+            val stamp = found[index].stamp ?: return@mapIndexedNotNull null
+            if (states[index].substringBefore(':') in listOf("conflict", "other") && stamp.revision >= floor && stamp != localStamp)
+                BucketChoice(profile.name, stamp) else null
+        }
+        val localSide = if (conflicts.isNotEmpty() && localStamp != null && localStamp.revision >= floor)
+            listOf(BucketChoice(null, localStamp)) else emptyList()
+        val eligible = (choices + localSide + conflicts).filter { it.stamp.revision >= floor }.distinctBy { it.stamp.digest }
+        return BucketDecision(answer[0] == "fork" || conflicts.isNotEmpty() || local != null && localStamp == null && eligible.isNotEmpty(), eligible, states)
+    }
+
+    fun candidate(choice: BucketChoice, local: ByteArray?): ByteArray {
+        check(current()) { "Storage setup changed. Reopen the vault." }
+        val bytes = if (choice.profile == null) local else connect(targets.first { it.name == choice.profile }).fetch(name).bytes
+        check(bytes != null && BucketStamp.of(bytes) == choice.stamp) { "The vault changed while opening. Unlock again." }
+        return bytes
+    }
+
+    fun opened(choice: BucketChoice, states: List<String>, cautious: Boolean, offline: Boolean) {
+        targets.forEachIndexed { index, profile ->
+            val found = observed[profile.name]
+            val state = states[index].substringBefore(':')
+            val accepted = states[index].substringAfter(':').ifEmpty { verified(profile) }
+            when {
+                offline -> if (profile.name !in paused) record(profile, BucketStatus.Pending, "opened locally") else Unit
+                found?.reachable != true -> records[profile.name]?.let {
+                    record(profile, it.status, it.detail)
+                }
+                found.stamp == choice.stamp -> {
+                    paused.remove(profile.name)
+                    record(profile, BucketStatus.Synced, "revision ${choice.stamp.revision}", choice.stamp.digest, found.etag)
+                }
+                state in listOf("conflict", "other") || cautious || profile.name in paused -> {
+                    paused.add(profile.name)
+                    record(profile, BucketStatus.Conflict, if (state == "other") "different vault" else "choose a copy")
+                }
+                state == "behind" -> {
+                    record(profile, BucketStatus.Pending, "behind", accepted, found.etag)
+                }
+            }
+        }
+    }
+
+    fun initializeLegacy(profile: BucketProfile, value: ByteArray?, selected: ByteArray?, trusted: Boolean) {
+        if (trusted && verified(profile) == "legacy") {
+            val stamp = value?.let(BucketStamp::of)
+            if (stamp != null && value.contentEquals(selected)) recordVerified(profile, value)
+            else record(profile, BucketStatus.Pending, "behind", stamp?.digest ?: "-")
+        }
+    }
+
+    private fun predecessor(profile: BucketProfile, local: BucketStamp?, found: BucketStamp?): String? {
+        val saved = records[profile.name] ?: return null
+        return saved.predecessor?.takeIf {
+            local != null && local.salt == saved.rekeySalt && found != null &&
+                found.salt == saved.predecessorSalt && found.digest == it
+        }
+    }
+
+    fun prepareRekey(original: ByteArray, successor: ByteArray) {
+        val oldSalt = BucketStamp.of(original).salt
+        val salt = BucketStamp.of(successor).salt
+        for (profile in settings.profiles) {
+            val previous = records[profile.name] ?: continue
+            val digest = previous.verified.takeIf { it.length == 64 } ?: continue
+            val before = if (previous.rekeySalt == oldSalt && previous.predecessor == digest)
+                previous.predecessorSalt ?: oldSalt else oldSalt
+            val next = previous.copy(rekeySalt = salt, predecessor = digest, predecessorSalt = before)
+            storage.writeBucketRecord(name, profile.name, next)
+            records[profile.name] = next
+        }
+    }
+
+    fun recordVerified(profile: BucketProfile, bytes: ByteArray) {
+        val stamp = BucketStamp.of(bytes)
+        record(profile, BucketStatus.Synced, "revision ${stamp.revision}", stamp.digest)
+    }
+
+    fun enable(profile: BucketProfile, bytes: ByteArray, active: () -> Boolean) {
+        // An explicit first enable can only seed an empty bucket or recognize matching bytes.
+        if (!records.containsKey(profile.name)) record(profile, BucketStatus.New, "", "new", null)
+        publish(profile, bytes, BucketStamp.of(bytes), active)
+    }
+
+    suspend fun publishAll(bytes: ByteArray, pendingOnly: Boolean = false, reachableOnly: Boolean = false,
+                           active: () -> Boolean) = coroutineScope {
+        val stamp = BucketStamp.of(bytes)
+        // Two transfers keep an unresponsive bucket from holding up the other, with a bound on response memory.
+        val io = Dispatchers.IO.limitedParallelism(2)
+        for (profile in targets) {
+            if (!active() || !current()) break
+            if (pendingOnly && records[profile.name]?.status != BucketStatus.Pending) continue
+            if (reachableOnly && observed[profile.name]?.reachable != true) continue
+            launch(io) { publish(profile, bytes, stamp, active) }
+        }
+    }
+
+    private fun publish(profile: BucketProfile, bytes: ByteArray, stamp: BucketStamp, active: () -> Boolean) {
+        if (profile.name !in enabled || !active() || !current()) return
+        try {
+            val remote = connect(profile)
+            val previous = remote.fetch(name)
+            val found = observe(profile, previous)
+            observed[profile.name] = found
+            if (!found.reachable) return
+            val prior = found.stamp
+            if (!active() || !current()) return
+            if (prior == stamp) {
+                paused.remove(profile.name)
+                record(profile, BucketStatus.Synced, "revision ${stamp.revision}", stamp.digest, previous.etag)
+                return
+            }
+            val predecessor = predecessor(profile, stamp, prior)
+            if (profile.name in paused || prior != null && (stamp.conflictsAtSameRevision(prior) ||
+                prior.salt != stamp.salt && prior.digest != predecessor) ||
+                !Core.syncMayWrite(verified(profile), prior?.wire ?: "-", predecessor)) {
+                paused.add(profile.name)
+                record(profile, BucketStatus.Conflict, "remote copy changed")
+                return
+            }
+            if (!active() || !current()) return
+            if (storage.revisionFloor(name) > stamp.revision) {
+                record(profile, BucketStatus.Pending, "another session saved a newer revision")
+                return
+            }
+            if (!active() || !current()) return
+            if (!remote.put(name, bytes, previous)) {
+                paused.add(profile.name)
+                record(profile, BucketStatus.Conflict, "remote copy changed")
+                return
+            }
+            if (!active() || !current()) return
+            val check = remote.fetch(name)
+            if (!bytes.contentEquals(check.bytes)) {
+                paused.add(profile.name)
+                record(profile, BucketStatus.Conflict, "upload could not be verified")
+                return
+            }
+            record(profile, BucketStatus.Synced, "revision ${stamp.revision}", stamp.digest, check.etag)
+        } catch (e: Exception) {
+            val status = if (profile.name in paused) BucketStatus.Conflict else BucketStatus.Pending
+            record(profile, status, e.message ?: "Bucket unavailable")
+        }
+    }
+
+    fun canReplace(profile: BucketProfile, local: BucketStamp): Boolean {
+        val other = observed[profile.name]?.stamp ?: return false
+        return profile.name in enabled && records[profile.name]?.status == BucketStatus.Conflict &&
+            local.salt == other.salt && local.revision != other.revision
+    }
+
+    fun replace(profile: BucketProfile, bytes: ByteArray, expected: String, active: () -> Boolean) {
+        val local = BucketStamp.of(bytes)
+        require(canReplace(profile, local))
+        val current = fetch(profile)
+        check(current.stamp?.digest == expected && active()) { "Bucket changed again. Review the copies." }
+        paused.remove(profile.name)
+        record(profile, BucketStatus.Pending, "confirmed replacement", expected, current.etag)
+        publish(profile, bytes, local, active)
+    }
+}

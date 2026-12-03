@@ -50,7 +50,7 @@ internal fun Readout(value: String, modifier: Modifier = Modifier, color: Color 
 }
 
 @Composable
-internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit, settings: () -> Unit) {
+internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit, settings: () -> Unit, storage: () -> Unit) {
     BackHandler(onBack = lock)
     var menu by remember { mutableStateOf(false) }
     var newKind by remember { mutableStateOf(false) }
@@ -87,7 +87,7 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             Box {
                 ActionIcon(R.drawable.action_more, "Vault actions", !vm.busy) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    listOf("Health" to vm::showHealth, "Change master password" to vm::showPasswordChange, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Settings" to settings).forEach { (name, action) ->
+                    listOf("Health" to vm::showHealth, "Change master password" to vm::showPasswordChange, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Storage" to storage, "Settings" to settings).forEach { (name, action) ->
                         DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; action() })
                     }
                 }

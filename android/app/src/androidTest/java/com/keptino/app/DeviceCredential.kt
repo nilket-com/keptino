@@ -38,7 +38,9 @@ class DeviceCredential private constructor(private val pin: String) {
         }
     }
 
-    fun promptShowing(): Boolean {
+    fun promptShowing(): Boolean = promptWindow() != null
+
+    private fun promptWindow(): String? {
         // Android 17's credential keypad exposes no EditText to UI automation.
         // Match both the focused window and its owner before sending the synthetic PIN.
         val windows = device.executeShellCommand("dumpsys window")
@@ -49,12 +51,13 @@ class DeviceCredential private constructor(private val pin: String) {
             val owner = windows.lineSequence().dropWhile {
                 !it.trimStart().startsWith("Window #") || !it.endsWith("$focused:")
             }.take(4)
-                .firstOrNull { it.contains("mOwnerUid=") } ?: return false
-            return promptPackages.any { owner.contains("package=$it ") }
+                .firstOrNull { it.contains("mOwnerUid=") } ?: return null
+            return focused.takeIf { promptPackages.any { owner.contains("package=$it ") } }
         }
         // Some devices delegate credential confirmation to a Settings activity.
-        val pkg = device.currentPackageName ?: return false
-        return pkg != APP && pkg in promptPackages && device.hasObject(By.pkg(pkg).clazz(EditText::class.java))
+        val pkg = device.currentPackageName ?: return null
+        if (pkg == APP || pkg !in promptPackages || !device.hasObject(By.pkg(pkg).clazz(EditText::class.java))) return null
+        return windows.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("mCurrentFocus=") } ?: pkg
     }
 
     private fun waitFor(what: String, timeoutMs: Long, condition: () -> Boolean) {
@@ -80,8 +83,10 @@ class DeviceCredential private constructor(private val pin: String) {
             device.pressKeyCode(android.view.KeyEvent.KEYCODE_0 + digit.digitToInt())
         }
         check(promptShowing()) { "Credential prompt lost focus" }
+        val prompt = checkNotNull(promptWindow())
         device.pressEnter()
-        awaitDismissed()
+        // A read immediately followed by a write can replace one authenticating window with the next.
+        waitFor("did not close", 30_000) { promptWindow() != prompt }
     }
 
     /**

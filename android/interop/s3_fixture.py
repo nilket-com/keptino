@@ -30,7 +30,7 @@ class Tunnel(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(10)
         request = self.rfile.readline(1024).split()
-        if len(request) != 3 or request[:2] != [b"CONNECT", f"{HOST}:443".encode()]:
+        if len(request) != 3 or request[:2] != [b"CONNECT", f"{self.server.host}:443".encode()]:
             return
         while self.rfile.readline(4096) not in (b"\r\n", b""):
             pass
@@ -49,15 +49,17 @@ class Tunnel(socketserver.StreamRequestHandler):
 
 
 class Fixture:
-    def __init__(self, directory, port):
+    def __init__(self, directory, port, host, region):
         self.directory = Path(directory)
         self.port = port
+        self.host = host
+        self.region = region
 
     def request(self, method, key="", body=None):
-        url = f"https://{HOST}/{BUCKET}" + ("/" + key if key else "")
+        url = f"https://{self.host}/{BUCKET}" + ("/" + key if key else "")
         command = ["curl", "--silent", "--show-error", "--fail", "--noproxy", "",
                    "--proxy", f"http://127.0.0.1:{self.port}", "--cacert", str(self.directory / "ca.pem"),
-                   "--aws-sigv4", f"aws:amz:{REGION}:s3", "--user", f"{ACCESS}:{SECRET}", "-X", method]
+                   "--aws-sigv4", f"aws:amz:{self.region}:s3", "--user", f"{ACCESS}:{SECRET}", "-X", method]
         if body is not None:
             command += ["--data-binary", "@-"]
         return subprocess.run([*command, url], input=body, capture_output=True, check=True).stdout
@@ -68,7 +70,7 @@ class Fixture:
 
 
 @contextmanager
-def fixture(directory):
+def fixture(directory, host=HOST, region=REGION):
     directory = Path(directory)
     tls = directory / "tls"
     tls.mkdir()
@@ -78,16 +80,17 @@ def fixture(directory):
                        stderr=subprocess.DEVNULL)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Keptino test CA",
             "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
-    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={HOST}", "-keyout", "tls/rustfs_key.pem", "-out", "server.csr")
-    (directory / "extensions").write_text(f"subjectAltName=DNS:{HOST}\nextendedKeyUsage=serverAuth\n")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}", "-keyout", "tls/rustfs_key.pem", "-out", "server.csr")
+    (directory / "extensions").write_text(f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "2",
             "-extfile", "extensions", "-out", "tls/rustfs_cert.pem")
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Tunnel) as proxy, (directory / "rustfs.log").open("w") as log:
         proxy.daemon_threads = True
         proxy.storage_port = free_port()
-        client = Fixture(directory, proxy.server_address[1])
+        proxy.host = host
+        client = Fixture(directory, proxy.server_address[1], host, region)
         command = ["rustfs", "--address", f"127.0.0.1:{proxy.storage_port}", "--console-address",
-                   f"127.0.0.1:{free_port()}", "--region", REGION, "--tls-path", str(tls), str(directory / "volume")]
+                   f"127.0.0.1:{free_port()}", "--region", region, "--tls-path", str(tls), str(directory / "volume")]
         with subprocess.Popen(command, stdout=log, stderr=log, env=dict(os.environ,
                               RUSTFS_ACCESS_KEY=ACCESS, RUSTFS_SECRET_KEY=SECRET)) as proc:
             worker = threading.Thread(target=proxy.serve_forever, daemon=True)

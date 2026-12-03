@@ -410,7 +410,8 @@ class VaultUiTest {
         val name = args.getString("dbName") ?: "interop"
         val storage = VaultStorage(context)
         val mock = args.getString("s3ProxyPort")
-        val savedText = if (mock == null) "Saved locally" else "Saved locally and to Backblaze"
+        val twoBuckets = args.containsKey("r2ProxyPort")
+        val savedText = if (twoBuckets) "Saved locally · 2 of 2 buckets synced" else if (mock == null) "Saved locally" else "Saved locally and to Backblaze"
         // An installation upgraded from the previous release: the first unlock migrates its setup.
         LegacySettings.clear(context)
         LegacySettings.write(context, if (mock == null) Settings(pepper) else S3Fixture.settings(pepper)); pepper.fill(0)
@@ -434,6 +435,26 @@ class VaultUiTest {
             unlock()
             assertFalse("The first unlock must migrate the legacy setup", LegacySettings.stillLegacy(context))
             if (mock != null) compose.onNodeWithText("Opened remote database").assertExists()
+            fun openStorage() {
+                compose.onNodeWithContentDescription("Vault actions").performClick()
+                compose.onNodeWithText("Storage").performClick()
+            }
+            fun toggle(profile: String, on: Boolean) {
+                val control = compose.onNodeWithContentDescription("Sync $profile")
+                if (on) control.assertIsOff() else control.assertIsOn()
+                control.performScrollTo().performClick()
+                credential.enterPin()
+                credential.enterPin()
+                val action = if (on) "enabled" else "disabled"
+                compose.waitUntil(30_000) { shown("Sync $action for $profile") }
+                if (on) control.assertIsOn() else control.assertIsOff()
+            }
+            if (twoBuckets) {
+                openStorage()
+                compose.onNodeWithContentDescription("Sync backblaze").assertIsOn()
+                toggle("R2 backup", true)
+                compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
+            }
             compose.onNodeWithText("Find by name or tag").performTextReplacement(args.getString("entry") ?: "example")
             androidx.test.espresso.Espresso.closeSoftKeyboard()
             val entry = args.getString("entry") ?: "example"
@@ -495,6 +516,18 @@ class VaultUiTest {
             }
             // The migrated setup unlocks again with one prompt and the same pepper and sync settings.
             unlock()
+            if (twoBuckets) {
+                openStorage()
+                toggle("R2 backup", false)
+                toggle("backblaze", false)
+                compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
+                compose.onNodeWithContentDescription("Lock").performClick()
+                unlock()
+                openStorage()
+                compose.onNodeWithContentDescription("Sync R2 backup").assertIsOff()
+                compose.onNodeWithContentDescription("Sync backblaze").assertIsOff()
+                compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
+            }
             // Both calls run on the main thread before the save can publish its result.
             lateinit var vm: VaultViewModel
             scenario.onActivity { activity ->

@@ -10,7 +10,6 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.AtomicFile
-import android.util.Base64
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -36,83 +35,15 @@ const val MAX_VAULT_BODY_BYTES = MAX_VAULT_BYTES / 3 * 4 + 64 * 1024
 /** Bound the S3 error response separately from the vault body. */
 const val MAX_METADATA_BYTES = 64 * 1024
 
-data class Settings(val pepper: ByteArray, val keyId: String = "", val appKey: String = "",
-                    val provider: String = "local", val account: String = "", val bucket: String = "",
-                    val region: String = "") {
-    override fun toString() = "Keptino settings ($provider)"
-
-    internal fun encode(): ByteArray {
-        // Leave legacy credential fields empty so older readers cannot transmit a signing key.
-        val json = JSONObject().put("pepper", Base64.encodeToString(pepper, Base64.NO_WRAP))
-            .put("keyId", "").put("appKey", "").put("authUrl", "")
-            .put("provider", if (provider == "local") "b2" else provider)
-        when (provider) {
-            "r2" -> json.put("r2Access", keyId).put("r2Secret", appKey).put("account", account).put("bucket", bucket)
-            "backblaze" -> json.put("b2Access", keyId).put("b2Secret", appKey).put("region", region).put("bucket", bucket)
-        }
-        return json.toString().toByteArray()
-    }
-
-    companion object {
-        internal const val LEGACY_MESSAGE = "Backblaze setup has changed. Use Change setup to enter the bucket, S3 region, and new application key. Leave the pepper fields empty to keep the saved pepper."
-        private val regionPattern = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-        internal fun backblazeRegion(input: String): String {
-            val value = input.trim().lowercase().removeSuffix("/")
-            val endpoint = Regex("(?:https://)?s3\\.([a-z0-9-]+)\\.backblazeb2\\.com").matchEntire(value)
-            val region = endpoint?.groupValues?.get(1) ?: value
-            require(regionPattern.matches(region)) { "Enter the Backblaze S3 region or endpoint from the bucket page" }
-            return region
-        }
-
-        internal fun parse(plain: ByteArray): Settings {
-            val json = JSONObject(String(plain, Charsets.UTF_8))
-            val pepper = Base64.decode(json.getString("pepper"), Base64.DEFAULT)
-            try {
-                return when (val provider = json.optString("provider", "b2")) {
-                    "r2" -> Settings(pepper, json.getString("r2Access"), json.getString("r2Secret"), provider,
-                        account = json.getString("account"), bucket = json.getString("bucket"))
-                    "backblaze" -> Settings(pepper, json.getString("b2Access"), json.getString("b2Secret"), provider,
-                        bucket = json.getString("bucket"), region = json.getString("region"))
-                    "b2" -> if (json.getString("keyId").isEmpty() && json.getString("appKey").isEmpty()) Settings(pepper)
-                            else Settings(pepper, provider = "legacy-b2")
-                    "legacy-b2" -> Settings(pepper, provider = provider)
-                    else -> error("Unknown sync provider")
-                }
-            } catch (e: Exception) { pepper.fill(0); throw e }
-        }
-    }
-
-    init {
-        when (provider) {
-            "r2" -> {
-                require(account.matches(Regex("[0-9a-fA-F]{32}"))) { "Enter the 32-character R2 account ID" }
-                require(bucket.matches(Regex("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"))) { "Invalid R2 bucket name" }
-                require(keyId.isNotBlank() && appKey.isNotBlank()) { "Enter both R2 access keys" }
-            }
-            "backblaze" -> {
-                require(regionPattern.matches(region)) { "Invalid Backblaze S3 region" }
-                require(bucket.matches(Regex("[a-z0-9][a-z0-9.-]{4,61}[a-z0-9]")) && ".." !in bucket) { "Invalid Backblaze bucket name" }
-                require(keyId.isNotBlank() && appKey.isNotBlank()) { "Enter both Backblaze access keys" }
-            }
-            "local", "legacy-b2" -> require(keyId.isEmpty() && appKey.isEmpty())
-            else -> error("Unknown sync provider")
-        }
-    }
-
-    internal fun remote(): S3Remote? = when (provider) {
-        "legacy-b2" -> error(LEGACY_MESSAGE)
-        "local" -> null
-        else -> S3Remote(copy(pepper = byteArrayOf()))
-    }
-}
-
 internal fun validVaultName(name: String) = name.isNotEmpty() && '/' !in name && '\u0000' !in name
 
 class VaultStorage(private val context: Context) {
-    private companion object {
-        val settingsLock = Mutex()
-        val migrationLock = Any()
-        val revisionLock = Any()
+    internal companion object {
+        @Volatile var settingsVersion = 0L
+            private set
+        private val settingsLock = Mutex()
+        private val migrationLock = Any()
+        private val revisionLock = Any()
     }
 
     private val legacy = AtomicFile(File(context.filesDir, "settings.enc"))
@@ -207,6 +138,7 @@ class VaultStorage(private val context: Context) {
             val encrypted = try { authorized.doFinal(plain) } finally { plain.fill(0) }
             val header = ByteBuffer.allocate(16).putLong(id.mostSignificantBits).putLong(id.leastSignificantBits).array()
             val blob = header + authorized.iv + encrypted
+            settingsVersion++
             writeAtomic(secure, blob)
             committed = true
             // Some AtomicFile implementations log a failed rename instead of throwing.
@@ -230,23 +162,50 @@ class VaultStorage(private val context: Context) {
         replaceSettings(authenticate) { settings.encode() }
     }
 
-    suspend fun settings(authenticate: suspend (Cipher) -> Cipher): Settings = settingsLock.withLock {
+    internal suspend fun configureSettings(allowKeyRecovery: Boolean, authenticate: suspend (Cipher) -> Cipher,
+                                           incoming: (Settings?) -> Settings) = settingsLock.withLock {
+        val old = if (configured()) try { readSettings(authenticate) } catch (e: Exception) {
+            val invalidKey = generateSequence<Throwable>(e) { it.cause }.any {
+                it is KeyPermanentlyInvalidatedException || it is java.security.UnrecoverableKeyException
+            } || e.message?.startsWith("Settings key unavailable.") == true
+            if (!allowKeyRecovery || !invalidKey) throw e
+            null
+        } else null
+        try {
+            val next = incoming(old)
+            replaceSettings(authenticate) { (old?.changeDefault(next) ?: next).encode() }
+        }
+        finally { old?.pepper?.fill(0) }
+    }
+
+    suspend fun settings(authenticate: suspend (Cipher) -> Cipher): Settings = settingsLock.withLock { readSettings(authenticate) }
+
+    internal suspend fun updateSettings(authenticate: suspend (Cipher) -> Cipher, change: (Settings) -> Settings): Settings = settingsLock.withLock {
+        val old = readSettings(authenticate)
+        try {
+            val next = change(old)
+            replaceSettings(authenticate) { next.encode() }
+            next.copy(pepper = byteArrayOf(), settingsVersion = settingsVersion)
+        } finally { old.pepper.fill(0) }
+    }
+
+    private suspend fun readSettings(authenticate: suspend (Cipher) -> Cipher): Settings {
         if (secure.present()) {
             val bytes = secure.readFully()
             val cipher = authenticate(decryptCipher(alias(bytes), bytes, 16))
             val plain = cipher.doFinal(bytes, 28, bytes.size - 28)
             // Finish retiring the old credential if a prior migration was interrupted after commit.
-            return@withLock try { retireLegacy(); Settings.parse(plain) } finally { plain.fill(0) }
+            return try { retireLegacy(); Settings.parse(plain) } finally { plain.fill(0) }
         }
         val bytes = legacy.readFully()
         require(bytes.size >= 28) { "Invalid legacy settings" }
         var migrated: Settings? = null
-        try {
+        return try {
             replaceSettings(authenticate) {
                 val plain = decryptCipher(legacyAlias, bytes, 0).doFinal(bytes, 12, bytes.size - 12)
                 try { Settings.parse(plain).also { migrated = it }.encode() } finally { plain.fill(0) }
             }
-            checkNotNull(migrated)
+            checkNotNull(migrated).copy(settingsVersion = settingsVersion)
         } catch (e: Exception) {
             migrated?.pepper?.fill(0)
             throw e
@@ -264,16 +223,30 @@ class VaultStorage(private val context: Context) {
         }
         return current
     }
-    // A separate keystore alias per vault also distinguishes first use from a missing record.
-    // The encrypted counter is independent of pepper rotation and does not require another prompt.
-    fun acceptRevision(name: String, revision: ULong, previous: ULong = revision, persist: () -> Unit = {}) = synchronized(revisionLock) {
+    internal fun bucketRecords(name: String): Map<String, BucketRecord> = synchronized(revisionLock) {
+        val record = AtomicFile(file(name).resolveSibling("$name.buckets"))
+        if (!record.present()) return@synchronized emptyMap()
+        val json = JSONObject(record.openRead().use { it.readBounded(1024 * 1024, "Bucket records") }.decodeToString())
+        json.keys().asSequence().associateWith { BucketRecord.from(json.getJSONObject(it)) }
+    }
+
+    internal fun writeBucketRecord(name: String, profile: String, value: BucketRecord) = synchronized(revisionLock) {
+        val all = bucketRecords(name) + (profile to value)
+        val bytes = JSONObject().apply { all.forEach { (key, state) -> put(key, state.json()) } }.toString().toByteArray()
+        check(bytes.size <= 1024 * 1024) { "Bucket records exceed their size limit." }
+        val file = AtomicFile(file(name).resolveSibling("$name.buckets"))
+        writeAtomic(file, bytes)
+        verify(file, bytes)
+    }
+
+    internal fun revisionFloor(name: String): ULong = synchronized(revisionLock) {
         require(validVaultName(name))
         val record = AtomicFile(File(context.filesDir, "$name.revision"))
         val alias = "keptino-revision-$name"
         val ks = store
         val existingKey = ks.getKey(alias, null) as? SecretKey
         val aad = alias.toByteArray(Charsets.UTF_8)
-        val floor = if (existingKey == null && !record.present()) 0uL else {
+        if (existingKey == null && !record.present()) 0uL else {
             check(existingKey != null && record.present()) {
                 "Vault revision record unavailable. To recover, import a saved copy under a fresh name."
             }
@@ -286,6 +259,16 @@ class VaultStorage(private val context: Context) {
             decrypt.updateAAD(aad)
             ByteBuffer.wrap(decrypt.doFinal(bytes, 12, 24)).long.toULong()
         }
+    }
+
+    // A separate keystore alias per vault also distinguishes first use from a missing record.
+    // The encrypted counter is independent of pepper rotation and does not require another prompt.
+    fun acceptRevision(name: String, revision: ULong, previous: ULong = revision, persist: () -> Unit = {}) = synchronized(revisionLock) {
+        val floor = revisionFloor(name)
+        val alias = "keptino-revision-$name"
+        val existingKey = store.getKey(alias, null) as? SecretKey
+        val record = AtomicFile(File(context.filesDir, "$name.revision"))
+        val aad = alias.toByteArray(Charsets.UTF_8)
         check(revision >= floor) {
             "This copy is revision $revision. This device has seen $floor. To recover it, import under a fresh name and open locally."
         }
@@ -311,7 +294,7 @@ class VaultStorage(private val context: Context) {
     }
     internal fun requireUnusedName(name: String) = synchronized(revisionLock) {
         require(validVaultName(name)) { "Enter a vault name without a slash or NUL." }
-        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.1")
+        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.1", ".buckets")
         // Leave room for AtomicFile's suffix on every file this head writes.
         require((name + ".keptino.rekey.new").toByteArray().size <= 255) { "Vault name is too long." }
         val occupied = endings.any { ending ->

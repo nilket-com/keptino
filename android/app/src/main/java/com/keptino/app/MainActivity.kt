@@ -203,7 +203,12 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStop() {
         super.onStop()
-        if (ready) { vm.maskRevealedFields(); vm.closeInspect(); vm.cancelKeyOperation(background = true) }
+        if (ready) {
+            vm.maskRevealedFields()
+            vm.closeInspect()
+            if (vm.storagePanel && !vm.busy) vm.closeStorage()
+            vm.cancelKeyOperation(background = true)
+        }
     }
     override fun onDestroy() {
         if (ready) {
@@ -342,6 +347,10 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
         }
     }
     Surface(Modifier.fillMaxSize()) {
+        if (vm.storagePanel) {
+            StoragePanel(vm, authenticate)
+            return@Surface
+        }
         if (vm.changingPassword) ChangePasswordDialog(vm, authenticate, securityKey)
         vm.recordedStrength?.let { current ->
             ChangeStrengthDialog(vm, current, authenticate, securityKey)
@@ -375,7 +384,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
             if (vm.inEntry && vm.entryKind in listOf(EntryKind.Login, EntryKind.Note, EntryKind.Checklist)) {
                 EntryClipboard(copyText) { EntryEditor(vm, copy) { confirmDelete = true } }
             } else if (vm.inEntry) EntryEditor(vm, copy) { confirmDelete = true }
-            else VaultList(vm, requestLock, { export.launch("${vm.dbName}.keptino") }, openSettings)
+            else VaultList(vm, requestLock, { export.launch("${vm.dbName}.keptino") }, openSettings, { vm.openStorage(authenticate) })
             return@Surface
         }
         BackHandler(enabled = settings && vm.configured && !confirmUsb) { settings = false }
@@ -450,6 +459,12 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                     creating = false
                     vm.create(name, master, offline, authenticate, securityKey(), strength)
                 }
+                if (!offline) for (choice in vm.bucketChoices) {
+                    OutlinedButton(enabled = !vm.busy, onClick = {
+                        vm.unlock(password.take(), false, authenticate, securityKey(), choice = choice)
+                        masterVisible = false
+                    }) { Text("Open ${choice.profile ?: "local copy"} · revision ${choice.stamp.revision} · ${choice.stamp.displayTime}") }
+                }
                 if (vm.adoptName == vm.dbName && !offline) {
                     var confirm by remember(vm.dbName) { mutableStateOf(false) }
                     OutlinedButton(enabled = !vm.busy, onClick = { confirm = true }) { Text("Adopt bucket copy") }
@@ -469,6 +484,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                         modifier = Modifier.semantics { contentDescription = "Lock when screen turns off" })
                     Text("Lock when screen turns off")
                 }
+                OutlinedButton(enabled = !vm.busy, onClick = { vm.openStorage(authenticate) }) { Text("Storage") }
                 OutlinedButton(enabled = !vm.busy, onClick = vm::changeSetup) { Text("Change setup") }
             }
         }

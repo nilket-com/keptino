@@ -2,6 +2,8 @@
 //! panic, becomes a `java.lang.RuntimeException`; a database is reached
 //! through a handle, so a stale one is an error and not a dangling pointer.
 
+mod bucket_sync;
+
 use crate::{
 	error::{Error, Result},
 	security,
@@ -145,6 +147,9 @@ fn guard<'local, T>(
 			"com/keptino/app/DifferentVault",
 			Error::DifferentVault.to_string(),
 		),
+		Ok(Err(
+			error @ (Error::Decryption | Error::Corrupt(_) | Error::SecurityKeyUnavailable),
+		)) => ("com/keptino/app/UnreadableCopy", error.to_string()),
 		Ok(Err(error)) => ("java/lang/RuntimeException", error.to_string()),
 		Err(_) => ("java/lang/RuntimeException", "Internal error.".to_owned()),
 	};
@@ -1262,8 +1267,9 @@ pub extern "system" fn Java_com_keptino_app_Core_signStorage<'local>(
 	mut env: JNIEnv<'local>,
 	_this: JObject<'local>,
 	put: jboolean,
-	r2: jboolean,
+	provider: JString<'local>,
 	location: JString<'local>,
+	custom_endpoint: JString<'local>,
 	bucket: JString<'local>,
 	name: JString<'local>,
 	id: JString<'local>,
@@ -1273,7 +1279,8 @@ pub extern "system" fn Java_com_keptino_app_Core_signStorage<'local>(
 ) -> jobjectArray {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let location = string(env, &location)?;
-		let (url, region) = if r2 != 0 {
+		let provider = string(env, &provider)?;
+		let (url, region) = if provider.as_str() == "r2" {
 			if location.len() != 32 || !location.bytes().all(|b| b.is_ascii_hexdigit()) {
 				return Err(Error::Invalid("invalid R2 account ID"));
 			}
@@ -1293,12 +1300,29 @@ pub extern "system" fn Java_com_keptino_app_Core_signStorage<'local>(
 					.bytes()
 					.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 			{
-				return Err(Error::Invalid("invalid Backblaze region"));
+				return Err(Error::Invalid("invalid signing region"));
 			}
-			(
-				format!("https://s3.{}.backblazeb2.com", location.as_str()),
-				location.as_str(),
-			)
+			let url = match provider.as_str() {
+				"backblaze" => format!("https://s3.{}.backblazeb2.com", location.as_str()),
+				"aws" => {
+					let domain = if location.starts_with("cn-") {
+						"amazonaws.com.cn"
+					} else {
+						"amazonaws.com"
+					};
+					format!("https://s3.{}.{domain}", location.as_str())
+				}
+				"gcs" => "https://storage.googleapis.com".to_owned(),
+				"s3" => {
+					let url = string(env, &custom_endpoint)?;
+					if !url.starts_with("https://") {
+						return Err(Error::Invalid("S3 requires HTTPS"));
+					}
+					url.to_string()
+				}
+				_ => return Err(Error::Invalid("unknown storage provider")),
+			};
+			(url, location.as_str())
 		};
 		let endpoint = libkeptino::s3::validate_endpoint(&url)
 			.map_err(|_| Error::Invalid("invalid storage endpoint"))?;

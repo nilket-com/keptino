@@ -59,9 +59,9 @@ class VaultIntegrationTest {
             val saved = prompt.run(credential, { enterPin() }) { auth -> storage.settings(auth) }
             assertTrue(saved.remote()?.conditional == true)
             assertArrayEquals(expected.pepper, saved.pepper)
-            assertEquals(expected.appKey, saved.appKey)
+            assertEquals(expected.default?.appKey, saved.default?.appKey)
             val remote = S3Remote(saved) { url ->
-                assertEquals("https://${expected.account}.r2.cloudflarestorage.com/fixture/$name.keptino", url.toString())
+                assertEquals("https://${expected.default?.location}.r2.cloudflarestorage.com/fixture/$name.keptino", url.toString())
                 object : java.net.HttpURLConnection(url) {
                     override fun getResponseCode(): Int {
                         assertTrue(getRequestProperty("Authorization").contains("Credential=fixture-id/"))
@@ -189,17 +189,17 @@ class VaultIntegrationTest {
             try { prompt.run(credential, { cancel() }) { auth -> storage.settings(auth) }; fail("Cancelled prompt released settings") }
             catch (e: Exception) { assertCancelled(e) }
             val read = prompt.run(credential, { enterPinOnce() }) { auth -> storage.settings(auth) }
-            assertArrayEquals(pepper, read.pepper); assertEquals("fake-id", read.keyId); assertEquals("fake-key", read.appKey); assertEquals("us-west-004", read.region)
+            assertArrayEquals(pepper, read.pepper); assertEquals("fake-id", read.default?.keyId); assertEquals("fake-key", read.default?.appKey); assertEquals("us-west-004", read.default?.location)
 
             // A cancelled write changes nothing on disk.
             val before = files.associate { it.name to it.readBytes() }
-            try { prompt.run(credential, { cancel() }) { auth -> storage.writeSettings(written.copy(keyId = "other-id", appKey = "other-key"), auth) }; fail("Cancelled prompt wrote settings") }
+            try { prompt.run(credential, { cancel() }) { auth -> storage.writeSettings(written.withProfile(written.default!!.copy(keyId = "other-id", appKey = "other-key")), auth) }; fail("Cancelled prompt wrote settings") }
             catch (e: Exception) { assertCancelled(e) }
             val after = settingsFiles().associate { it.name to it.readBytes() }
             assertEquals(before.keys, after.keys)
             before.forEach { (name, bytes) -> assertArrayEquals(name, bytes, after[name]) }
             val reread = prompt.run(credential, { enterPinOnce() }) { auth -> storage.settings(auth) }
-            assertEquals("fake-id", reread.keyId)
+            assertEquals("fake-id", reread.default?.keyId)
             read.pepper.fill(0); reread.pepper.fill(0)
         }
         pepper.fill(0)
@@ -223,7 +223,7 @@ class VaultIntegrationTest {
             for (file in settingsFiles()) assertFalse(file.name, file.readBytes().contentEquals(legacyBytes))
             // The migrated setup opens again with one prompt and the same values.
             val again = prompt.run(credential, { enterPinOnce() }) { auth -> storage.settings(auth) }
-            assertArrayEquals(pepper, again.pepper); assertEquals("legacy-b2", again.provider); assertEquals("", again.appKey)
+            assertArrayEquals(pepper, again.pepper); assertEquals("legacy-b2", again.provider); assertNull(again.default)
             migrated.pepper.fill(0); again.pepper.fill(0)
 
             // Cancelling the migration prompt leaves the legacy setup intact and usable.
@@ -264,6 +264,30 @@ class VaultIntegrationTest {
             try { assertTrue(Core.query(reopened, entry)); assertEquals("android-edited-password 🔑", text(reopened, 3)); assertEquals(oldUsername, text(reopened, 2)) }
             finally { Core.close(reopened) }
         } finally { Core.close(h); password.fill(0); pepper.fill(0) }
+    }
+
+    @Test fun twoBucketEdit() = kotlinx.coroutines.runBlocking {
+        org.junit.Assume.assumeTrue("Pass both TLS fixtures", args.containsKey("r2ProxyPort"))
+        val name = args.getString("dbName")!!
+        val settings = S3Fixture.settings(pepper())
+        val home = settings.default!!
+        val backup = settings.profiles.single { it.provider == "r2" }
+        val original = S3Remote(home).fetch(name).bytes!!
+        val storage = VaultStorage(context)
+        val group = BucketSync(name, settings.copy(selections = mapOf(name to setOf(home.name, backup.name))), storage)
+        val handle = Core.open(name, args.getString("password")!!.toByteArray(), settings.pepper, null, original, 4096)
+        try {
+            group.enable(home, original) { true }
+            group.enable(backup, original) { true }
+            assertTrue(Core.query(handle, "bank"))
+            set(handle, 3, "android-edited-password 🔑")
+            Core.commit(handle)
+            val saved = Core.save(handle)
+            storage.acceptRevision(name, Core.revision(handle).toULong()) { storage.write(name, saved) }
+            group.publishAll(saved) { true }
+            assertTrue(group.rows.all { it.status == BucketStatus.Synced })
+            for (profile in group.targets) assertArrayEquals(saved, S3Remote(profile).fetch(name).bytes)
+        } finally { Core.close(handle); settings.pepper.fill(0) }
     }
 
     @Test fun cloudSessionPreservesRemoteChangesAcrossRetries() = runBlocking {

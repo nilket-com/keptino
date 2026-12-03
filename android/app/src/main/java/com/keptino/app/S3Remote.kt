@@ -16,16 +16,18 @@ interface VaultRemote {
     fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean
 }
 
-internal class S3Remote(private val settings: Settings,
+internal class S3Remote(private val profile: BucketProfile,
                   private val connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }) : VaultRemote {
-    val conditional = settings.provider == "r2"
-    override val label = if (conditional) "Cloudflare R2" else "Backblaze"
-    private val service = if (conditional) "R2" else "Backblaze"
+    constructor(settings: Settings, connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }) :
+        this(requireNotNull(settings.default), connect)
+    val conditional = profile.provider != "backblaze"
+    override val label = profile.label
+    private val service = if (profile.provider == "r2") "R2" else label
 
     private fun request(name: String, body: ByteArray? = null): HttpURLConnection {
         require(validVaultName(name)) { "Invalid vault name" }
-        val (url, date, hash, authorization) = Core.signStorage(body != null, conditional, if (conditional) settings.account else settings.region, settings.bucket, name,
-            settings.keyId, settings.appKey, body ?: byteArrayOf(), System.currentTimeMillis() / 1000)
+        val (url, date, hash, authorization) = Core.signStorage(body != null, profile.provider, profile.location, profile.endpoint, profile.bucket, name,
+            profile.keyId, profile.appKey, body ?: byteArrayOf(), System.currentTimeMillis() / 1000)
         return connect(URL(url)).apply {
             connectTimeout = 15000
             readTimeout = 30000
@@ -75,7 +77,7 @@ internal class S3Remote(private val settings: Settings,
     override fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean {
         val etag = previous.etag
         if (conditional && previous.bytes != null) require(etag != null && etag != "\"*\"" && etag.matches(Regex("\"[!#-~]+\""))) {
-            "R2 returned no strong ETag. Reopen before uploading."
+            "$service returned no strong ETag. Reopen before uploading."
         }
         require(bytes.size <= MAX_VAULT_BYTES)
         val body = Base64.encode(bytes, Base64.NO_WRAP)

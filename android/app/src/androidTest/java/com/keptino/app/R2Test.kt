@@ -57,6 +57,25 @@ class R2Test {
         }
     }
 
+    @Test fun awsGoogleAndCustomBucketsUseTheirOwnHostRegionAndConditionalWrites() {
+        val cases = listOf(
+            Triple("aws", "us-east-2", "s3.us-east-2.amazonaws.com"),
+            Triple("aws", "cn-north-1", "s3.cn-north-1.amazonaws.com.cn"),
+            Triple("gcs", "auto", "storage.googleapis.com"),
+            Triple("s3", "test-region", "bucket.example:9443")
+        )
+        for ((kind, region, host) in cases) {
+            val profile = BucketProfile(kind, kind, "fixture", region, "id", "secret", if (kind == "s3") "https://$host" else "")
+            lateinit var request: Reply
+            val client = S3Remote(profile) { Reply(it, 200, "AQ==".toByteArray(), "\"etag\"").also { result -> request = result } }
+            val previous = client.fetch("my vault")
+            assertTrue(client.put("my vault", byteArrayOf(2), previous))
+            assertEquals("https://$host/fixture/my%20vault.keptino", request.url.toString())
+            assertTrue(request.getRequestProperty("Authorization").contains("/$region/s3/aws4_request"))
+            assertEquals("\"etag\"", request.getRequestProperty("If-Match"))
+        }
+    }
+
     @Test fun backblazeUsesRegionalScopeAndUnconditionalPut() {
         val b2 = Settings(ByteArray(32), "fixture-id", "fixture-secret", "backblaze", bucket = "fixture", region = "us-west-004")
         lateinit var last: Reply
@@ -104,7 +123,7 @@ class R2Test {
         assertEquals("", previousReader.getString("keyId"))
         assertEquals("", previousReader.getString("appKey"))
         val restored = Settings.parse(encoded)
-        assertEquals("fixture-secret", restored.appKey)
+        assertEquals("fixture-secret", restored.default?.appKey)
         assertTrue(restored.remote()?.conditional == true)
     }
 
@@ -123,7 +142,7 @@ class R2Test {
             val result = receiver.await()
             assertEquals(token, result.token)
             assertArrayEquals(ByteArray(32) { 3 }, result.settings.pepper)
-            assertEquals(settings.account, result.settings.account)
+            assertEquals(settings.default?.location, result.settings.default?.location)
             assertFalse(pipe.exists())
         } finally { dir.deleteRecursively() }
         Unit

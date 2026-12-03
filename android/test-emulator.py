@@ -31,6 +31,7 @@ parser.add_argument('--device-pin', default='1234', metavar='PIN',
                     help='lock screen PIN to set on the dedicated emulator for the device credential tests (default 1234)')
 parser.add_argument('--no-device-pin', action='store_true',
                     help='do not set a lock screen PIN; tests needing the credential prompt are skipped')
+parser.add_argument('--storage-only', action='store_true', help='run the Storage panel, signed bucket and Linux read-back checks')
 parser.add_argument('--argon2-4gib', action='store_true',
                     help='run the editor tests with the 4 GiB Argon2id fixture (requires a large emulator)')
 args = parser.parse_args()
@@ -169,6 +170,17 @@ with session as serial:
         result = subprocess.run([adb, '-s', serial, 'exec-out', 'run-as', 'com.keptino.app', 'cat', 'files/' + remote], check=True, capture_output=True)
         (report / local).write_bytes(result.stdout)
 
+    def verify_copy(filename, profile, password, edited=True):
+        result = subprocess.run([str(root / 'interop/run.sh'), 'check', str(report / filename), profile, password], cwd=root, capture_output=True, text=True, check=True, timeout=360)
+        (report / (filename + '.linux.log')).write_text(result.stdout + result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('[{')]
+        if not rows: raise RuntimeError('Linux did not report entries for ' + filename)
+        expected = {entry['name']: dict(entry) for entry in manifest['entries']}
+        if edited: expected['bank']['password'] = 'android-edited-password 🔑'
+        actual = {entry['name']: entry for entry in rows[-1]}
+        if actual != expected: raise RuntimeError('Linux read-back mismatch: ' + filename)
+        print('Linux verified ' + filename, flush=True)
+
     for apk in ['app/build/outputs/apk/debug/app-debug.apk', 'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk']:
         call(adb, '-s', serial, 'install', '-r', str(root / apk))
     device_pin = None if args.no_device_pin else args.device_pin
@@ -180,7 +192,33 @@ with session as serial:
               call(adb, '-s', serial, 'reverse', f'tcp:{port}', f'tcp:{port}')
               common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
               instrument('signed-storage', 'com.keptino.app.R2Test', {})
+              instrument('bucket-switches', 'com.keptino.app.BucketSyncTest', {})
+              with tempfile.TemporaryDirectory(prefix='keptino-r2-') as r2dir, fixture(
+                      r2dir, host='a' * 32 + '.r2.cloudflarestorage.com', region='auto') as r2:
+                  call(adb, '-s', serial, 'reverse', f'tcp:{r2.port}', f'tcp:{r2.port}')
+                  try:
+                      name = 'panel-' + Path(directory).name
+                      base = (root / 'droid/tests/fixtures/linux-debug-unmarked.keptino').read_bytes()
+                      bucket.request('PUT', name + '.keptino', base64.b64encode(base))
+                      values = dict(common, dbName=name, uiFixture='linux-debug-unmarked.keptino', **bucket.args(),
+                                    **{key.replace('s3', 'r2'): value for key, value in r2.args().items()})
+                      if device_pin:
+                          instrument('bucket-panel-ui', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', values)
+                      else:
+                          instrument('two-bucket-edit', 'com.keptino.app.VaultIntegrationTest#twoBucketEdit', values)
+                      for destination, service in [('backblaze', bucket), ('r2', r2)]:
+                          saved = base64.b64decode(service.request('GET', name + '.keptino'), validate=True)
+                          (report / ('panel-' + destination + '.keptino')).write_bytes(saved)
+                      if saved == base or saved != (report / 'panel-backblaze.keptino').read_bytes():
+                          raise RuntimeError('The two buckets did not receive identical Android edits')
+                  finally:
+                      subprocess.run([adb, '-s', serial, 'reverse', '--remove', f'tcp:{r2.port}'], check=False)
               instrument('backblaze-create-refusal', 'com.keptino.app.CreateVaultTest#backblazeCreateRefusesBeforeTouchingEitherCopy', {})
+              if args.storage_only:
+                  for destination in ['backblaze', 'r2']:
+                      verify_copy('panel-' + destination + '.keptino', 'debug', manifest['password'])
+                  print('Android storage checks passed.', flush=True)
+                  sys.exit(0)
               if device_pin:
                   instrument('randomized-keypad', 'com.keptino.app.SecretKeypadTest', {})
                   instrument('entry-kinds', 'com.keptino.app.EntryKindsTest', {})
@@ -191,7 +229,7 @@ with session as serial:
               bucket.request('PUT', 'vaultdebug.keptino', base64.b64encode(original))
               instrument('native-debug-and-b2', native_tests, dict(common, fixture='linux-debug.keptino',
                          dbName='vaultdebug', memoryKib=4096, **bucket.args(),
-                         notClass=native_tests + '#signingUpdateKeepsVaultAndSettings'))
+                         notClass=native_tests + '#signingUpdateKeepsVaultAndSettings,' + native_tests + '#twoBucketEdit'))
               collect('android-roundtrip.keptino', 'android-debug-roundtrip.keptino')
               edited = base64.b64decode(bucket.request('GET', 'vaultdebug.keptino'), validate=True)
               if edited == original or edited != (report / 'android-debug-roundtrip.keptino').read_bytes():
@@ -236,18 +274,11 @@ with session as serial:
         if device_pin: clear_device_pin(device_pin)
 print('Android output files: ' + str(report))
 outputs = [('android-debug-roundtrip.keptino', 'debug'), ('android-format-2-roundtrip.keptino', 'debug'), ('android-unmarked-roundtrip.keptino', 'debug')]
+outputs += [('panel-backblaze.keptino', 'debug'), ('panel-r2.keptino', 'debug')]
 if device_pin: outputs += [('android-ui-roundtrip.keptino', ui_profile), ('android-b2-roundtrip.keptino', ui_profile)]
 if device_pin: outputs.append((rotated.name, 'debug'))
 for filename, profile in outputs:
     rotation = device_pin and filename == rotated.name
     password = android_password if rotation else manifest['password']
-    result = subprocess.run([str(root / 'interop/run.sh'), 'check', str(report / filename), profile, password], cwd=root, capture_output=True, text=True, check=True, timeout=360)
-    (report / (filename + '.linux.log')).write_text(result.stdout + result.stderr)
-    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('[{')]
-    if not rows: raise RuntimeError('Linux did not report entries for ' + filename)
-    expected = {entry['name']: dict(entry) for entry in manifest['entries']}
-    if not rotation: expected['bank']['password'] = 'android-edited-password 🔑'
-    actual = {entry['name']: entry for entry in rows[-1]}
-    if actual != expected: raise RuntimeError('Linux read-back mismatch: ' + filename)
-    print('Linux verified ' + filename, flush=True)
+    verify_copy(filename, profile, password, edited=not rotation)
 print('Full Android/Linux compatibility checks passed.')

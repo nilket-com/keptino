@@ -12,6 +12,8 @@ interface SecurityKeyIo {
     fun pin(): ByteArray?
 }
 
+class UnreadableCopy(message: String) : RuntimeException(message)
+
 class DifferentVault(message: String) : RuntimeException(message)
 
 class ChecklistItem(val checked: Boolean, val label: String)
@@ -31,8 +33,11 @@ data class BitcoinInspection(
 
 object Core {
     init { System.loadLibrary("droid") }
-    @JvmStatic external fun signStorage(put: Boolean, r2: Boolean, location: String, bucket: String, name: String,
+    @JvmStatic external fun signStorage(put: Boolean, provider: String, location: String, endpoint: String, bucket: String, name: String,
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>
+    @JvmStatic external fun syncStamp(bytes: ByteArray): String
+    @JvmStatic external fun syncDecide(local: String?, floor: String, verified: Array<String>, found: Array<String>, predecessor: String?): Array<String>
+    @JvmStatic external fun syncMayWrite(verified: String, found: String, predecessor: String?): Boolean
     @JvmStatic external fun preflight(): Array<String>
     @JvmStatic external fun derivePepper(seed: ByteArray, memKib: Int): ByteArray
     @JvmStatic external fun create(dbName: String, password: ByteArray, pepper: ByteArray, mib: Int, passes: Int): Long
