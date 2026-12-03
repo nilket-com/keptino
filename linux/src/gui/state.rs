@@ -7,8 +7,9 @@ use crate::gui::{
 use crate::storage::KdfParams;
 use crate::storage::{
 	PasswordEntry,
-	persistence::{self, OpenedVault},
-	strength,
+	buckets::{self, Status},
+	persistence::{self, CopyChoice, OpenedVault, Pick, Refusal},
+	profiles, strength,
 };
 use iced::{
 	Element, Event, Size, Subscription, Task, application, keyboard,
@@ -34,8 +35,9 @@ struct LockedState {
 	/// The security key's PIN, asked for when the local copy has slots.
 	db_pin: Zeroizing<String>,
 	has_slots: bool,
-	/// The last unlock saw two salts; the adopt action is on screen.
-	offer_adopt: bool,
+	/// Copies only the operator can choose between, offered after an
+	/// unlock found them (ADR 0088).
+	choices: Vec<CopyChoice>,
 	is_processing: bool,
 	status: String,
 	/// The screen creates a new vault instead of unlocking one (ADR 0018).
@@ -55,7 +57,7 @@ impl LockedState {
 			db_password: Zeroizing::new(String::new()),
 			db_pin: Zeroizing::new(String::new()),
 			has_slots: false,
-			offer_adopt: false,
+			choices: Vec::new(),
 			is_processing: false,
 			status: String::new(),
 			creating: false,
@@ -230,6 +232,29 @@ impl Inspect {
 	}
 }
 
+/// The Storage panel (ADR 0088): a row per profile for the open vault.
+pub struct StorageScreen {
+	pub rows: Vec<buckets::Row>,
+	/// Replace was pressed on this profile; the next press confirms it.
+	pub confirm_replace: Option<String>,
+	/// A switch is being checked against its bucket.
+	pub busy: bool,
+	/// The profile a vault without switches of its own syncs with.
+	pub default: String,
+}
+
+impl StorageScreen {
+	fn new(vault: &OpenedVault) -> Self {
+		Self {
+			rows: vault.storage_rows(),
+			confirm_replace: None,
+			busy: false,
+			default: profiles::device_default(&persistence::base_path())
+				.unwrap_or_else(|_| "an unreadable setting".into()),
+		}
+	}
+}
+
 /// The keys screen: the vault's slots and the inputs its ceremonies need.
 pub struct KeysScreen {
 	pub slots: Vec<libkeptino::roaming::KeySlot>,
@@ -391,6 +416,8 @@ struct UnlockedState {
 	health: Option<Box<health::Report>>,
 	/// The keys screen in place of the editor, if any.
 	keys: Option<Box<KeysScreen>>,
+	/// The Storage panel in place of the editor, if any (ADR 0088).
+	storage: Option<Box<StorageScreen>>,
 	/// The names the find text lands on, in navigation order.
 	matches: Vec<String>,
 	/// The entry on screen has edits that are not set.
@@ -452,6 +479,7 @@ impl UnlockedState {
 			confirm_delete: false,
 			health: None,
 			keys: None,
+			storage: None,
 			matches: Vec::new(),
 			draft: false,
 			unsaved: false,
@@ -1344,7 +1372,7 @@ impl UnlockedState {
 }
 
 enum AppState {
-	Locked(LockedState),
+	Locked(Box<LockedState>),
 	Unlocked(Box<UnlockedState>),
 }
 
@@ -1387,7 +1415,7 @@ pub fn run() -> Result {
 const WINDOW_SIZE: Size = Size::new(1000.0, 900.0);
 
 fn new() -> AppState {
-	AppState::Locked(LockedState::fresh())
+	AppState::Locked(Box::new(LockedState::fresh()))
 }
 
 /// Runs a keypad message: `None` when `message` is not the keypad's,
@@ -1548,19 +1576,20 @@ fn key_message(event: Event) -> Message {
 
 fn view(app_state: &AppState) -> Element<'_, Message> {
 	match app_state {
-		AppState::Locked(LockedState {
-			db_name,
-			db_password,
-			db_pin,
-			has_slots,
-			offer_adopt,
-			is_processing,
-			status,
-			creating,
-			db_password_confirm,
-			strength,
-			keypad,
-		}) => {
+		AppState::Locked(locked) => {
+			let LockedState {
+				db_name,
+				db_password,
+				db_pin,
+				has_slots,
+				choices,
+				is_processing,
+				status,
+				creating,
+				db_password_confirm,
+				strength,
+				keypad,
+			} = &**locked;
 			let screen = if *creating {
 				components::create_screen(
 					db_name,
@@ -1577,7 +1606,7 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 					db_pin,
 					components::UnlockExtras {
 						has_slots: *has_slots,
-						offer_adopt: *offer_adopt,
+						choices,
 					},
 					is_processing,
 					status,
@@ -1586,11 +1615,16 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 			components::with_keypad(screen, keypad.as_deref())
 		}
 		AppState::Unlocked(state) => {
-			let screen = match (&state.health, &state.keys, &state.inspect) {
-				(Some(report), _, _) => components::health_screen(report, &state.status),
-				(None, Some(keys), _) => components::keys_screen(keys, &state.status),
-				(None, None, Some(inspect)) => components::inspect_screen(inspect, &state.status),
-				(None, None, None) => components::editor_screen(state.editor_view()),
+			let screen = match (&state.health, &state.keys, &state.inspect, &state.storage) {
+				(Some(report), _, _, _) => components::health_screen(report, &state.status),
+				(None, Some(keys), _, _) => components::keys_screen(keys, &state.status),
+				(None, None, Some(inspect), _) => {
+					components::inspect_screen(inspect, &state.status)
+				}
+				(None, None, None, Some(storage)) => {
+					components::storage_screen(storage, &state.status)
+				}
+				(None, None, None, None) => components::editor_screen(state.editor_view()),
 			};
 			components::with_keypad(screen, state.keypad.as_deref())
 		}
@@ -1598,38 +1632,44 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 }
 
 fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
-	let AppState::Locked(LockedState {
+	let AppState::Locked(locked) = app_state else {
+		unreachable!("update_locked called with non-Locked state")
+	};
+	let LockedState {
 		db_name,
 		db_password,
 		db_pin,
 		has_slots,
-		offer_adopt,
+		choices,
 		is_processing,
 		status,
 		creating,
 		db_password_confirm,
 		strength,
 		..
-	}) = app_state
-	else {
-		unreachable!("update_locked called with non-Locked state")
-	};
+	} = &mut **locked;
 	if strength.update(&message) {
 		return Task::none();
 	}
 	match message {
-		Message::AttemptUnlock | Message::AdoptRemote => {
+		Message::AttemptUnlock | Message::OpenCopy(_) => {
 			if *is_processing || *creating {
 				return Task::none();
 			}
+			let pick = match message {
+				Message::OpenCopy(index) => match choices.get(index) {
+					Some(choice) => Some(choice.pick.clone()),
+					None => return Task::none(),
+				},
+				_ => None,
+			};
 			*is_processing = true;
 			*status = if *has_slots {
 				"Touch your security key when it blinks.".to_string()
 			} else {
 				String::new()
 			};
-			let adopt = matches!(message, Message::AdoptRemote);
-			*offer_adopt = false;
+			choices.clear();
 			let db_name_clone = db_name.clone();
 			let input = persistence::UnlockInput {
 				password: std::mem::replace(db_password, Zeroizing::new(String::new())),
@@ -1638,10 +1678,9 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 			};
 			return Task::perform(
 				async move {
-					if adopt {
-						persistence::adopt_remote(&db_name_clone, input).await
-					} else {
-						persistence::load(&db_name_clone, input).await
+					match pick {
+						Some(pick) => persistence::open_copy(&db_name_clone, input, pick).await,
+						None => persistence::load(&db_name_clone, input).await,
 					}
 				},
 				Message::UnlockResult,
@@ -1652,7 +1691,7 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 				return Task::none();
 			}
 			*creating = !*creating;
-			*offer_adopt = false;
+			choices.clear();
 			*db_password = Zeroizing::new(String::new());
 			*db_password_confirm = Zeroizing::new(String::new());
 			*status = if *creating {
@@ -1691,17 +1730,29 @@ fn update_locked(message: Message, app_state: &mut AppState) -> Task<Message> {
 			let password = std::mem::replace(db_password, Zeroizing::new(String::new()));
 			let db_name_clone = db_name.clone();
 			return Task::perform(
-				async move { persistence::create(&db_name_clone, password, cost).await },
+				async move {
+					persistence::create(&db_name_clone, password, cost)
+						.await
+						.map_err(Refusal::Message)
+				},
 				Message::UnlockResult,
 			);
 		}
 		Message::DbPasswordConfirmChanged(new_password) => {
 			*db_password_confirm = new_password;
 		}
-		Message::UnlockResult(Err(err)) => {
+		Message::UnlockResult(Err(refusal)) => {
 			*is_processing = false;
-			*offer_adopt = err == persistence::DIFFERENT_VAULT_HELP;
-			*status = err;
+			match refusal {
+				Refusal::Message(message) => {
+					choices.clear();
+					*status = message;
+				}
+				Refusal::Choose { reason, copies } => {
+					*choices = copies;
+					*status = reason;
+				}
+			}
 		}
 		Message::UnlockResult(Ok(vault)) => {
 			*app_state = AppState::Unlocked(Box::new(UnlockedState::new(vault)));
@@ -1866,6 +1917,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		confirm_delete: _,
 		health,
 		keys,
+		storage,
 		draft,
 		unsaved,
 		set_names,
@@ -1955,6 +2007,113 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		Message::HideHealth => {
 			*health = None;
 			*status = String::new();
+		}
+		Message::ShowStorage => {
+			*storage = Some(Box::new(StorageScreen::new(vault)));
+			*status = String::new();
+		}
+		Message::HideStorage => {
+			*storage = None;
+			*status = String::new();
+		}
+		Message::StorageSwitch(profile, on) => {
+			let Some(screen) = storage.as_mut() else {
+				return Task::none();
+			};
+			if screen.busy {
+				return Task::none();
+			}
+			screen.busy = true;
+			screen.confirm_replace = None;
+			*status = if on {
+				format!("Checking {profile}...")
+			} else {
+				String::new()
+			};
+			let switching = vault.switch(profile.clone(), on);
+			return Task::perform(
+				async move {
+					switching.await.map(|()| {
+						if on {
+							format!("{profile} switched on.")
+						} else {
+							format!("{profile} switched off. Its copy stays in the bucket.")
+						}
+					})
+				},
+				Message::StorageSwitched,
+			);
+		}
+		Message::StorageSwitched(result) => {
+			if let Some(screen) = storage.as_mut() {
+				screen.busy = false;
+				screen.rows = vault.storage_rows();
+			}
+			*status = result.unwrap_or_else(|err| err);
+		}
+		Message::StorageReplace(profile) => {
+			if let Some(screen) = storage.as_mut()
+				&& screen
+					.rows
+					.iter()
+					.any(|row| row.profile == profile && row.replaceable)
+			{
+				*status = format!(
+					"Replace {profile}'s copy with this device's at the next save? Its copy is lost unless another bucket or device holds it."
+				);
+				screen.confirm_replace = Some(profile);
+			}
+		}
+		Message::StorageReplaceCanceled => {
+			if let Some(screen) = storage.as_mut() {
+				screen.confirm_replace = None;
+			}
+			*status = String::new();
+		}
+		Message::StorageReplaceConfirmed => {
+			let Some(screen) = storage.as_mut() else {
+				return Task::none();
+			};
+			let Some(profile) = screen.confirm_replace.take() else {
+				return Task::none();
+			};
+			*status = match vault.replace_bucket(&profile) {
+				Ok(()) => format!("{profile} is written over at the next save."),
+				Err(err) => err,
+			};
+			screen.rows = vault.storage_rows();
+		}
+		Message::StorageOpenCopy(profile) => {
+			if *draft || *unsaved {
+				*status = "Save or revert your edits before opening another copy.".into();
+				return Task::none();
+			}
+			let Some(choice) = storage.as_ref().and_then(|screen| {
+				let row = screen.rows.iter().find(|row| row.profile == profile)?;
+				let (Status::Conflict(Some(copy)) | Status::OtherVault(Some(copy))) = &row.status
+				else {
+					return None;
+				};
+				Some(CopyChoice {
+					pick: Pick::Profile(profile.clone(), copy.digest),
+					revision: copy.revision,
+					modified: copy.modified,
+					other_vault: matches!(row.status, Status::OtherVault(_)),
+				})
+			}) else {
+				return Task::none();
+			};
+			let db_name = db.meta("db_name").unwrap_or_default();
+			clipboard::clear_pending();
+			db.zeroize();
+			let mut locked = LockedState::fresh();
+			locked.has_slots = persistence::local_has_slots(&db_name);
+			locked.db_name = db_name;
+			locked.status = format!(
+				"Enter the password for {profile}'s copy, then press Open. It replaces this device's copy, which is kept as a generation."
+			);
+			locked.choices = vec![choice];
+			*app_state = AppState::Locked(Box::new(locked));
 		}
 		Message::ShowKeys => {
 			let screen = KeysScreen::new(db);
@@ -2292,6 +2451,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				// wrote, and stays flagged; a deleted name is already gone.
 				set_names.retain(|name, number| carried.get(name) != Some(number));
 			}
+			if let Some(screen) = storage.as_mut() {
+				screen.rows = vault.storage_rows();
+			}
 			*status = msg;
 		}
 		Message::CloseWindow => {
@@ -2401,7 +2563,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			}
 			clipboard::clear_pending();
 			db.zeroize();
-			*app_state = AppState::Locked(LockedState::fresh());
+			*app_state = AppState::Locked(Box::new(LockedState::fresh()));
 		}
 		_ => {}
 	}
@@ -2588,33 +2750,180 @@ mod tests {
 	}
 
 	#[test]
-	fn the_unlock_screen_asks_for_a_pin_and_offers_to_adopt() {
+	fn the_unlock_screen_asks_for_a_pin_and_offers_the_copies_to_choose() {
 		let mut app = new();
 		let _ = update(&mut app, Message::DbNameChanged("no-such-vault".into()));
 		let AppState::Locked(state) = &app else {
 			panic!()
 		};
-		assert!(!state.has_slots && !state.offer_adopt);
+		assert!(!state.has_slots && state.choices.is_empty());
 		let _ = update(
 			&mut app,
 			Message::DbPinChanged(Zeroizing::new("1234".into())),
 		);
+		let copies = vec![
+			CopyChoice {
+				pick: Pick::Local([1; 32]),
+				revision: Some(7),
+				modified: 1_700_000_000,
+				other_vault: false,
+			},
+			CopyChoice {
+				pick: Pick::Profile("r2".into(), [2; 32]),
+				revision: Some(8),
+				modified: 1_700_000_100,
+				other_vault: true,
+			},
+		];
 		let _ = update(
 			&mut app,
-			Message::UnlockResult(Err(persistence::DIFFERENT_VAULT_HELP.to_string())),
+			Message::UnlockResult(Err(Refusal::Choose {
+				reason: persistence::DIFFERENT_VAULT_HELP.into(),
+				copies: copies.clone(),
+			})),
 		);
 		let AppState::Locked(state) = &app else {
 			panic!()
 		};
-		assert!(state.offer_adopt);
+		assert_eq!(state.choices, copies);
 		assert_eq!(state.status, persistence::DIFFERENT_VAULT_HELP);
 		assert_eq!(state.db_pin.as_str(), "1234");
+		let label = components::copy_label(&copies[1]);
+		assert!(label.starts_with("r2: revision 8, saved "), "{label}");
+		assert!(label.ends_with(", another password"), "{label}");
 		let _ = view(&app);
-		let _ = update(&mut app, Message::UnlockResult(Err("other".into())));
+		// A choice out of range does nothing; a refusal with a message
+		// clears the choices.
+		let _ = update(&mut app, Message::OpenCopy(5));
 		let AppState::Locked(state) = &app else {
 			panic!()
 		};
-		assert!(!state.offer_adopt);
+		assert!(!state.is_processing);
+		let _ = update(
+			&mut app,
+			Message::UnlockResult(Err(Refusal::Message("other".into()))),
+		);
+		let AppState::Locked(state) = &app else {
+			panic!()
+		};
+		assert!(state.choices.is_empty());
+		assert_eq!(state.status, "other");
+	}
+
+	#[test]
+	fn the_storage_panel_switches_replaces_and_opens_another_copy() {
+		use crate::storage::buckets::Other;
+		let dir = std::env::temp_dir().join(format!("keptino-panel-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		for file in ["r2.cred", "aws.cred", "storage-b2-old.cred"] {
+			std::fs::write(dir.join(file), b"x").unwrap();
+		}
+		profiles::write_switches(&dir, "example", &["r2".into(), "aws".into()]).unwrap();
+		let other = Other {
+			revision: Some(9),
+			modified: 1_700_000_000,
+			digest: [9; 32],
+		};
+		let db = crate::storage::test_database();
+		let theirs = db.encode(false, KdfParams::DEBUG).unwrap();
+		let vault = OpenedVault::for_test_storage(
+			db,
+			&dir,
+			vec![
+				("r2", Status::Conflict(Some(other)), Some(theirs)),
+				("aws", Status::OtherVault(Some(other)), None),
+			],
+		);
+		let mut app = new();
+		let _ = update(&mut app, Message::UnlockResult(Ok(vault)));
+		let _ = update(&mut app, Message::ShowStorage);
+		let rows = |app: &AppState| editor(app).storage.as_ref().unwrap().rows.clone();
+		let shown: Vec<(String, bool)> = rows(&app)
+			.into_iter()
+			.map(|row| (row.profile, row.on))
+			.collect();
+		assert_eq!(
+			shown,
+			[
+				("aws".into(), true),
+				("r2".into(), true),
+				("b2-old".into(), false)
+			]
+		);
+		assert_eq!(
+			components::storage_line(&rows(&app)[1].status)
+				.split(", saved")
+				.next(),
+			Some("Holds revision 9")
+		);
+		let _ = view(&app);
+
+		// A switch is checked in the background, one at a time.
+		let _ = update(&mut app, Message::StorageSwitch("b2-old".into(), true));
+		assert!(editor(&app).storage.as_ref().unwrap().busy);
+		assert_eq!(editor(&app).status, "Checking b2-old...");
+		let _ = update(
+			&mut app,
+			Message::StorageSwitched(Err("Could not reach.".into())),
+		);
+		assert!(!editor(&app).storage.as_ref().unwrap().busy);
+		assert_eq!(editor(&app).status, "Could not reach.");
+
+		// Replace asks first; Keep it takes it back.
+		let _ = update(&mut app, Message::StorageReplace("r2".into()));
+		assert_eq!(
+			editor(&app)
+				.storage
+				.as_ref()
+				.unwrap()
+				.confirm_replace
+				.as_deref(),
+			Some("r2")
+		);
+		let _ = view(&app);
+		let _ = update(&mut app, Message::StorageReplaceCanceled);
+		assert!(
+			editor(&app)
+				.storage
+				.as_ref()
+				.unwrap()
+				.confirm_replace
+				.is_none()
+		);
+		let _ = update(&mut app, Message::StorageReplace("r2".into()));
+		let _ = update(&mut app, Message::StorageReplaceConfirmed);
+		assert_eq!(editor(&app).status, "r2 is written over at the next save.");
+		assert_eq!(rows(&app)[1].status, Status::Behind);
+		// Another vault is never offered for replacing.
+		assert!(rows(&app).iter().all(|row| !row.replaceable));
+		let _ = update(&mut app, Message::StorageReplace("aws".into()));
+		assert!(
+			editor(&app)
+				.storage
+				.as_ref()
+				.unwrap()
+				.confirm_replace
+				.is_none()
+		);
+
+		// Opening another copy locks and offers that one copy.
+		let _ = update(&mut app, Message::StorageOpenCopy("aws".into()));
+		let AppState::Locked(state) = &app else {
+			panic!("expected the unlock screen")
+		};
+		assert_eq!(state.db_name, "example");
+		assert_eq!(
+			state.choices,
+			[CopyChoice {
+				pick: Pick::Profile("aws".into(), [9; 32]),
+				revision: Some(9),
+				modified: 1_700_000_000,
+				other_vault: true,
+			}]
+		);
+		let _ = view(&app);
+		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
 	#[test]
@@ -3326,7 +3635,10 @@ mod tests {
 		let _ = update(&mut app, Message::ToggleCreate);
 		assert!(locked(&app).0, "Back waits for the running creation");
 		drop(task);
-		let _ = update(&mut app, Message::UnlockResult(Err("Not created.".into())));
+		let _ = update(
+			&mut app,
+			Message::UnlockResult(Err(Refusal::Message("Not created.".into()))),
+		);
 		let _ = update(&mut app, Message::ToggleCreate);
 		assert!(!locked(&app).0);
 	}

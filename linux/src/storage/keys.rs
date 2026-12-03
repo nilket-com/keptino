@@ -332,6 +332,11 @@ pub struct RekeyMarker {
 	pub predecessor: Option<blake3::Hash>,
 	pub salt: [u8; SALT_SIZE],
 	pub revision: u64,
+	/// The salts the vault had before this change and any earlier one still
+	/// pending. A bucket copy under one of them is this vault from before,
+	/// and may be caught up; under any other salt it is another vault, never
+	/// written over (ADR 0088). A marker from before ADR 0088 has none.
+	pub earlier_salts: Vec<[u8; SALT_SIZE]>,
 }
 
 fn marker_path(db_name: &str) -> PathBuf {
@@ -348,10 +353,17 @@ impl RekeyMarker {
 		};
 		let salt = hex::decode(lines.next()?).ok()?.try_into().ok()?;
 		let revision = lines.next()?.parse().ok()?;
+		let earlier_salts = lines
+			.next()
+			.unwrap_or_default()
+			.split_whitespace()
+			.map(|hex| hex::decode(hex).ok()?.try_into().ok())
+			.collect::<Option<Vec<_>>>()?;
 		Some(Self {
 			predecessor,
 			salt,
 			revision,
+			earlier_salts,
 		})
 	}
 
@@ -360,10 +372,12 @@ impl RekeyMarker {
 			.predecessor
 			.map(|hash| hash.to_hex().to_string())
 			.unwrap_or_else(|| "none".into());
+		let earlier: Vec<String> = self.earlier_salts.iter().map(hex::encode).collect();
 		let text = format!(
-			"{predecessor}\n{}\n{}\n",
+			"{predecessor}\n{}\n{}\n{}\n",
 			hex::encode(self.salt),
-			self.revision
+			self.revision,
+			earlier.join(" ")
 		);
 		let path = marker_path(db_name);
 		let temp = base_path().join(format!(".{db_name}.keptino.rekey"));
@@ -389,16 +403,12 @@ impl RekeyMarker {
 		}
 	}
 
-	/// Whether `remote` is exactly the predecessor this marker names and
-	/// `local` is the successor it committed, so the remote may be withheld
-	/// from the unlock and replaced by the next upload.
-	pub fn covers(
-		&self,
-		local: &libkeptino::format::Envelope,
-		remote_fingerprint: Option<blake3::Hash>,
-	) -> bool {
-		self.predecessor == remote_fingerprint
-			&& local.salt == self.salt
+	/// Whether `local` is the successor this marker committed. Which
+	/// buckets may then be written over is each bucket's own question: one
+	/// holding exactly the predecessor, or what this device last verified
+	/// there, is behind (ADR 0087, ADR 0088).
+	pub fn covers(&self, local: &libkeptino::format::Envelope) -> bool {
+		local.salt == self.salt
 			&& local
 				.revision
 				.is_some_and(|revision| revision >= self.revision)
@@ -410,21 +420,10 @@ impl RekeyMarker {
 pub fn reconcile_marker(
 	db_name: &str,
 	local: Option<&libkeptino::format::Envelope>,
-	remote_fingerprint: Option<blake3::Hash>,
 ) -> Option<RekeyMarker> {
 	let marker = RekeyMarker::read(db_name)?;
 	match local {
-		Some(local) if marker.covers(local, remote_fingerprint) => Some(marker),
-		Some(local) if local.salt == marker.salt => {
-			// The successor is here but the remote moved on: someone else
-			// wrote the bucket since. The ordinary rules decide; the marker
-			// no longer grants an overwrite.
-			warn(
-				"The bucket changed since this device rekeyed; the rekey upload is no longer automatic.",
-			);
-			RekeyMarker::remove(db_name);
-			None
-		}
+		Some(local) if marker.covers(local) => Some(marker),
 		_ => {
 			warn("A rekey marker named a vault that is not here; ignoring it.");
 			RekeyMarker::remove(db_name);
@@ -709,59 +708,70 @@ mod tests {
 	}
 
 	#[test]
-	fn the_marker_round_trips_and_covers_only_its_own_transition() {
+	fn the_marker_round_trips_and_covers_only_its_own_successor() {
 		let db_name = format!("marker-test-{}", std::process::id());
 		let marker = RekeyMarker {
-			predecessor: Some(blake3::hash(b"old remote")),
+			predecessor: Some(blake3::hash(b"old copy")),
 			salt: [7u8; SALT_SIZE],
 			revision: 12,
+			earlier_salts: vec![[6u8; SALT_SIZE], [5u8; SALT_SIZE]],
 		};
 		marker.write(&db_name).unwrap();
 		assert_eq!(RekeyMarker::read(&db_name), Some(marker.clone()));
-		let mut local = test_envelope([7u8; SALT_SIZE], Some(12));
-		assert!(marker.covers(&local, Some(blake3::hash(b"old remote"))));
-		local.revision = Some(13);
-		assert!(
-			marker.covers(&local, Some(blake3::hash(b"old remote"))),
-			"a later save still covers"
+		// A marker from before ADR 0088 has three lines and no earlier salts;
+		// a fourth line that does not read makes the marker unreadable.
+		let path = marker_path(&db_name);
+		let text = fs::read_to_string(&path).unwrap();
+		let three: String = text
+			.lines()
+			.take(3)
+			.map(|line| format!("{line}\n"))
+			.collect();
+		fs::write(&path, &three).unwrap();
+		assert_eq!(
+			RekeyMarker::read(&db_name),
+			Some(RekeyMarker {
+				earlier_salts: Vec::new(),
+				..marker.clone()
+			})
 		);
-		assert!(!marker.covers(&local, Some(blake3::hash(b"changed remote"))));
-		assert!(!marker.covers(&local, None));
+		fs::write(&path, format!("{three}zz\n")).unwrap();
+		assert_eq!(RekeyMarker::read(&db_name), None);
+		marker.write(&db_name).unwrap();
+		let mut local = test_envelope([7u8; SALT_SIZE], Some(12));
+		assert!(marker.covers(&local));
+		local.revision = Some(13);
+		assert!(marker.covers(&local), "a later save still covers");
 		local.salt = [8u8; SALT_SIZE];
-		assert!(!marker.covers(&local, Some(blake3::hash(b"old remote"))));
+		assert!(!marker.covers(&local));
 		// A restored older generation under the successor salt grants nothing.
 		let older = test_envelope([7u8; SALT_SIZE], Some(11));
-		assert!(!marker.covers(&older, Some(blake3::hash(b"old remote"))));
-		// Reconcile drops a marker whose successor is gone.
+		assert!(!marker.covers(&older));
+		// Reconcile keeps a marker while its successor is here, whatever
+		// the buckets hold: each bucket is judged on its own (ADR 0088).
+		assert_eq!(
+			reconcile_marker(&db_name, Some(&test_envelope([7u8; SALT_SIZE], Some(13)))),
+			Some(marker.clone())
+		);
+		// And drops one whose successor is gone.
 		assert!(
-			reconcile_marker(
-				&db_name,
-				Some(&test_envelope([9u8; SALT_SIZE], Some(1))),
-				None
-			)
-			.is_none()
+			reconcile_marker(&db_name, Some(&test_envelope([9u8; SALT_SIZE], Some(1)))).is_none()
 		);
 		assert!(RekeyMarker::read(&db_name).is_none());
-		// And one whose bucket moved on.
 		marker.write(&db_name).unwrap();
-		assert!(
-			reconcile_marker(&db_name, Some(&local), Some(blake3::hash(b"someone else"))).is_none()
-		);
+		assert!(reconcile_marker(&db_name, None).is_none());
 		assert!(RekeyMarker::read(&db_name).is_none());
 		// The empty-bucket predecessor.
 		let first = RekeyMarker {
 			predecessor: None,
 			salt: [1u8; SALT_SIZE],
 			revision: 1,
+			earlier_salts: Vec::new(),
 		};
 		first.write(&db_name).unwrap();
 		assert_eq!(RekeyMarker::read(&db_name), Some(first.clone()));
 		assert_eq!(
-			reconcile_marker(
-				&db_name,
-				Some(&test_envelope([1u8; SALT_SIZE], Some(1))),
-				None
-			),
+			reconcile_marker(&db_name, Some(&test_envelope([1u8; SALT_SIZE], Some(1)))),
 			Some(first)
 		);
 		RekeyMarker::remove(&db_name);

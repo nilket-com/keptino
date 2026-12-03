@@ -1,0 +1,1498 @@
+//! Sync with the switched-on buckets of one vault (ADR 0088): the fetches,
+//! uploads and files around the rules in `libkeptino::sync`.
+
+use super::{
+	keys::RekeyMarker,
+	profiles::{self, Switches},
+	remote::{Fetched, Remote, UploadError},
+};
+use iced::futures::future::join_all;
+use libkeptino::{
+	crypto::SALT_SIZE,
+	format::{Envelope, KdfParams},
+	sync::{self, Bucket, Digest, Found, State, Summary, Verified, Write},
+};
+use std::{
+	collections::BTreeMap,
+	path::{Path, PathBuf},
+	sync::{Arc, Mutex},
+};
+
+/// A bucket's store: a provider's, or one in memory for tests.
+#[derive(Clone)]
+pub(super) enum Store {
+	Remote(Remote),
+	#[cfg(test)]
+	Memory(Arc<memory::Bucket>),
+}
+
+impl Store {
+	pub(super) fn connect(dir: &Path, profile: &str) -> Result<Self, String> {
+		Remote::connect(dir, profile).map(Self::Remote)
+	}
+
+	fn provider(&self) -> &'static str {
+		match self {
+			Self::Remote(remote) => remote.provider().name(),
+			#[cfg(test)]
+			Self::Memory(_) => "memory",
+		}
+	}
+
+	async fn fetch(&self, dir: &Path, db_name: &str) -> Result<Fetched, String> {
+		match self {
+			Self::Remote(remote) => remote.fetch(dir, db_name).await,
+			#[cfg(test)]
+			Self::Memory(bucket) => bucket.fetch(),
+		}
+	}
+
+	async fn upload(
+		&self,
+		dir: &Path,
+		db_name: &str,
+		bytes: &[u8],
+		fetched: &Fetched,
+	) -> Result<(), UploadError> {
+		let precondition = fetched.precondition().map_err(UploadError::Failed)?;
+		match self {
+			Self::Remote(remote) => remote.upload(dir, db_name, bytes, precondition).await,
+			#[cfg(test)]
+			Self::Memory(bucket) => bucket.upload(bytes, precondition),
+		}
+	}
+}
+
+/// How a session reaches a profile's store.
+pub(super) type Connect = Arc<dyn Fn(&Path, &str) -> Result<Store, String> + Send + Sync>;
+
+pub(super) fn remote_connect() -> Connect {
+	Arc::new(Store::connect)
+}
+
+/// What one fetch of a bucket found. An object keeps its bytes, so the
+/// copy that opens is exactly the one the decision was made on.
+#[derive(Clone)]
+pub(super) enum Fetch {
+	Unreachable(String),
+	Absent,
+	/// An object that is not a readable vault.
+	Unreadable,
+	Object {
+		bytes: Arc<Vec<u8>>,
+		summary: Summary,
+	},
+}
+
+impl Fetch {
+	fn of(result: Result<Fetched, String>) -> Self {
+		match result {
+			Err(err) => Self::Unreachable(err),
+			Ok(Fetched { bytes: None, .. }) => Self::Absent,
+			Ok(Fetched {
+				bytes: Some(bytes), ..
+			}) => Self::object(bytes),
+		}
+	}
+
+	fn object(bytes: Vec<u8>) -> Self {
+		match Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT) {
+			Ok(envelope) => Self::Object {
+				summary: Summary::of(&bytes, &envelope),
+				bytes: Arc::new(bytes),
+			},
+			Err(_) => Self::Unreadable,
+		}
+	}
+
+	/// The core's view of it. An unreadable object stays out of the
+	/// decision; the head shows it as a conflict.
+	pub(super) fn found(&self) -> Option<Found> {
+		match self {
+			Self::Unreachable(_) => Some(Found::Unreachable),
+			Self::Absent => Some(Found::Absent),
+			Self::Unreadable => None,
+			Self::Object { summary, .. } => Some(Found::Object(*summary)),
+		}
+	}
+
+	pub(super) fn summary(&self) -> Option<Summary> {
+		match self {
+			Self::Object { summary, .. } => Some(*summary),
+			_ => None,
+		}
+	}
+
+	pub(super) fn bytes(&self) -> Option<Arc<Vec<u8>>> {
+		match self {
+			Self::Object { bytes, .. } => Some(Arc::clone(bytes)),
+			_ => None,
+		}
+	}
+}
+
+/// Where one profile stands for the open vault, as the panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+	Off,
+	/// Holds the copy this session opened or saved, at this revision.
+	Synced(Option<u64>),
+	Behind,
+	Pending(String),
+	/// Holds a copy other than the one last verified there, or something
+	/// that is not a vault.
+	Conflict(Option<Other>),
+	OtherVault(Option<Other>),
+}
+
+/// The copy a bucket holds in place of this session's: its revision, when
+/// it was saved, and its digest, which a choice to open it is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Other {
+	pub revision: Option<u64>,
+	pub modified: u64,
+	pub digest: Digest,
+}
+
+/// Whether `found`, this vault under the same salt in other bytes, is at
+/// `ours`'s recorded revision or later. Then it cannot be behind `ours`: it
+/// is another side, such as one the operator did not choose, and is never
+/// caught up over, whatever was last verified there (ADR 0088). Revisions
+/// are compared only where both are recorded.
+pub(super) fn not_behind(found: &Summary, ours: &Summary) -> bool {
+	found.salt == ours.salt
+		&& found.digest != ours.digest
+		&& matches!((found.revision, ours.revision), (Some(theirs), Some(mine)) if theirs >= mine)
+}
+
+/// A password change this device made and has not uploaded everywhere:
+/// the copy it replaced, and the salts the vault had before it (ADR 0088).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Lineage {
+	pub predecessor: Option<Digest>,
+	pub earlier_salts: Vec<[u8; SALT_SIZE]>,
+}
+
+impl Lineage {
+	pub(super) fn of(marker: Option<&RekeyMarker>) -> Self {
+		marker.map_or_else(Self::default, |marker| Self {
+			predecessor: marker.predecessor.map(|hash| *hash.as_bytes()),
+			earlier_salts: marker.earlier_salts.clone(),
+		})
+	}
+
+	/// Whether `found`, under another salt than `ours`, is another vault:
+	/// anything but this vault from before a pending password change. The
+	/// core lets a bucket's last verified copy count as that, whatever its
+	/// salt; a copy last verified before the operator opened another vault
+	/// here is not, so the head checks the salt before any write.
+	pub(super) fn foreign(&self, found: Option<&Summary>, ours: Option<&Summary>) -> bool {
+		match (found, ours) {
+			(Some(found), Some(ours)) => {
+				found.salt != ours.salt
+					&& self.predecessor != Some(found.digest)
+					&& !self.earlier_salts.contains(&found.salt)
+			}
+			_ => false,
+		}
+	}
+}
+
+impl Status {
+	/// A bucket held back at a save or a switch: `before_upload` does not
+	/// compare salts, so a conflict with a copy under another salt is
+	/// another vault, which is never offered for replacing.
+	fn held(state: State, fetch: &Fetch, ours: Option<&Summary>) -> Self {
+		let foreign = match (fetch.summary(), ours) {
+			(Some(found), Some(ours)) => found.salt != ours.salt,
+			_ => false,
+		};
+		match state {
+			State::Conflict if foreign => Self::of(State::OtherVault, fetch),
+			state => Self::of(state, fetch),
+		}
+	}
+
+	fn of(state: State, fetch: &Fetch) -> Self {
+		let other = fetch.summary().map(|copy| Other {
+			revision: copy.revision,
+			modified: copy.modified,
+			digest: copy.digest,
+		});
+		match state {
+			State::Synced => Self::Synced(other.and_then(|copy| copy.revision)),
+			State::Behind => Self::Behind,
+			State::Pending => Self::Pending(match fetch {
+				Fetch::Unreachable(reason) => reason.clone(),
+				_ => "Not reached yet.".into(),
+			}),
+			State::Conflict => Self::Conflict(other),
+			State::OtherVault => Self::OtherVault(other),
+		}
+	}
+}
+
+/// One profile's row in the Storage panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+	pub profile: String,
+	pub provider: Option<&'static str>,
+	pub on: bool,
+	pub status: Status,
+	/// Whether the panel offers to replace the bucket's copy with this
+	/// device's: see `Session::replaceable`.
+	pub replaceable: bool,
+}
+
+/// Every switched-on bucket of a vault, fetched at once for an unlock.
+pub(super) struct Gathered {
+	pub switches: Switches,
+	pub verified: BTreeMap<String, Verified>,
+	pub buckets: Vec<(String, Result<Store, String>, Fetch)>,
+	/// Why sync is paused for the vault: its switches or its verified lines
+	/// do not read. No bucket is then fetched.
+	pub paused: Option<String>,
+}
+
+impl Gathered {
+	/// The buckets the core decides on, with each one's index in
+	/// `buckets`. An unreadable object is left out.
+	pub(super) fn inputs(&self) -> (Vec<Bucket>, Vec<usize>) {
+		self.buckets
+			.iter()
+			.enumerate()
+			.filter_map(|(index, (name, _, fetch))| {
+				let verified = self.switches.verified(&self.verified, name);
+				Some((
+					Bucket {
+						verified,
+						found: fetch.found()?,
+					},
+					index,
+				))
+			})
+			.unzip()
+	}
+}
+
+pub(super) async fn gather(dir: &Path, db_name: &str, connect: &Connect) -> Gathered {
+	let read = profiles::switches(dir, db_name)
+		.and_then(|switches| Ok((switches, profiles::verified(dir, db_name)?)));
+	let (switches, verified, paused) = match read {
+		Ok((switches, verified)) => (switches, verified, None),
+		Err(err) => (
+			Switches {
+				on: Vec::new(),
+				explicit: true,
+			},
+			BTreeMap::new(),
+			Some(err),
+		),
+	};
+	let fetches = switches.on.clone().into_iter().map(|name| {
+		let store = connect(dir, &name);
+		async move {
+			let fetch = match &store {
+				Ok(store) => Fetch::of(store.fetch(dir, db_name).await),
+				Err(err) => Fetch::Unreachable(err.clone()),
+			};
+			(name, store, fetch)
+		}
+	});
+	Gathered {
+		buckets: join_all(fetches).await,
+		switches,
+		verified,
+		paused,
+	}
+}
+
+/// The sync side of an open vault: the stores reached, where each bucket
+/// stands, and what a save or a switch needs.
+pub(super) struct Session {
+	dir: PathBuf,
+	db_name: String,
+	connect: Connect,
+	stores: BTreeMap<String, Store>,
+	status: BTreeMap<String, Status>,
+	found: BTreeMap<String, Fetch>,
+	/// Why uploads wait for the next unlock, if they do.
+	pub paused: Option<String>,
+	/// The bytes this session opened or last saved, and their summary.
+	pub base: Option<(Arc<Vec<u8>>, Summary)>,
+	/// The copy in each bucket the operator confirmed replacing in this
+	/// session: the one write over a copy not behind this session's.
+	replaced: BTreeMap<String, Digest>,
+}
+
+impl Session {
+	pub(super) fn new(
+		dir: PathBuf,
+		db_name: &str,
+		connect: Connect,
+		gathered: Gathered,
+		states: &BTreeMap<String, State>,
+	) -> Self {
+		let mut session = Self {
+			dir,
+			db_name: db_name.to_owned(),
+			connect,
+			stores: BTreeMap::new(),
+			status: BTreeMap::new(),
+			found: BTreeMap::new(),
+			paused: gathered.paused,
+			base: None,
+			replaced: BTreeMap::new(),
+		};
+		for (name, store, fetch) in gathered.buckets {
+			let status = match (&fetch, states.get(&name)) {
+				(Fetch::Unreadable, _) => Status::Conflict(None),
+				(_, Some(state)) => Status::of(*state, &fetch),
+				(_, None) => Status::Pending("Not reached yet.".into()),
+			};
+			session.status.insert(name.clone(), status);
+			if let Ok(store) = store {
+				session.stores.insert(name.clone(), store);
+			}
+			session.found.insert(name, fetch);
+		}
+		session
+	}
+
+	/// The session of a vault just created in the device default's bucket.
+	pub(super) fn created(
+		dir: PathBuf,
+		db_name: &str,
+		connect: Connect,
+		profile: &str,
+		store: Store,
+		bytes: Arc<Vec<u8>>,
+	) -> Self {
+		let mut session = Self {
+			dir,
+			db_name: db_name.to_owned(),
+			connect,
+			stores: BTreeMap::new(),
+			status: BTreeMap::new(),
+			found: BTreeMap::new(),
+			paused: None,
+			base: None,
+			replaced: BTreeMap::new(),
+		};
+		session.set_base(Arc::clone(&bytes));
+		let revision = session
+			.base
+			.as_ref()
+			.and_then(|(_, summary)| summary.revision);
+		session.stores.insert(profile.to_owned(), store);
+		session
+			.status
+			.insert(profile.to_owned(), Status::Synced(revision));
+		session
+			.found
+			.insert(profile.to_owned(), Fetch::object((*bytes).clone()));
+		session
+	}
+
+	/// A session over memory buckets, for tests of saves and switches.
+	#[cfg(test)]
+	pub(super) fn for_dir(dir: &Path, db_name: &str, connect: Connect) -> Self {
+		Self {
+			dir: dir.to_owned(),
+			db_name: db_name.to_owned(),
+			connect,
+			stores: BTreeMap::new(),
+			status: BTreeMap::new(),
+			found: BTreeMap::new(),
+			paused: None,
+			base: None,
+			replaced: BTreeMap::new(),
+		}
+	}
+
+	/// Sets where a profile stands and, for a conflict, what its bucket
+	/// was found holding: for tests of the panel.
+	#[cfg(test)]
+	pub(super) fn set_status(&mut self, profile: &str, status: Status, found: Option<Vec<u8>>) {
+		self.status.insert(profile.to_owned(), status);
+		if let Some(bytes) = found {
+			self.found.insert(profile.to_owned(), Fetch::object(bytes));
+		}
+	}
+
+	/// A session that syncs with nothing, for tests of the editor.
+	#[cfg(test)]
+	pub(super) fn detached() -> Self {
+		Self {
+			dir: PathBuf::from("/nonexistent"),
+			db_name: String::new(),
+			connect: Arc::new(|_: &Path, _: &str| Err("Test session".to_owned())),
+			stores: BTreeMap::new(),
+			status: BTreeMap::new(),
+			found: BTreeMap::new(),
+			paused: Some("Test session".into()),
+			base: None,
+			replaced: BTreeMap::new(),
+		}
+	}
+
+	/// The panel's rows: every profile on this device, and any switched on
+	/// without a credential.
+	pub(super) fn rows(&self) -> Vec<Row> {
+		let switches = profiles::switches(&self.dir, &self.db_name);
+		let on = switches.as_ref().map(|s| s.on.clone()).unwrap_or_default();
+		let mut names = profiles::list(&self.dir);
+		for name in &on {
+			if !names.contains(name) {
+				names.push(name.clone());
+			}
+		}
+		names
+			.into_iter()
+			.map(|profile| {
+				let on = on.contains(&profile);
+				let status = if !on {
+					Status::Off
+				} else if let Err(err) = &switches {
+					Status::Pending(err.clone())
+				} else {
+					self.status
+						.get(&profile)
+						.cloned()
+						.unwrap_or_else(|| Status::Pending("Not reached yet.".into()))
+				};
+				Row {
+					provider: self.stores.get(&profile).map(Store::provider),
+					replaceable: on && self.replaceable(&profile),
+					profile,
+					on,
+					status,
+				}
+			})
+			.collect()
+	}
+
+	/// Whether a bucket's copy may be replaced with this session's: only a
+	/// conflicting copy of this vault, under the same salt, at another
+	/// revision. The same revision with other bytes is two saves from one
+	/// base, and another salt is another vault; both are resolved by
+	/// opening a copy, never by writing over it (ADR 0088).
+	pub(super) fn replaceable(&self, profile: &str) -> bool {
+		let found = self.found.get(profile).and_then(Fetch::summary);
+		match (self.status.get(profile), found, &self.base) {
+			(Some(Status::Conflict(Some(_))), Some(found), Some((_, base))) => {
+				found.salt == base.salt && found.revision != base.revision
+			}
+			_ => false,
+		}
+	}
+
+	/// The copy a bucket holds in place of this session's, for Replace.
+	pub(super) fn found_digest(&self, profile: &str) -> Option<Digest> {
+		self.found.get(profile)?.summary().map(|copy| copy.digest)
+	}
+
+	/// The copy this session now holds, after a save that stayed local.
+	pub(super) fn set_base(&mut self, bytes: Arc<Vec<u8>>) {
+		if let Ok(envelope) = Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT) {
+			let summary = Summary::of(&bytes, &envelope);
+			self.base = Some((bytes, summary));
+		}
+	}
+}
+
+/// What one bucket's part of a save came to.
+enum Outcome {
+	Written,
+	Held(Status),
+	/// Holds another side of this vault, not behind this save: held, and
+	/// its line cleared so no later save takes it for behind.
+	Diverged(Status),
+	/// Switched off before its request went out.
+	Skipped,
+}
+
+/// What a save did across the buckets, for the status line.
+pub(super) struct Report {
+	pub synced: Vec<String>,
+	pub problems: Vec<(String, Status)>,
+	/// No bucket holds a copy from before the save that this device
+	/// verified there, so a pending rekey is finished.
+	pub settled: bool,
+}
+
+impl Report {
+	pub(super) fn message(&self, paused: Option<&str>) -> String {
+		if let Some(reason) = paused {
+			return format!("Saved locally only. {reason}");
+		}
+		let mut parts = Vec::new();
+		if self.synced.is_empty() && self.problems.is_empty() {
+			return "Saved on this device. No bucket is switched on.".into();
+		}
+		if !self.synced.is_empty() {
+			parts.push(format!("Synced to {}", list(&self.synced)));
+		}
+		for (name, status) in &self.problems {
+			parts.push(match status {
+				Status::Pending(reason) => format!("{name} pending: {reason}"),
+				Status::OtherVault(_) => format!("{name} holds another vault"),
+				_ => format!("{name} holds a copy not synced here"),
+			});
+		}
+		format!("Saved. {}.", parts.join("; "))
+	}
+}
+
+fn list(names: &[String]) -> String {
+	match names {
+		[] => String::new(),
+		[one] => one.clone(),
+		[rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+	}
+}
+
+/// Uploads a save to every switched-on bucket at once (ADR 0088). Each
+/// bucket goes only over what was last verified there, or over the
+/// predecessor of a pending rekey; the rest are held and reported.
+pub(super) async fn save(
+	session: &Arc<Mutex<Session>>,
+	bytes: Arc<Vec<u8>>,
+	lineage: &Lineage,
+) -> Report {
+	let written = sync::digest(&bytes);
+	let summary = Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT)
+		.ok()
+		.map(|envelope| Summary::of(&bytes, &envelope));
+	let (dir, db_name, connect, mut stores, replaced) = {
+		let session = session.lock().unwrap_or_else(|e| e.into_inner());
+		(
+			session.dir.clone(),
+			session.db_name.clone(),
+			Arc::clone(&session.connect),
+			session.stores.clone(),
+			session.replaced.clone(),
+		)
+	};
+	let switches = match profiles::switches(&dir, &db_name) {
+		Ok(switches) => switches,
+		Err(err) => {
+			session.lock().unwrap_or_else(|e| e.into_inner()).paused = Some(err.clone());
+			return Report {
+				synced: Vec::new(),
+				problems: vec![("sync".into(), Status::Pending(err))],
+				settled: false,
+			};
+		}
+	};
+	let verified = match profiles::verified(&dir, &db_name) {
+		Ok(verified) => verified,
+		Err(err) => {
+			session.lock().unwrap_or_else(|e| e.into_inner()).paused = Some(err.clone());
+			return Report {
+				synced: Vec::new(),
+				problems: vec![("sync".into(), Status::Pending(err))],
+				settled: false,
+			};
+		}
+	};
+	let mut jobs = Vec::new();
+	let mut problems = Vec::new();
+	for name in &switches.on {
+		if !stores.contains_key(name) {
+			match connect(&dir, name) {
+				Ok(store) => {
+					stores.insert(name.clone(), store);
+				}
+				Err(err) => {
+					problems.push((name.clone(), Status::Pending(err)));
+					continue;
+				}
+			}
+		}
+		let store = stores[name].clone();
+		let seen = switches.verified(&verified, name);
+		let consented = replaced.get(name).copied();
+		let (dir, db_name, bytes) = (&dir, &db_name, &bytes);
+		jobs.push(async move {
+			let (fetch, outcome) = one(
+				dir,
+				db_name,
+				name,
+				&store,
+				bytes,
+				summary.as_ref(),
+				seen,
+				consented,
+				lineage,
+			)
+			.await;
+			(name.clone(), fetch, outcome)
+		});
+	}
+	let outcomes = join_all(jobs).await;
+
+	let mut synced = Vec::new();
+	// Read again: a switch may have changed a line while the save ran. A
+	// file damaged meanwhile is left as it is, and sync pauses.
+	let reread = profiles::verified(&dir, &db_name);
+	let readable = reread.is_ok();
+	let mut lines = reread.as_ref().cloned().unwrap_or(verified);
+	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+	if let Err(err) = reread {
+		session.paused = Some(err.clone());
+		problems.push(("sync".into(), Status::Pending(err)));
+	}
+	session.stores = stores;
+	for (name, fetch, outcome) in outcomes {
+		if let Some(fetch) = fetch {
+			session.found.insert(name.clone(), fetch);
+		}
+		match outcome {
+			Outcome::Written => {
+				lines.insert(name.clone(), Verified::Object(written));
+				session.status.insert(
+					name.clone(),
+					Status::Synced(summary.and_then(|copy| copy.revision)),
+				);
+				synced.push(name);
+			}
+			Outcome::Held(status) => problems.push((name, status)),
+			Outcome::Diverged(status) => {
+				lines.insert(name.clone(), Verified::Never);
+				problems.push((name, status));
+			}
+			Outcome::Skipped => {}
+		}
+	}
+	for (name, status) in &problems {
+		session.status.insert(name.clone(), status.clone());
+	}
+	let recorded = readable
+		&& match profiles::write_verified(&dir, &db_name, &lines) {
+			Ok(()) => true,
+			Err(err) => {
+				let err = format!("Cannot record what the buckets hold: {err}");
+				crate::logger::error(&err);
+				problems.push(("sync".into(), Status::Pending(err)));
+				false
+			}
+		};
+	if let Some(summary) = summary {
+		session.base = Some((Arc::clone(&bytes), summary));
+	}
+	// A pending rekey is finished only when every switched-on bucket took
+	// this save and that is on record, and no bucket, switched off
+	// included, was last verified holding a copy from before: switched on
+	// again, that one is caught up as the rekey's predecessor.
+	let settled = problems.is_empty()
+		&& recorded
+		&& !lines
+			.values()
+			.any(|line| matches!(line, Verified::Object(digest) if *digest != written));
+	Report {
+		synced,
+		problems,
+		settled,
+	}
+}
+
+/// One bucket's part of a save: fetch, ask the core, upload or hold. The
+/// switch is read again before each request.
+#[allow(clippy::too_many_arguments)]
+async fn one(
+	dir: &Path,
+	db_name: &str,
+	name: &str,
+	store: &Store,
+	bytes: &[u8],
+	ours: Option<&Summary>,
+	verified: Verified,
+	replaced: Option<Digest>,
+	lineage: &Lineage,
+) -> (Option<Fetch>, Outcome) {
+	let written = sync::digest(bytes);
+	let still_on =
+		|| profiles::switches(dir, db_name).is_ok_and(|s| s.on.iter().any(|n| n == name));
+	if !still_on() {
+		return (None, Outcome::Skipped);
+	}
+	let fetched = match store.fetch(dir, db_name).await {
+		Ok(fetched) => fetched,
+		Err(err) => return (None, Outcome::Held(Status::Pending(err))),
+	};
+	let fetch = Fetch::of(Ok(fetched.clone()));
+	let Some(found) = fetch.found() else {
+		return (Some(fetch), Outcome::Held(Status::Conflict(None)));
+	};
+	// Already there, from this save or one just like it.
+	if fetch.summary().is_some_and(|copy| copy.digest == written) {
+		return (Some(fetch), Outcome::Written);
+	}
+	if lineage.foreign(fetch.summary().as_ref(), ours) {
+		let status = Status::of(State::OtherVault, &fetch);
+		return (Some(fetch), Outcome::Held(status));
+	}
+	// Another side of this vault at this save's revision or later is never
+	// written over, whatever was last verified there, unless the operator
+	// confirmed replacing exactly that copy in this session.
+	if let (Some(copy), Some(ours)) = (fetch.summary(), ours)
+		&& not_behind(&copy, ours)
+		&& replaced != Some(copy.digest)
+	{
+		let status = Status::of(State::Conflict, &fetch);
+		return (Some(fetch), Outcome::Diverged(status));
+	}
+	match sync::before_upload(verified, &found, lineage.predecessor) {
+		Write::Hold(state) => {
+			let status = Status::held(state, &fetch, ours);
+			(Some(fetch), Outcome::Held(status))
+		}
+		Write::IfAbsent | Write::IfMatches(_) => {
+			if !still_on() {
+				return (Some(fetch), Outcome::Skipped);
+			}
+			let outcome = match store.upload(dir, db_name, bytes, &fetched).await {
+				Ok(()) => Outcome::Written,
+				Err(UploadError::Changed) => Outcome::Held(Status::Conflict(None)),
+				Err(UploadError::Failed(err)) => Outcome::Held(Status::Pending(err)),
+			};
+			(Some(fetch), outcome)
+		}
+	}
+}
+
+/// Switches a bucket on for the vault and checks it at once against the
+/// copy this session holds (ADR 0088): the same bytes are verified, an
+/// empty bucket is uploaded to and read back, a bucket left behind waits
+/// for the next save, and anything else is a conflict.
+pub(super) async fn switch_on(
+	session: &Arc<Mutex<Session>>,
+	name: &str,
+	lineage: &Lineage,
+) -> Result<(), String> {
+	let (dir, db_name, connect, store, base) = {
+		let session = session.lock().unwrap_or_else(|e| e.into_inner());
+		(
+			session.dir.clone(),
+			session.db_name.clone(),
+			Arc::clone(&session.connect),
+			session.stores.get(name).cloned(),
+			session.base.clone(),
+		)
+	};
+	if !profiles::valid_name(name) {
+		return Err("That is not a profile name.".into());
+	}
+	let switches = profiles::switches(&dir, &db_name)?;
+	let mut lines = profiles::verified(&dir, &db_name)?;
+	let mut on = switches.on.clone();
+	if !on.iter().any(|n| n == name) {
+		on.push(name.to_owned());
+	}
+	profiles::write_switches(&dir, &db_name, &on)
+		.map_err(|err| format!("Cannot record the switch: {err}"))?;
+	let seen = *lines.entry(name.to_owned()).or_insert(Verified::Never);
+	let record = |lines: &BTreeMap<String, Verified>| {
+		profiles::write_verified(&dir, &db_name, lines)
+			.map_err(|err| format!("Cannot record what the bucket holds: {err}"))
+	};
+	record(&lines)?;
+	let set = |status: Status, fetch: Option<Fetch>, store: Option<Store>| {
+		let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+		session.status.insert(name.to_owned(), status);
+		if let Some(fetch) = fetch {
+			session.found.insert(name.to_owned(), fetch);
+		}
+		if let Some(store) = store {
+			session.stores.insert(name.to_owned(), store);
+		}
+	};
+	let store = match store.map_or_else(|| connect(&dir, name), Ok) {
+		Ok(store) => store,
+		Err(err) => {
+			set(Status::Pending(err), None, None);
+			return Ok(());
+		}
+	};
+	let fetched = match store.fetch(&dir, &db_name).await {
+		Ok(fetched) => fetched,
+		Err(err) => {
+			set(Status::Pending(err), None, Some(store));
+			return Ok(());
+		}
+	};
+	let fetch = Fetch::of(Ok(fetched.clone()));
+	let Some(found) = fetch.found() else {
+		set(Status::Conflict(None), Some(fetch), Some(store));
+		return Ok(());
+	};
+	let Some((bytes, summary)) = base else {
+		set(
+			Status::Pending("Save the vault first.".into()),
+			Some(fetch),
+			Some(store),
+		);
+		return Ok(());
+	};
+	if fetch
+		.summary()
+		.is_some_and(|copy| copy.digest == summary.digest)
+	{
+		lines.insert(name.to_owned(), Verified::Object(summary.digest));
+		record(&lines)?;
+		set(Status::Synced(summary.revision), Some(fetch), Some(store));
+		return Ok(());
+	}
+	if lineage.foreign(fetch.summary().as_ref(), Some(&summary)) {
+		set(
+			Status::of(State::OtherVault, &fetch),
+			Some(fetch),
+			Some(store),
+		);
+		return Ok(());
+	}
+	// Another side of this vault, though it may be what was last verified
+	// there: a conflict, and its line is cleared so no save catches it up.
+	if fetch
+		.summary()
+		.is_some_and(|copy| not_behind(&copy, &summary))
+	{
+		lines.insert(name.to_owned(), Verified::Never);
+		record(&lines)?;
+		set(
+			Status::of(State::Conflict, &fetch),
+			Some(fetch),
+			Some(store),
+		);
+		return Ok(());
+	}
+	let status = match sync::before_upload(seen, &found, lineage.predecessor) {
+		Write::IfAbsent => match store.upload(&dir, &db_name, &bytes, &fetched).await {
+			Ok(()) => match store.fetch(&dir, &db_name).await {
+				// Read back and compared byte for byte before it counts.
+				Ok(Fetched {
+					bytes: Some(back), ..
+				}) if back == *bytes => {
+					lines.insert(name.to_owned(), Verified::Object(summary.digest));
+					record(&lines)?;
+					Status::Synced(summary.revision)
+				}
+				Ok(_) => Status::Conflict(None),
+				Err(err) => Status::Pending(err),
+			},
+			Err(UploadError::Changed) => Status::Conflict(None),
+			Err(UploadError::Failed(err)) => Status::Pending(err),
+		},
+		Write::IfMatches(_) => Status::Behind,
+		Write::Hold(state) => Status::held(state, &fetch, Some(&summary)),
+	};
+	set(status, Some(fetch), Some(store));
+	Ok(())
+}
+
+/// Switches a bucket off for the vault. Its verified line, its credential
+/// and its object stay.
+pub(super) fn switch_off(session: &Arc<Mutex<Session>>, name: &str) -> Result<(), String> {
+	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+	let switches = profiles::switches(&session.dir, &session.db_name)?;
+	let on: Vec<String> = switches.on.into_iter().filter(|n| n != name).collect();
+	// With the last bucket off, this device's file is the only copy in
+	// reach: it must hold the copy open here.
+	if on.is_empty()
+		&& let Some((_, base)) = &session.base
+	{
+		let local = std::fs::read(session.dir.join(format!("{}.keptino", session.db_name)));
+		if !local.is_ok_and(|bytes| sync::digest(&bytes) == base.digest) {
+			return Err(
+				"This device does not hold the copy open here yet. Save, then switch the last bucket off."
+					.into(),
+			);
+		}
+	}
+	profiles::write_switches(&session.dir, &session.db_name, &on)
+		.map_err(|err| format!("Cannot record the switch: {err}"))?;
+	session.status.insert(name.to_owned(), Status::Off);
+	Ok(())
+}
+
+/// After the operator confirmed it: the bucket's copy, as last fetched, is
+/// taken as verified, so the next save writes over it with `If-Match`.
+/// Never for another vault.
+pub(super) fn replace(session: &Arc<Mutex<Session>>, name: &str) -> Result<(), String> {
+	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+	if !session.replaceable(name) {
+		return Err("Only a bucket holding another copy of this vault, at another revision, can be replaced. Open its copy instead.".into());
+	}
+	let digest = session
+		.found_digest(name)
+		.ok_or("The bucket's copy is not known; unlock again.")?;
+	let mut lines = profiles::verified(&session.dir, &session.db_name)?;
+	lines.insert(name.to_owned(), Verified::Object(digest));
+	profiles::write_verified(&session.dir, &session.db_name, &lines)
+		.map_err(|err| format!("Cannot record what the bucket holds: {err}"))?;
+	session.replaced.insert(name.to_owned(), digest);
+	session.status.insert(name.to_owned(), Status::Behind);
+	Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod memory {
+	//! An in-memory bucket that answers like an S3 store: a strong ETag per
+	//! object, and the preconditions honored.
+
+	use super::super::remote::{Fetched, Precondition, UploadError};
+	use std::sync::Mutex;
+
+	#[derive(Default)]
+	pub struct Bucket {
+		pub object: Mutex<Option<Vec<u8>>>,
+		pub reachable: Mutex<bool>,
+		pub requests: Mutex<usize>,
+	}
+
+	impl Bucket {
+		pub fn new() -> Self {
+			Self {
+				reachable: Mutex::new(true),
+				..Self::default()
+			}
+		}
+
+		fn etag(bytes: &[u8]) -> String {
+			format!("\"{}\"", blake3::hash(bytes).to_hex())
+		}
+
+		fn answer(&self) -> Result<(), String> {
+			*self.requests.lock().unwrap() += 1;
+			if *self.reachable.lock().unwrap() {
+				Ok(())
+			} else {
+				Err("Could not reach memory storage.".into())
+			}
+		}
+
+		pub fn fetch(&self) -> Result<Fetched, String> {
+			self.answer()?;
+			let object = self.object.lock().unwrap().clone();
+			Ok(Fetched {
+				etag: object.as_deref().map(Self::etag),
+				bytes: object,
+				conditional: true,
+			})
+		}
+
+		pub fn upload(
+			&self,
+			bytes: &[u8],
+			precondition: Precondition<'_>,
+		) -> Result<(), UploadError> {
+			self.answer().map_err(UploadError::Failed)?;
+			let mut object = self.object.lock().unwrap();
+			let holds = match precondition {
+				Precondition::None => true,
+				Precondition::Absent => object.is_none(),
+				Precondition::Matches(etag) => {
+					object.as_deref().map(Self::etag).as_deref() == Some(etag)
+				}
+			};
+			if !holds {
+				return Err(UploadError::Changed);
+			}
+			*object = Some(bytes.to_vec());
+			Ok(())
+		}
+	}
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+	use super::*;
+	use crate::storage::{Database, SecretMemory};
+	use libkeptino::vault::KeyStore;
+	use std::env;
+
+	/// Runs a future over memory buckets, which never wait, to its end.
+	pub(in crate::storage) fn block_on<F: Future>(future: F) -> F::Output {
+		let mut future = std::pin::pin!(future);
+		let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+		loop {
+			if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+				return output;
+			}
+		}
+	}
+
+	type Buckets = BTreeMap<String, Arc<memory::Bucket>>;
+
+	/// A scratch directory and memory buckets for `names`, reached by name.
+	fn fixture(tag: &str, names: &[&str]) -> (PathBuf, Buckets, Arc<Mutex<Session>>) {
+		let dir = env::temp_dir().join(format!("keptino-buckets-{tag}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let buckets: Buckets = names
+			.iter()
+			.map(|name| ((*name).to_owned(), Arc::new(memory::Bucket::new())))
+			.collect();
+		let reach = buckets.clone();
+		let connect: Connect = Arc::new(move |_: &Path, name: &str| {
+			reach
+				.get(name)
+				.map(|bucket| Store::Memory(Arc::clone(bucket)))
+				.ok_or_else(|| format!("The {name} profile is not set up."))
+		});
+		let session = Arc::new(Mutex::new(Session::for_dir(&dir, "main", connect)));
+		(dir, buckets, session)
+	}
+
+	fn vault(salt: u8) -> Database {
+		Database::new(
+			SecretMemory::from_bytes(&[salt; 32]).unwrap(),
+			"main",
+			&[salt; 32],
+		)
+	}
+
+	fn encode(db: &Database) -> Arc<Vec<u8>> {
+		Arc::new(db.encode(false, KdfParams::DEBUG).unwrap())
+	}
+
+	fn switch(dir: &Path, on: &[&str]) {
+		let on: Vec<String> = on.iter().map(|name| (*name).to_owned()).collect();
+		profiles::write_switches(dir, "main", &on).unwrap();
+	}
+
+	fn holds(bucket: &memory::Bucket) -> Option<Vec<u8>> {
+		bucket.object.lock().unwrap().clone()
+	}
+
+	fn requests(bucket: &memory::Bucket) -> usize {
+		*bucket.requests.lock().unwrap()
+	}
+
+	/// A pending password change from salt 1, the salt `vault(1)` has.
+	fn rekeyed_from(predecessor: Option<Digest>) -> Lineage {
+		Lineage {
+			predecessor,
+			earlier_salts: vec![[1; SALT_SIZE]],
+		}
+	}
+
+	fn status(session: &Arc<Mutex<Session>>, name: &str) -> Status {
+		session.lock().unwrap().status[name].clone()
+	}
+
+	#[test]
+	fn a_save_reaches_the_buckets_switched_on_and_no_other() {
+		let (dir, buckets, session) = fixture("reach", &["backblaze", "b2-old", "r2"]);
+		switch(&dir, &["backblaze", "b2-old"]);
+		let db = vault(1);
+		let first = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&first), &Lineage::default()));
+		assert_eq!(report.synced, ["backblaze", "b2-old"]);
+		assert!(report.problems.is_empty() && report.settled);
+		assert_eq!(
+			report.message(None),
+			"Saved. Synced to backblaze and b2-old."
+		);
+		for name in ["backblaze", "b2-old"] {
+			assert_eq!(holds(&buckets[name]).as_deref(), Some(&first[..]));
+		}
+		assert_eq!(requests(&buckets["r2"]), 0);
+		let lines = profiles::verified(&dir, "main").unwrap();
+		assert_eq!(lines["backblaze"], Verified::Object(sync::digest(&first)));
+
+		// Two profiles of one provider switch independently.
+		switch_off(&session, "b2-old").unwrap();
+		let second = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		assert_eq!(report.synced, ["backblaze"]);
+		assert_eq!(holds(&buckets["b2-old"]).as_deref(), Some(&first[..]));
+		assert_eq!(status(&session, "b2-old"), Status::Off);
+		// Its line stays for the day it is switched on again.
+		assert_eq!(
+			profiles::verified(&dir, "main").unwrap()["b2-old"],
+			Verified::Object(sync::digest(&first))
+		);
+
+		// The last switch goes off only while this device's file holds the
+		// copy open here; then no request at all.
+		assert!(
+			switch_off(&session, "backblaze")
+				.unwrap_err()
+				.starts_with("This device does not hold the copy")
+		);
+		std::fs::write(dir.join("main.keptino"), &second[..]).unwrap();
+		switch_off(&session, "backblaze").unwrap();
+		let before: usize = buckets.values().map(|b| requests(b)).sum();
+		let report = block_on(save(&session, encode(&db), &Lineage::default()));
+		assert_eq!(
+			report.message(None),
+			"Saved on this device. No bucket is switched on."
+		);
+		assert_eq!(buckets.values().map(|b| requests(b)).sum::<usize>(), before);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn an_unreachable_bucket_is_pending_and_the_next_save_catches_it_up() {
+		let (dir, buckets, session) = fixture("pending", &["backblaze", "r2"]);
+		switch(&dir, &["backblaze", "r2"]);
+		let db = vault(1);
+		*buckets["r2"].reachable.lock().unwrap() = false;
+		let first = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&first), &Lineage::default()));
+		assert_eq!(report.synced, ["backblaze"]);
+		assert!(matches!(report.problems[..], [(ref name, Status::Pending(_))] if name == "r2"));
+		assert!(report.message(None).contains("r2 pending: Could not reach"));
+		assert!(holds(&buckets["r2"]).is_none());
+		*buckets["r2"].reachable.lock().unwrap() = true;
+		let second = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		assert_eq!(report.synced, ["backblaze", "r2"]);
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&second[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_bucket_changed_elsewhere_is_held_and_never_written_over() {
+		let (dir, buckets, session) = fixture("held", &["r2"]);
+		switch(&dir, &["r2"]);
+		let db = vault(1);
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		// Another device saved its own copy of the vault there.
+		let elsewhere = encode(&vault(1));
+		*buckets["r2"].object.lock().unwrap() = Some(elsewhere.to_vec());
+		let report = block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(report.synced.is_empty());
+		assert!(matches!(
+			report.problems[..],
+			[(_, Status::Conflict(Some(_)))]
+		));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&elsewhere[..]));
+		// Replace takes it as verified; the next save writes over it.
+		replace(&session, "r2").unwrap();
+		assert_eq!(status(&session, "r2"), Status::Behind);
+		let next = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&next), &Lineage::default()));
+		assert_eq!(report.synced, ["r2"]);
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&next[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn another_vault_in_a_bucket_is_never_offered_for_replacing() {
+		let (dir, buckets, session) = fixture("stranger", &["r2"]);
+		switch(&dir, &[]);
+		let db = vault(1);
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		let stranger = encode(&vault(2));
+		*buckets["r2"].object.lock().unwrap() = Some(stranger.to_vec());
+		block_on(switch_on(&session, "r2", &Lineage::default())).unwrap();
+		assert!(matches!(
+			status(&session, "r2"),
+			Status::OtherVault(Some(_))
+		));
+		assert!(replace(&session, "r2").is_err());
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&stranger[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn switching_a_bucket_on_checks_it_at_once() {
+		let (dir, buckets, session) = fixture("switch", &["r2", "aws", "gcs"]);
+		switch(&dir, &[]);
+		let db = vault(1);
+		let first = encode(&db);
+		block_on(save(&session, Arc::clone(&first), &Lineage::default()));
+		std::fs::write(dir.join("main.keptino"), &first[..]).unwrap();
+		assert!(buckets.values().all(|b| requests(b) == 0));
+
+		// Empty: uploaded, read back, verified.
+		block_on(switch_on(&session, "r2", &Lineage::default())).unwrap();
+		assert!(matches!(status(&session, "r2"), Status::Synced(Some(_))));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&first[..]));
+		assert_eq!(requests(&buckets["r2"]), 3, "fetch, upload, read back");
+		assert_eq!(profiles::switches(&dir, "main").unwrap().on, ["r2"]);
+
+		// Off, then on again with the same bytes: one fetch, no upload.
+		switch_off(&session, "r2").unwrap();
+		block_on(switch_on(&session, "r2", &Lineage::default())).unwrap();
+		assert!(matches!(status(&session, "r2"), Status::Synced(_)));
+		assert_eq!(requests(&buckets["r2"]), 4);
+
+		// A different copy of this vault: a conflict, and nothing uploaded.
+		let other = encode(&vault(1));
+		*buckets["aws"].object.lock().unwrap() = Some(other.to_vec());
+		block_on(switch_on(&session, "aws", &Lineage::default())).unwrap();
+		assert!(matches!(status(&session, "aws"), Status::Conflict(Some(_))));
+		assert_eq!(requests(&buckets["aws"]), 1);
+		assert_eq!(holds(&buckets["aws"]).as_deref(), Some(&other[..]));
+
+		// Left behind while it was off: caught up at the next save.
+		switch_off(&session, "r2").unwrap();
+		let second = encode(&db);
+		block_on(save(&session, Arc::clone(&second), &Lineage::default()));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&first[..]));
+		block_on(switch_on(&session, "r2", &Lineage::default())).unwrap();
+		assert_eq!(status(&session, "r2"), Status::Behind);
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(matches!(status(&session, "r2"), Status::Synced(_)));
+
+		// Not set up: pending, with the reason.
+		block_on(switch_on(&session, "s3", &Lineage::default())).unwrap();
+		assert!(
+			matches!(status(&session, "s3"), Status::Pending(reason) if reason.contains("not set up"))
+		);
+		let rows = session.lock().unwrap().rows();
+		assert!(rows.iter().any(|row| row.profile == "s3" && row.on));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_rekey_is_settled_only_when_every_bucket_holds_the_new_copy() {
+		let (dir, buckets, session) = fixture("rekey", &["backblaze", "r2"]);
+		switch(&dir, &["backblaze", "r2"]);
+		let before = encode(&vault(1));
+		block_on(save(&session, Arc::clone(&before), &Lineage::default()));
+		let predecessor = Some(sync::digest(&before));
+		let rekeyed = vault(2);
+		*buckets["r2"].reachable.lock().unwrap() = false;
+		let report = block_on(save(&session, encode(&rekeyed), &rekeyed_from(predecessor)));
+		assert_eq!(report.synced, ["backblaze"]);
+		assert!(!report.settled, "r2 still holds the copy from before");
+		*buckets["r2"].reachable.lock().unwrap() = true;
+		let after = encode(&rekeyed);
+		let report = block_on(save(
+			&session,
+			Arc::clone(&after),
+			&rekeyed_from(predecessor),
+		));
+		assert_eq!(report.synced, ["backblaze", "r2"]);
+		assert!(report.settled);
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&after[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_rekey_waits_for_a_bucket_never_reached_and_for_one_switched_off() {
+		let (dir, buckets, session) = fixture("rekey-wait", &["backblaze", "r2", "aws"]);
+		switch(&dir, &["backblaze", "r2"]);
+		let before = encode(&vault(1));
+		block_on(save(&session, Arc::clone(&before), &Lineage::default()));
+		let predecessor = Some(sync::digest(&before));
+		let rekeyed = vault(2);
+		// aws is switched on with no line and cannot be reached: it has
+		// not taken the rekeyed copy, so the rekey is not settled.
+		switch(&dir, &["backblaze", "r2", "aws"]);
+		*buckets["aws"].reachable.lock().unwrap() = false;
+		let report = block_on(save(&session, encode(&rekeyed), &rekeyed_from(predecessor)));
+		assert_eq!(report.synced, ["backblaze", "r2"]);
+		assert!(!report.settled, "aws never took the rekeyed copy");
+		// r2 switched off still holds the copy from before: switched on
+		// again, it is caught up over the predecessor, so the rekey waits.
+		*buckets["aws"].reachable.lock().unwrap() = true;
+		switch_off(&session, "r2").unwrap();
+		let report = block_on(save(&session, encode(&rekeyed), &rekeyed_from(predecessor)));
+		assert_eq!(report.synced, ["backblaze", "aws"]);
+		assert!(
+			!report.settled,
+			"r2 was last verified holding the copy from before"
+		);
+		block_on(switch_on(&session, "r2", &rekeyed_from(predecessor))).unwrap();
+		let report = block_on(save(&session, encode(&rekeyed), &rekeyed_from(predecessor)));
+		assert_eq!(report.synced, ["backblaze", "aws", "r2"]);
+		assert!(report.settled);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn another_side_switched_on_again_is_a_conflict_even_where_it_was_verified() {
+		// r2 was verified holding a copy at revision 1; this device now
+		// holds another copy at that revision, chosen in its place.
+		let (dir, buckets, session) = fixture("side", &["r2"]);
+		switch(&dir, &[]);
+		let db = vault(1);
+		let ours = encode(&db);
+		block_on(save(&session, Arc::clone(&ours), &Lineage::default()));
+		let theirs = encode(&vault(1));
+		*buckets["r2"].object.lock().unwrap() = Some(theirs.to_vec());
+		let mut lines = BTreeMap::new();
+		lines.insert("r2".to_owned(), Verified::Object(sync::digest(&theirs)));
+		profiles::write_verified(&dir, "main", &lines).unwrap();
+		block_on(switch_on(&session, "r2", &Lineage::default())).unwrap();
+		assert!(matches!(status(&session, "r2"), Status::Conflict(Some(_))));
+		assert_eq!(
+			profiles::verified(&dir, "main").unwrap()["r2"],
+			Verified::Never
+		);
+		assert_eq!(requests(&buckets["r2"]), 1, "one fetch, no upload");
+		// The next save, a revision on, still leaves it as it is.
+		let report = block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(report.synced.is_empty());
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&theirs[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_save_never_writes_over_a_side_not_behind_it_unless_its_replace_was_confirmed() {
+		// r2 was last verified holding a copy at revision 2, another side.
+		let (dir, buckets, session) = fixture("diverged", &["r2"]);
+		switch(&dir, &[]);
+		let db = vault(1);
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		let other = vault(1);
+		encode(&other);
+		let theirs = encode(&other);
+		*buckets["r2"].object.lock().unwrap() = Some(theirs.to_vec());
+		let mut lines = BTreeMap::new();
+		lines.insert("r2".to_owned(), Verified::Object(sync::digest(&theirs)));
+		profiles::write_verified(&dir, "main", &lines).unwrap();
+		switch(&dir, &["r2"]);
+		// This save is at its revision: held, and its line cleared.
+		let report = block_on(save(&session, encode(&db), &Lineage::default()));
+		assert!(report.synced.is_empty());
+		assert!(matches!(status(&session, "r2"), Status::Conflict(Some(_))));
+		assert_eq!(
+			profiles::verified(&dir, "main").unwrap()["r2"],
+			Verified::Never
+		);
+		// A revision on, it stays held.
+		block_on(save(&session, encode(&db), &Lineage::default()));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&theirs[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+
+		// Confirmed for replacing in this session, it is written over even
+		// by a save at its revision.
+		let (dir, buckets, session) = fixture("diverged-replace", &["r2"]);
+		switch(&dir, &["r2"]);
+		let db = vault(1);
+		let ours = encode(&db);
+		session.lock().unwrap().set_base(Arc::clone(&ours));
+		session.lock().unwrap().set_status(
+			"r2",
+			Status::of(State::Conflict, &Fetch::object(theirs.to_vec())),
+			Some(theirs.to_vec()),
+		);
+		*buckets["r2"].object.lock().unwrap() = Some(theirs.to_vec());
+		replace(&session, "r2").unwrap();
+		let next = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&next), &Lineage::default()));
+		assert_eq!(report.synced, ["r2"]);
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&next[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn replace_is_only_for_this_vault_at_another_revision() {
+		let (dir, _buckets, session) = fixture("replaceable", &["r2"]);
+		switch(&dir, &["r2"]);
+		let db = vault(1);
+		let ours = encode(&db);
+		session.lock().unwrap().set_base(Arc::clone(&ours));
+		let later = vault(1);
+		encode(&later);
+		for (theirs, allowed) in [
+			// Two saves from one base: the same revision, other bytes.
+			(encode(&vault(1)), false),
+			(encode(&later), true),
+			(encode(&vault(2)), false),
+		] {
+			let conflict = Status::of(State::Conflict, &Fetch::object(theirs.to_vec()));
+			session
+				.lock()
+				.unwrap()
+				.set_status("r2", conflict, Some(theirs.to_vec()));
+			let rows = session.lock().unwrap().rows();
+			assert_eq!(rows[0].replaceable, allowed);
+			assert_eq!(replace(&session, "r2").is_ok(), allowed);
+		}
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn another_vault_is_never_written_over_even_where_it_was_verified() {
+		// r2 was verified holding another vault, opened here before the
+		// operator chose this one: its line names that vault's copy.
+		let (dir, buckets, session) = fixture("verified-stranger", &["backblaze", "r2"]);
+		switch(&dir, &["backblaze", "r2"]);
+		let stranger = encode(&vault(2));
+		*buckets["r2"].object.lock().unwrap() = Some(stranger.to_vec());
+		let mut lines = BTreeMap::new();
+		lines.insert("r2".to_owned(), Verified::Object(sync::digest(&stranger)));
+		profiles::write_verified(&dir, "main", &lines).unwrap();
+		let db = vault(1);
+		let ours = encode(&db);
+		let report = block_on(save(&session, Arc::clone(&ours), &Lineage::default()));
+		assert_eq!(report.synced, ["backblaze"]);
+		assert!(
+			matches!(&report.problems[..], [(name, Status::OtherVault(Some(_)))] if name == "r2")
+		);
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&stranger[..]));
+		// Nor while a password change of this vault is pending: only its
+		// own copies from before may be caught up.
+		let report = block_on(save(
+			&session,
+			encode(&vault(3)),
+			&rekeyed_from(Some(sync::digest(&ours))),
+		));
+		assert_eq!(report.synced, ["backblaze"]);
+		assert!(!report.settled);
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&stranger[..]));
+		// Switched off and on again, it is still another vault.
+		switch_off(&session, "r2").unwrap();
+		block_on(switch_on(
+			&session,
+			"r2",
+			&rekeyed_from(Some(sync::digest(&ours))),
+		))
+		.unwrap();
+		assert!(matches!(
+			status(&session, "r2"),
+			Status::OtherVault(Some(_))
+		));
+		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&stranger[..]));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_damaged_verified_file_pauses_sync_and_is_left_as_it_is() {
+		let (dir, buckets, session) = fixture("damaged", &["backblaze"]);
+		switch(&dir, &["backblaze"]);
+		let damaged = "backblaze 0102\n";
+		std::fs::write(dir.join("main.verified"), damaged).unwrap();
+		let report = block_on(save(&session, encode(&vault(1)), &Lineage::default()));
+		assert!(report.synced.is_empty() && !report.settled);
+		assert!(
+			matches!(&report.problems[..], [(name, Status::Pending(why))] if name == "sync" && why.contains("main.verified"))
+		);
+		assert!(session.lock().unwrap().paused.is_some());
+		assert_eq!(requests(&buckets["backblaze"]), 0);
+		assert_eq!(
+			std::fs::read_to_string(dir.join("main.verified")).unwrap(),
+			damaged
+		);
+		// Switching a bucket on refuses too, and writes nothing.
+		assert!(
+			block_on(switch_on(&session, "backblaze", &Lineage::default()))
+				.unwrap_err()
+				.contains("main.verified")
+		);
+		assert_eq!(
+			std::fs::read_to_string(dir.join("main.verified")).unwrap(),
+			damaged
+		);
+		// At unlock nothing is fetched and the vault opens alone, paused.
+		let gathered = block_on(gather(&dir, "main", &session.lock().unwrap().connect));
+		assert!(
+			gathered
+				.paused
+				.as_deref()
+				.is_some_and(|why| why.contains("main.verified"))
+		);
+		assert!(gathered.buckets.is_empty());
+		assert_eq!(requests(&buckets["backblaze"]), 0);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+}

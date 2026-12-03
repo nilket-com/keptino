@@ -1541,6 +1541,90 @@ pub fn unlock<K: KeyStore, E>(
 	})
 }
 
+/// What `open_in_order` opened: the database, the cost it was derived
+/// with, and its place in the order, 0 when the first copy opened.
+pub struct OpenedCopy<K: KeyStore> {
+	pub database: Database<K>,
+	pub cost: KdfParams,
+	pub index: usize,
+}
+
+/// Opens the first of several copies that opens, in the order given: the
+/// order `sync::decide` chose (ADR 0088). `unlock` does the same for two.
+/// A copy that does not decrypt, or for which no key can be made, passes
+/// the turn to the next. A canceled or failed derivation ends the unlock.
+/// A key that failed on one copy serves the next only when it was made in
+/// the same context: same salt, same cost, same key slots. With no copy to
+/// try, the answer is `Unavailable`.
+pub fn open_in_order<K: KeyStore, E>(
+	copies: &[(Envelope, Source)],
+	mut derive: impl FnMut(&Candidate<'_>) -> Derived<K, E>,
+) -> Result<OpenedCopy<K>, UnlockError<E>> {
+	// The key that failed last, and the copy it was made for.
+	let mut spare: Option<(K, usize)> = None;
+	let mut outcome = Err(UnlockError::Unavailable);
+	for (index, (envelope, source)) in copies.iter().enumerate() {
+		let reused = spare.take().and_then(|(key, made_for)| {
+			let earlier = &copies[made_for].0;
+			if earlier.salt == envelope.salt
+				&& earlier.kdf == envelope.kdf
+				&& earlier.slots == envelope.slots
+			{
+				Some(key)
+			} else {
+				key.zeroize();
+				None
+			}
+		});
+		let key = match reused {
+			Some(key) => key,
+			None => match derive(&Candidate {
+				source: *source,
+				salt: &envelope.salt,
+				cost: envelope.kdf,
+				slots: &envelope.slots,
+			}) {
+				Derived::Key(key) => key,
+				Derived::Unavailable => {
+					outcome = Err(UnlockError::Unavailable);
+					continue;
+				}
+				Derived::Canceled => {
+					outcome = Err(UnlockError::Canceled);
+					break;
+				}
+				Derived::Failed(err) => {
+					outcome = Err(UnlockError::Derive(err));
+					break;
+				}
+			},
+		};
+		match Database::open(envelope, key) {
+			Ok(database) if database.meta("db_name").is_some() => {
+				outcome = Ok(OpenedCopy {
+					database,
+					cost: envelope.kdf,
+					index,
+				});
+				break;
+			}
+			Ok(database) => {
+				database.zeroize();
+				outcome = Err(UnlockError::Open(OpenError::Format(FormatError::Damaged)));
+			}
+			Err((key, err)) => {
+				spare = Some((key, index));
+				outcome = Err(UnlockError::Open(err));
+			}
+		}
+	}
+	// A key left over from a failed attempt is wiped on every path out.
+	if let Some((key, _)) = spare.take() {
+		key.zeroize();
+	}
+	outcome
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
@@ -2208,6 +2292,116 @@ pub(crate) mod tests {
 		assert_eq!(
 			Envelope::parse(&resaved, KdfParams::CREATE).unwrap().kdf,
 			KdfParams::RELEASE
+		);
+	}
+
+	#[test]
+	fn open_in_order_keeps_the_order_and_reuses_a_key_only_in_its_context() {
+		let derivations = std::cell::Cell::new(0);
+		let mut counted = |candidate: &Candidate<'_>| -> Derived<HeapKey, Infallible> {
+			derivations.set(derivations.get() + 1);
+			Derived::Key(test_key(candidate.salt, candidate.cost))
+		};
+		let created = unlock("example", None, None, KdfParams::DEBUG, &mut counted).unwrap();
+		let mut entry = Entry::new();
+		entry.set_name("first");
+		created.database.set_password_entry(entry);
+		let older = created.database.encode(false, KdfParams::DEBUG).unwrap();
+		let mut entry = Entry::new();
+		entry.set_name("second");
+		created.database.set_password_entry(entry);
+		let newer = created.database.encode(false, KdfParams::DEBUG).unwrap();
+		let damaged = file_as_is(&created.database, Some("9"));
+		let parse = |file: &[u8]| Envelope::parse(file, KdfParams::DEBUG).unwrap();
+
+		// The order given is kept, even with a newer copy behind.
+		derivations.set(0);
+		let opened = open_in_order(
+			&[
+				(parse(&older), Source::Remote),
+				(parse(&newer), Source::Local),
+			],
+			&mut counted,
+		)
+		.unwrap();
+		assert_eq!((opened.index, opened.database.names().len()), (0, 1));
+		assert_eq!(opened.cost, KdfParams::DEBUG);
+		assert_eq!(derivations.get(), 1);
+
+		// A damaged first copy passes the turn; the key serves the next.
+		derivations.set(0);
+		let opened = open_in_order(
+			&[
+				(parse(&damaged), Source::Remote),
+				(parse(&damaged), Source::Remote),
+				(parse(&newer), Source::Local),
+			],
+			&mut counted,
+		)
+		.unwrap();
+		assert_eq!((opened.index, opened.database.names().len()), (2, 2));
+		assert_eq!(derivations.get(), 1);
+
+		// A copy of another salt gets its own derivation.
+		let salt = [3u8; crypto::SALT_SIZE];
+		let other = Database::new(
+			HeapKey::from_bytes(&[9; KEY_SIZE]).unwrap(),
+			"example",
+			&salt,
+		);
+		let other = other.encode(false, KdfParams::DEBUG).unwrap();
+		derivations.set(0);
+		let opened = open_in_order(
+			&[
+				(parse(&other), Source::Remote),
+				(parse(&older), Source::Local),
+			],
+			&mut counted,
+		)
+		.unwrap();
+		assert_eq!(opened.index, 1);
+		assert_eq!(derivations.get(), 2);
+
+		// Every copy failing gives the last failure; none gives Unavailable.
+		assert_eq!(
+			open_in_order(&[(parse(&damaged), Source::Remote)], &mut counted).err(),
+			Some(UnlockError::Open(OpenError::Decryption))
+		);
+		assert_eq!(
+			open_in_order::<HeapKey, Infallible>(&[], &mut counted).err(),
+			Some(UnlockError::Unavailable)
+		);
+
+		// No key for a copy passes the turn; a cancel ends the unlock.
+		let mut calls = 0;
+		let unavailable_first = |candidate: &Candidate<'_>| -> Derived<HeapKey, Infallible> {
+			calls += 1;
+			if calls == 1 {
+				Derived::Unavailable
+			} else {
+				Derived::Key(test_key(candidate.salt, candidate.cost))
+			}
+		};
+		let opened = open_in_order(
+			&[
+				(parse(&newer), Source::Remote),
+				(parse(&older), Source::Local),
+			],
+			unavailable_first,
+		)
+		.unwrap();
+		assert_eq!(opened.index, 1);
+		let canceled = |_: &Candidate<'_>| -> Derived<HeapKey, Infallible> { Derived::Canceled };
+		assert_eq!(
+			open_in_order(
+				&[
+					(parse(&newer), Source::Remote),
+					(parse(&older), Source::Local)
+				],
+				canceled
+			)
+			.err(),
+			Some(UnlockError::Canceled)
 		);
 	}
 

@@ -75,11 +75,13 @@ fn main() {
 	// Unlock never creates (ADR 0018): a new vault is made by `create`,
 	// which then writes its entries as `write` does.
 	let opened = if command == "create" {
-		runtime.block_on(persistence::create(
-			db_name,
-			Zeroizing::new(password.clone()),
-			keptino::storage::KdfParams::CREATE,
-		))
+		runtime
+			.block_on(persistence::create(
+				db_name,
+				Zeroizing::new(password.clone()),
+				keptino::storage::KdfParams::CREATE,
+			))
+			.map_err(persistence::Refusal::from)
 	} else {
 		runtime.block_on(persistence::load(
 			db_name,
@@ -137,8 +139,7 @@ fn main() {
 					.expect("run the between hook");
 				assert!(status.success(), "the between hook failed");
 			}
-			let saved = runtime.block_on(vault.save());
-			if saved != "Database saved and synced." {
+			if let Err(saved) = runtime.block_on(vault.save_synced()) {
 				eprintln!("{saved}");
 				std::process::exit(3);
 			}

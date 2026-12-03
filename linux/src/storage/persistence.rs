@@ -10,23 +10,27 @@ use crate::{
 	logger::{error, info, warn},
 	storage::{
 		Database, MetaEntry, SYSTEMD_CREDS, SecretMemory,
-		remote::{REMOTE_CHANGED, Remote},
+		buckets::{self, Fetch, Gathered, Lineage, Row, Session},
+		profiles,
+		remote::{Remote, UploadError},
 	},
 };
 use libkeptino::{
 	crypto::{self, KEY_SIZE, PEPPER_SIZE, SALT_SIZE},
 	format::{Envelope, KdfParams, MAX_FILE_BYTES},
 	policy,
-	vault::{Candidate, Caution, Derived, KeyStore, Source, UnlockError, unlock},
+	sync::{self, Choice, Digest, History, Origin, State, Summary, Verified},
+	vault::{Candidate, Derived, KeyStore, Source, UnlockError, open_in_order, unlock},
 };
 use std::{
+	collections::BTreeMap,
 	env, fs,
 	io::Write,
 	mem,
 	os::unix::fs::{DirBuilderExt, OpenOptionsExt},
 	path::{Path, PathBuf},
 	process::Command,
-	sync::{Arc, Mutex},
+	sync::{Arc, Mutex, MutexGuard},
 };
 use zeroize::Zeroizing;
 
@@ -110,51 +114,143 @@ fn pepper_path() -> String {
 #[derive(Clone)]
 pub struct OpenedVault {
 	pub database: Database,
-	remote: Result<Remote, String>,
-	/// Fingerprint of the remote object this session last loaded or uploaded,
-	/// `None` when the bucket held nothing. A save uploads only over exactly
-	/// that object, so a copy written elsewhere in the meantime is never
-	/// overwritten, and a refused upload stays refused on retry.
-	synced: Arc<Mutex<Option<blake3::Hash>>>,
-	/// A rekey committed in this session and not yet uploaded. The next save
-	/// writes the marker before it uploads and removes it after.
+	/// The buckets this vault syncs with and where each stands (ADR 0088).
+	sync: Arc<Mutex<Session>>,
+	/// A rekey committed in this session and not yet in every bucket. The
+	/// next save writes the marker before it uploads, and removes it once
+	/// no bucket was last verified holding a copy from before.
 	rekey: Arc<Mutex<Option<RekeyMarker>>>,
 }
 
 impl OpenedVault {
+	fn lock_sync(&self) -> MutexGuard<'_, Session> {
+		self.sync.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// The status line after unlock: any bucket that needs a look is named.
 	pub fn status(&self) -> String {
-		match &self.remote {
-			Ok(_) => "Unlocked".into(),
-			Err(err) => format!("{err} Uploads paused until next unlock."),
+		let session = self.lock_sync();
+		if let Some(reason) = &session.paused {
+			return format!("{reason} Uploads paused until next unlock.");
+		}
+		let problems: Vec<String> = session
+			.rows()
+			.into_iter()
+			.filter_map(|row| match row.status {
+				buckets::Status::Pending(_) => Some(format!("{} pending", row.profile)),
+				buckets::Status::Conflict(_) => {
+					Some(format!("{} holds a copy not synced here", row.profile))
+				}
+				buckets::Status::OtherVault(_) => {
+					Some(format!("{} holds another vault", row.profile))
+				}
+				_ => None,
+			})
+			.collect();
+		if problems.is_empty() {
+			"Unlocked".into()
+		} else {
+			format!("Unlocked. {}. Open Storage for more.", problems.join("; "))
 		}
 	}
 
+	/// The Storage panel's rows for this vault.
+	pub fn storage_rows(&self) -> Vec<Row> {
+		self.lock_sync().rows()
+	}
+
+	/// The copy a pending rekey replaces, and the salts from before it,
+	/// which a bucket may still hold.
+	fn lineage(&self) -> Lineage {
+		Lineage::of(
+			self.rekey
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.as_ref(),
+		)
+	}
+
+	/// Switches a bucket on or off for this vault (ADR 0088). On, it is
+	/// checked at once against the copy this session holds.
+	pub fn switch(
+		&self,
+		profile: String,
+		on: bool,
+	) -> impl Future<Output = Result<(), String>> + use<> {
+		let sync = Arc::clone(&self.sync);
+		let lineage = self.lineage();
+		async move {
+			if on {
+				buckets::switch_on(&sync, &profile, &lineage).await
+			} else {
+				buckets::switch_off(&sync, &profile)
+			}
+		}
+	}
+
+	/// After the operator's confirmation: the next save writes over the
+	/// copy this bucket holds.
+	pub fn replace_bucket(&self, profile: &str) -> Result<(), String> {
+		buckets::replace(&self.sync, profile)
+	}
+
 	/// The database was rekeyed: the next save carries the marker naming
-	/// the remote object this session opened as the predecessor.
+	/// the copy this session holds as the predecessor.
 	pub fn note_rekey(&self) {
-		let predecessor = *self.synced.lock().unwrap_or_else(|e| e.into_inner());
-		let marker = RekeyMarker {
-			predecessor,
-			salt: self.database.salt().unwrap_or_default(),
+		let base = self.lock_sync().base.as_ref().map(|(_, summary)| *summary);
+		let salt = self.database.salt().unwrap_or_default();
+		let mut rekey = self.rekey.lock().unwrap_or_else(|e| e.into_inner());
+		// The salts from before gather while changes are pending, so a
+		// bucket that missed several is still known as this vault.
+		let mut earlier_salts = rekey
+			.as_ref()
+			.map(|marker| marker.earlier_salts.clone())
+			.unwrap_or_default();
+		if let Some(base) = base
+			&& base.salt != salt
+			&& !earlier_salts.contains(&base.salt)
+		{
+			earlier_salts.push(base.salt);
+		}
+		*rekey = Some(RekeyMarker {
+			predecessor: base.map(|summary| blake3::Hash::from_bytes(summary.digest)),
+			salt,
 			// The save about to happen writes this revision.
 			revision: self.database.revision().unwrap_or(0) + 1,
-		};
-		*self.rekey.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
+			earlier_salts,
+		});
 	}
 
 	pub fn save(&self) -> impl Future<Output = String> + use<> {
+		let saving = self.save_reporting();
+		async move { saving.await.0 }
+	}
+
+	/// Saves, and answers `Ok` only when every switched-on bucket now holds
+	/// the save: for harnesses that check a sync landed.
+	pub fn save_synced(&self) -> impl Future<Output = Result<String, String>> + use<> {
+		let saving = self.save_reporting();
+		async move {
+			match saving.await {
+				(message, true) => Ok(message),
+				(message, false) => Err(message),
+			}
+		}
+	}
+
+	/// The save's status line, and whether every switched-on bucket took it.
+	fn save_reporting(&self) -> impl Future<Output = (String, bool)> + use<> {
 		let db = &self.database;
 		let db_name = db.meta("db_name").unwrap_or_default();
 		// Snapshot the encrypted vault before the UI can lock and clear its keys.
 		let encoded = db.encode(WRITE_AAD_FORMAT, KdfParams::BUILD_DEFAULT);
 		let saved = db.revision();
-		let remote = self.remote.clone();
-		let synced = Arc::clone(&self.synced);
+		let sync = Arc::clone(&self.sync);
 		let rekey = Arc::clone(&self.rekey);
 		async move {
 			let bytes = match encoded {
-				Ok(bytes) => bytes,
-				Err(err) => return format!("Not saved: {err}"),
+				Ok(bytes) => Arc::new(bytes),
+				Err(err) => return (format!("Not saved: {err}"), false),
 			};
 			// The marker goes down before the file: a crash between the two
 			// leaves a marker naming a successor that is not here, which
@@ -167,59 +263,67 @@ impl OpenedVault {
 					..marker.clone()
 				};
 				if marker.write(&db_name).is_err() {
-					return "Local save failed: cannot record the rekey.".into();
+					return ("Local save failed: cannot record the rekey.".into(), false);
 				}
 			}
 			if to_file(&bytes, &db_name).is_err() {
-				return "Local save failed. Check disk space and file permissions.".into();
+				return (
+					"Local save failed. Check disk space and file permissions.".into(),
+					false,
+				);
 			}
 			if let Some(revision) = saved {
 				remember_revision(&db_name, revision);
 			}
-			let result = match remote {
-				Ok(provider) => match provider.fetch(&base_path(), &db_name).await {
-					Ok(fetched) => {
-						let current = fetched.bytes.as_deref().map(blake3::hash);
-						if current != *synced.lock().unwrap_or_else(|e| e.into_inner()) {
-							Err(REMOTE_CHANGED.into())
-						} else {
-							// The store is asked to refuse the write if the
-							// object moved between the fetch and now; an S3
-							// object without a usable tag is not replaced.
-							let uploaded = match fetched.precondition() {
-								Ok(precondition) => {
-									provider
-										.upload(&base_path(), &db_name, &bytes, precondition)
-										.await
-								}
-								Err(err) => Err(err),
-							};
-							if uploaded.is_ok() {
-								*synced.lock().unwrap_or_else(|e| e.into_inner()) =
-									Some(blake3::hash(&bytes));
-								if pending.is_some() {
-									*rekey.lock().unwrap_or_else(|e| e.into_inner()) = None;
-									RekeyMarker::remove(&db_name);
-								}
-							}
-							uploaded
-						}
-					}
-					Err(err) => Err(err),
-				},
-				Err(_) => Err("Unlock again to reconnect storage.".into()),
+			let paused = {
+				let mut session = sync.lock().unwrap_or_else(|e| e.into_inner());
+				if session.paused.is_some() {
+					session.set_base(Arc::clone(&bytes));
+				}
+				session.paused.clone()
 			};
-			match result {
-				Ok(()) => {
-					info("Database saved and synced.");
-					"Database saved and synced.".into()
-				}
-				Err(err) => {
-					let msg = format!("Saved locally only. {err}");
-					error(&msg);
-					msg
-				}
+			if let Some(reason) = paused {
+				let msg = format!("Saved locally only. {reason}");
+				error(&msg);
+				return (msg, false);
 			}
+			let report = buckets::save(&sync, bytes, &Lineage::of(pending.as_ref())).await;
+			if pending.is_some() && report.settled {
+				*rekey.lock().unwrap_or_else(|e| e.into_inner()) = None;
+				RekeyMarker::remove(&db_name);
+			}
+			let msg = report.message(None);
+			if report.problems.is_empty() {
+				info(&msg);
+			} else {
+				warn(&msg);
+			}
+			(msg, report.problems.is_empty())
+		}
+	}
+
+	/// A vault whose buckets stand as given, in the files of `dir`: for
+	/// tests of the Storage panel.
+	#[cfg(test)]
+	pub fn for_test_storage(
+		database: Database,
+		dir: &Path,
+		rows: Vec<(&str, buckets::Status, Option<Vec<u8>>)>,
+	) -> Self {
+		let db_name = database.meta("db_name").unwrap_or_default();
+		let connect: buckets::Connect =
+			Arc::new(|_: &Path, _: &str| Err("Test session".to_owned()));
+		let mut session = Session::for_dir(dir, &db_name, connect);
+		for (profile, status, found) in rows {
+			session.set_status(profile, status, found);
+		}
+		if let Ok(bytes) = database.encode(false, KdfParams::DEBUG) {
+			session.set_base(Arc::new(bytes));
+		}
+		Self {
+			database,
+			sync: Arc::new(Mutex::new(session)),
+			rekey: Arc::default(),
 		}
 	}
 
@@ -227,8 +331,7 @@ impl OpenedVault {
 	pub fn for_test(database: Database) -> Self {
 		Self {
 			database,
-			remote: Err("Test session".into()),
-			synced: Arc::default(),
+			sync: Arc::new(Mutex::new(Session::detached())),
 			rekey: Arc::default(),
 		}
 	}
@@ -261,17 +364,87 @@ pub fn no_such_vault(db_name: &str) -> String {
 	)
 }
 
-/// The message for two copies with different salts, naming the way out.
-pub const DIFFERENT_VAULT_HELP: &str = "The copy in the bucket has a different salt: it was rekeyed on another device, or another vault uses this name. To take the bucket copy and keep this one as a generation, use Adopt bucket copy.";
+/// The message for a bucket holding a copy under another salt.
+pub const DIFFERENT_VAULT_HELP: &str = "A bucket holds this name under another password: the vault was rekeyed on another device, or another vault uses the name. Open this device's copy, or the bucket's copy with its password; a bucket copy replaces this device's, which is kept as a generation.";
 
-pub async fn load(db_name: &str, input: UnlockInput) -> Result<OpenedVault, String> {
-	open(db_name, input, false).await
+/// The message for copies that changed separately.
+pub const FORK_HELP: &str = "These copies changed separately since they were last synced here, and neither holds the other's edits. Choose the copy to open; a bucket copy replaces this device's, which is kept as a generation.";
+
+/// A copy the operator can open by choice (ADR 0088), bound to the digest
+/// shown: a copy that changed since is refused, never opened in its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+	Local(Digest),
+	Profile(String, Digest),
 }
 
-/// Opens the bucket copy alone, after keeping the local file as a
-/// generation: the explicit way across a rekey done elsewhere.
-pub async fn adopt_remote(db_name: &str, input: UnlockInput) -> Result<OpenedVault, String> {
-	open(db_name, input, true).await
+impl Pick {
+	/// The digest of the copy shown.
+	pub fn digest(&self) -> Digest {
+		match self {
+			Self::Local(digest) | Self::Profile(_, digest) => *digest,
+		}
+	}
+}
+
+/// One copy offered at unlock: where it is, its revision and when it was
+/// saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyChoice {
+	pub pick: Pick,
+	pub revision: Option<u64>,
+	pub modified: u64,
+	/// Another vault, or this one under another password.
+	pub other_vault: bool,
+}
+
+/// Why an unlock opened nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+	Message(String),
+	/// The copies differ in a way only the operator can settle.
+	Choose {
+		reason: String,
+		copies: Vec<CopyChoice>,
+	},
+}
+
+impl std::fmt::Display for Refusal {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Message(message)
+			| Self::Choose {
+				reason: message, ..
+			} => f.write_str(message),
+		}
+	}
+}
+
+impl From<String> for Refusal {
+	fn from(message: String) -> Self {
+		Self::Message(message)
+	}
+}
+
+impl From<&str> for Refusal {
+	fn from(message: &str) -> Self {
+		Self::Message(message.to_owned())
+	}
+}
+
+pub async fn load(db_name: &str, input: UnlockInput) -> Result<OpenedVault, Refusal> {
+	open(db_name, input, None).await
+}
+
+/// Opens the chosen copy alone. A bucket copy then becomes the local file,
+/// the copy from before kept as a generation: the explicit way across a
+/// fork or a rekey done elsewhere.
+pub async fn open_copy(
+	db_name: &str,
+	input: UnlockInput,
+	pick: Pick,
+) -> Result<OpenedVault, Refusal> {
+	open(db_name, input, Some(pick)).await
 }
 
 /// Why `db_name` cannot be created on this machine, checked before any
@@ -288,6 +461,8 @@ fn creation_blocker(dir: &Path, db_name: &str) -> Option<String> {
 		format!("{db_name}.keptino"),
 		format!("{db_name}.keptino.rekey"),
 		format!("{db_name}.revision"),
+		format!("{db_name}.storage"),
+		format!("{db_name}.verified"),
 	]
 	.into_iter()
 	.find(|file| fs::symlink_metadata(dir.join(file)).is_ok())
@@ -321,7 +496,11 @@ pub async fn create(
 	let taken = || {
 		format!("A vault named \"{db_name}\" already exists in the bucket. Use Unlock to open it.")
 	};
-	let (provider, fetched) = Remote::download(&dir, db_name).await?;
+	// A new vault has no switches of its own: it syncs with the device
+	// default, as every vault did before ADR 0088.
+	let profile = profiles::device_default(&dir)?;
+	let provider = Remote::connect(&dir, &profile)?;
+	let fetched = provider.fetch(&dir, db_name).await?;
 	if fetched.bytes.is_some() {
 		return Err(taken());
 	}
@@ -361,7 +540,7 @@ pub async fn create(
 	}
 	match provider.upload(&dir, db_name, &bytes, precondition).await {
 		Ok(()) => {}
-		Err(err) if err == REMOTE_CHANGED => {
+		Err(UploadError::Changed) => {
 			return fail(
 				&database,
 				format!(
@@ -369,7 +548,7 @@ pub async fn create(
 				),
 			);
 		}
-		Err(err) => return fail(&database, format!("Not created. {err}")),
+		Err(UploadError::Failed(err)) => return fail(&database, format!("Not created. {err}")),
 	}
 	// Create-only on this machine too: a file that appeared during the
 	// derivation is kept, and this one is not written over it.
@@ -397,16 +576,291 @@ pub async fn create(
 			),
 		);
 	}
+	let digest = sync::digest(&bytes);
+	let mut lines = BTreeMap::new();
+	lines.insert(profile.clone(), Verified::Object(digest));
+	if let Err(err) = profiles::write_verified(&dir, db_name, &lines) {
+		warn(&format!("Cannot record what the bucket holds: {err}"));
+	}
 	info("New database created.");
+	let session = Session::created(
+		dir,
+		db_name,
+		buckets::remote_connect(),
+		&profile,
+		buckets::Store::Remote(provider),
+		Arc::new(bytes),
+	);
 	Ok(OpenedVault {
 		database,
-		remote: Ok(provider),
-		synced: Arc::new(Mutex::new(Some(blake3::hash(&bytes)))),
+		sync: Arc::new(Mutex::new(session)),
 		rekey: Arc::default(),
 	})
 }
 
-async fn open(db_name: &str, input: UnlockInput, adopt: bool) -> Result<OpenedVault, String> {
+/// Where a copy to open lies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Where {
+	Local,
+	Bucket(String),
+}
+
+/// What an unlock does once the buckets are fetched: the copies to try in
+/// order, where each bucket stands, and what to record if the first opens.
+struct Plan {
+	order: Vec<(Arc<Vec<u8>>, Where)>,
+	states: BTreeMap<String, State>,
+	records: BTreeMap<String, Verified>,
+	/// The operator chose the one copy in the order.
+	picked: bool,
+}
+
+/// The unlock's decision (ADR 0087, ADR 0088), from the local copy and the
+/// fetched buckets, before any key is derived.
+fn plan(
+	db_name: &str,
+	local: Option<&(Arc<Vec<u8>>, Summary)>,
+	gathered: &Gathered,
+	floor: Option<u64>,
+	lineage: &Lineage,
+	pick: Option<&Pick>,
+) -> Result<Plan, Refusal> {
+	let (inputs, index) = gathered.inputs();
+	let name = |i: usize| gathered.buckets[index[i]].0.clone();
+	let fetch = |i: usize| &gathered.buckets[index[i]].2;
+	let copy = |origin: Origin| -> Option<(Arc<Vec<u8>>, Where, Summary)> {
+		match origin {
+			Origin::Local => {
+				local.map(|(bytes, summary)| (Arc::clone(bytes), Where::Local, *summary))
+			}
+			Origin::Bucket(i) => Some((
+				fetch(i).bytes()?,
+				Where::Bucket(name(i)),
+				fetch(i).summary()?,
+			)),
+		}
+	};
+	let offer = |origin: Origin, other_vault: bool| {
+		copy(origin).map(|(_, at, summary)| CopyChoice {
+			pick: match at {
+				Where::Local => Pick::Local(summary.digest),
+				Where::Bucket(name) => Pick::Profile(name, summary.digest),
+			},
+			revision: summary.revision,
+			modified: summary.modified,
+			other_vault,
+		})
+	};
+	let by_name = |values: &[_]| -> BTreeMap<String, _> {
+		values
+			.iter()
+			.enumerate()
+			.map(|(i, value)| (name(i), *value))
+			.collect()
+	};
+
+	// The core takes a bucket's last verified copy under another salt as
+	// this vault before a pending password change. Anything the change
+	// does not account for is another vault (ADR 0088).
+	let guard = |lineage: &Lineage, reference: Option<&Summary>, states: &mut [State]| {
+		for (i, state) in states.iter_mut().enumerate() {
+			if *state == State::Behind && lineage.foreign(fetch(i).summary().as_ref(), reference) {
+				*state = State::OtherVault;
+			}
+		}
+	};
+
+	if let Some(pick) = pick {
+		let ((bytes, at, chosen), shown, place) = match pick {
+			Pick::Local(digest) => (
+				copy(Origin::Local).ok_or("There is no copy of this vault on this device.")?,
+				digest,
+				"This device's copy".to_owned(),
+			),
+			Pick::Profile(profile, digest) => (
+				(0..inputs.len())
+					.find(|i| name(*i) == *profile)
+					.and_then(|i| copy(Origin::Bucket(i)))
+					.ok_or_else(|| format!("{profile} holds no copy of this vault now."))?,
+				digest,
+				format!("The copy in {profile}"),
+			),
+		};
+		if chosen.digest != *shown {
+			return Err(format!(
+				"{place} changed after the copies were shown. Unlock again to see it as it is now."
+			)
+			.into());
+		}
+		// Where each bucket stands against the chosen copy. Only buckets
+		// holding exactly it are verified now; the others keep their lines.
+		// A bucket copy chosen ends any pending password change here.
+		let lineage = match at {
+			Where::Local => lineage.clone(),
+			Where::Bucket(_) => Lineage::default(),
+		};
+		let history = History {
+			predecessor: lineage.predecessor,
+			floor,
+		};
+		let mut again = sync::decide(Some(chosen), history, &inputs);
+		guard(&lineage, Some(&chosen), &mut again.states);
+		// A bucket holding another side at the chosen copy's revision or
+		// later is a conflict until resolved, and its line is cleared so no
+		// save takes it for behind.
+		let mut records = BTreeMap::new();
+		for (i, state) in again.states.iter_mut().enumerate() {
+			let Some(found) = fetch(i).summary() else {
+				continue;
+			};
+			if found.digest == chosen.digest {
+				records.insert(name(i), Verified::Object(chosen.digest));
+			} else if buckets::not_behind(&found, &chosen) {
+				*state = State::Conflict;
+				records.insert(name(i), Verified::Never);
+			}
+		}
+		return Ok(Plan {
+			order: vec![(bytes, at)],
+			states: by_name(&again.states),
+			records,
+			picked: true,
+		});
+	}
+
+	let history = History {
+		predecessor: lineage.predecessor,
+		floor,
+	};
+	let mut decision = sync::decide(local.map(|(_, summary)| *summary), history, &inputs);
+	guard(
+		lineage,
+		local.map(|(_, summary)| summary),
+		&mut decision.states,
+	);
+	for (state, record) in decision.states.iter().zip(decision.records.iter_mut()) {
+		if *state == State::OtherVault {
+			*record = None;
+		}
+	}
+	match decision.choice {
+		Choice::Open(order) => {
+			let states = by_name(&decision.states);
+			// Another vault the operator could open in place of this one. A
+			// copy under the floor could not open, so it is not offered; its
+			// bucket stays held as another vault.
+			let strangers: Vec<CopyChoice> = (0..inputs.len())
+				.filter(|i| decision.states[*i] == State::OtherVault)
+				.filter(|i| {
+					fetch(*i)
+						.summary()
+						.is_some_and(|copy| policy::check_revision(copy.revision, floor).is_ok())
+				})
+				.filter_map(|i| offer(Origin::Bucket(i), true))
+				.collect();
+			// A bucket the core finds behind may hold what was last verified
+			// there at the opening copy's revision or later, in other bytes,
+			// as when the local file was restored. It is not behind: it is
+			// another side, and the operator chooses.
+			let opens = order
+				.first()
+				.and_then(|origin| copy(*origin))
+				.map(|(_, _, summary)| summary);
+			let sides: Vec<CopyChoice> = (0..inputs.len())
+				.filter(|i| decision.states[*i] == State::Behind)
+				.filter(|i| {
+					fetch(*i)
+						.summary()
+						.zip(opens)
+						.is_some_and(|(found, opens)| buckets::not_behind(&found, &opens))
+				})
+				.filter_map(|i| offer(Origin::Bucket(i), false))
+				.collect();
+			if !strangers.is_empty() || !sides.is_empty() {
+				// Beside them, the copy this vault opens without a choice,
+				// which may be a bucket's rather than a stale one here. Each
+				// copy is offered once.
+				let reason = if sides.is_empty() {
+					DIFFERENT_VAULT_HELP
+				} else {
+					FORK_HELP
+				};
+				let mut copies: Vec<CopyChoice> = Vec::new();
+				for choice in order
+					.first()
+					.and_then(|origin| offer(*origin, false))
+					.into_iter()
+					.chain(sides)
+					.chain(strangers)
+				{
+					if !copies
+						.iter()
+						.any(|c| c.pick.digest() == choice.pick.digest())
+					{
+						copies.push(choice);
+					}
+				}
+				return Err(Refusal::Choose {
+					reason: reason.into(),
+					copies,
+				});
+			}
+			let records = (0..inputs.len())
+				.filter_map(|i| Some((name(i), decision.records[i]?)))
+				.collect();
+			Ok(Plan {
+				order: order
+					.into_iter()
+					.filter_map(|origin| copy(origin).map(|(bytes, at, _)| (bytes, at)))
+					.collect(),
+				states,
+				records,
+				picked: false,
+			})
+		}
+		Choice::Fork(sides) => Err(Refusal::Choose {
+			reason: FORK_HELP.into(),
+			copies: sides
+				.into_iter()
+				.filter_map(|side| offer(side, false))
+				.collect(),
+		}),
+		Choice::Rollback(stale) => {
+			let newest = stale
+				.into_iter()
+				.filter_map(|origin| copy(origin)?.2.revision)
+				.max();
+			Err(check_revision(newest, floor, db_name)
+				.err()
+				.unwrap_or_else(|| "Every copy found is older than one already opened here.".into())
+				.into())
+		}
+		Choice::Nothing => {
+			if let Some(err) = &gathered.paused {
+				return Err(err.clone().into());
+			}
+			for (profile, _, fetch) in &gathered.buckets {
+				match fetch {
+					Fetch::Unreachable(reason) => return Err(reason.clone().into()),
+					Fetch::Unreadable => {
+						return Err(format!(
+							"{profile} holds an object under this name that is not a readable vault."
+						)
+						.into());
+					}
+					_ => {}
+				}
+			}
+			Err(no_such_vault(db_name).into())
+		}
+	}
+}
+
+async fn open(
+	db_name: &str,
+	input: UnlockInput,
+	pick: Option<Pick>,
+) -> Result<OpenedVault, Refusal> {
 	if db_name.contains(['/', '\0']) {
 		return Err("Use a database name without path separators or NUL bytes.".into());
 	}
@@ -416,53 +870,47 @@ async fn open(db_name: &str, input: UnlockInput, adopt: bool) -> Result<OpenedVa
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
 		Err(_) => return Err("Cannot read local vault.".into()),
 	};
-	let local = local_bytes
+	let local_envelope = local_bytes
 		.as_deref()
 		.map(|bytes| parse_envelope(bytes, "Local"))
 		.transpose()?;
-	let download = async {
-		let (remote, fetched) = Remote::download(&dir, db_name).await?;
-		let bytes = fetched.bytes;
-		let fingerprint = bytes.as_deref().map(blake3::hash);
-		let envelope = bytes
-			.as_deref()
-			.map(|b| parse_envelope(b, "Remote"))
-			.transpose()?;
-		Ok::<_, String>((remote, envelope, fingerprint, bytes))
-	}
-	.await;
-	let (mut provider, mut remote, synced, remote_bytes) = match download {
-		Ok((provider, envelope, fingerprint, bytes)) => {
-			(Ok(provider), envelope, fingerprint, bytes)
-		}
-		Err(err) if local.is_some() => (Err(format!("Opened local copy. {err}")), None, None, None),
-		Err(err) => return Err(err),
-	};
-	// Unlock never creates (ADR 0018): a name found nowhere is most often
-	// a typing mistake, and creating there would hide it.
-	if local.is_none() && remote.is_none() {
-		return Err(no_such_vault(db_name));
-	}
-	// A rekey this device committed and has not uploaded: the remote is the
-	// predecessor it names, so it is withheld and the local copy opens
-	// alone, with uploads enabled to finish the rekey.
-	let pending_rekey = keys::reconcile_marker(db_name, local.as_ref(), synced);
+	let local = local_bytes
+		.zip(local_envelope.as_ref())
+		.map(|(bytes, envelope)| {
+			let summary = Summary::of(&bytes, envelope);
+			(Arc::new(bytes), summary)
+		});
+	let connect = buckets::remote_connect();
+	let gathered = buckets::gather(&dir, db_name, &connect).await;
+	// A rekey this device committed and has not uploaded everywhere: a
+	// bucket still holding the copy from before is behind, not another
+	// vault, and the next save writes over it.
+	let pending_rekey = keys::reconcile_marker(db_name, local_envelope.as_ref());
 	if pending_rekey.is_some() {
-		info("Finishing a rekey: the bucket still holds the copy from before it.");
-		remote = None;
+		info("Finishing a rekey: a bucket may still hold the copy from before it.");
 	}
-	// Adopting opens the bucket copy alone; the local file is touched only
-	// after that copy opened and passed the revision floor.
-	let local = if adopt {
-		if local.is_none() || remote.is_none() {
-			return Err("Adopting needs both a local and a bucket copy.".into());
-		}
-		None
-	} else {
-		local
-	};
-	// One derivation serves both copies, which share a salt and, except
-	// across a rekey, a cost; the password is wiped when the closure drops.
+	let lineage = Lineage::of(pending_rekey.as_ref());
+	let plan = plan(
+		db_name,
+		local.as_ref(),
+		&gathered,
+		last_seen_revision(db_name),
+		&lineage,
+		pick.as_ref(),
+	)?;
+	let copies = plan
+		.order
+		.iter()
+		.map(|(bytes, at)| {
+			let source = match at {
+				Where::Local => Source::Local,
+				Where::Bucket(_) => Source::Remote,
+			};
+			Ok((parse_envelope(bytes, "Bucket")?, source))
+		})
+		.collect::<Result<Vec<_>, String>>()?;
+	// One derivation serves every copy that shares a salt, a cost and key
+	// slots; the password is wiped when the closure drops.
 	let UnlockInput { password, pin } = input;
 	let pepper = load_pepper()?;
 	let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -495,67 +943,105 @@ async fn open(db_name: &str, input: UnlockInput, adopt: bool) -> Result<OpenedVa
 			Err(err) => Derived::Failed(err),
 		}
 	};
-	let unlocked = unlock(db_name, local, remote, KdfParams::BUILD_DEFAULT, derive).map_err(
-		|err| match err {
-			UnlockError::Open(_) => {
-				"Cannot decrypt vault. Check the master password and pepper.".to_owned()
-			}
-			UnlockError::Unavailable => {
-				"No enrolled security key answered. Plug in a key enrolled for this vault and unlock again.".to_owned()
-			}
-			UnlockError::DifferentVault => DIFFERENT_VAULT_HELP.to_owned(),
-			other => other.to_string(),
-		},
-	)?;
-	let database = unlocked.database;
-	match unlocked.source {
-		Source::New => info("New database created."),
-		Source::Local => info("Local database loaded."),
-		Source::Remote => info("Remote database loaded."),
-	}
-	if let Some(caution) = unlocked.caution {
-		let note = match caution {
-			Caution::OtherCopyFailed(Source::Remote) => {
-				"The remote copy failed authentication and may be corrupt or tampered with; opened the local copy."
-			}
-			Caution::OtherCopyFailed(_) => {
-				"The local copy failed authentication and may be corrupt or tampered with; opened the remote copy."
-			}
-			Caution::LegacyLocalOverVersionedRemote => {
-				"The local copy predates revisions and was opened; the remote copy carries a revision."
-			}
-		};
+	let opened = open_in_order(&copies, derive).map_err(|err| match err {
+		UnlockError::Open(_) => {
+			"Cannot decrypt vault. Check the master password and pepper.".to_owned()
+		}
+		UnlockError::Unavailable => {
+			"No enrolled security key answered. Plug in a key enrolled for this vault and unlock again.".to_owned()
+		}
+		other => other.to_string(),
+	})?;
+	let database = opened.database;
+	let (bytes, at) = &plan.order[opened.index];
+	info(match at {
+		Where::Local => "Local database loaded.",
+		Where::Bucket(_) => "Remote database loaded.",
+	});
+	let mut paused = (opened.index > 0).then(|| {
+		let note = "The first copy failed authentication and may be corrupt or tampered with; opened another.";
 		warn(note);
-		provider = Err(note.to_owned());
-	}
-	let opened = database.revision();
-	if let Err(err) = check_revision(opened, last_seen_revision(db_name), db_name) {
+		note.to_owned()
+	});
+	let revision = database.revision();
+	if let Err(err) = check_revision(revision, last_seen_revision(db_name), db_name) {
 		database.zeroize();
-		return Err(err);
+		return Err(err.into());
 	}
-	if let Some(revision) = opened {
+	// A bucket copy that opened, first in the order or chosen, becomes the
+	// local file, its exact bytes, before anything is recorded: this device
+	// then holds what it verifies, and still opens with every bucket off.
+	// The copy from before rotates into a generation; nothing is re-encoded.
+	let mut record = plan.picked || opened.index == 0;
+	if let Where::Bucket(profile) = at
+		&& record
+		&& local
+			.as_ref()
+			.is_none_or(|(_, summary)| summary.digest != sync::digest(bytes))
+		&& let Err(err) = to_file(bytes, db_name)
+	{
+		if plan.picked {
+			database.zeroize();
+			return Err(format!(
+				"The copy from {profile} could not be kept on this device ({err}). Nothing was changed."
+			)
+			.into());
+		}
+		let note = format!(
+			"The copy from {profile} could not be kept on this device ({err}). Uploads paused, and nothing recorded, until the next unlock."
+		);
+		warn(&note);
+		paused = Some(note);
+		record = false;
+	}
+	if let Some(revision) = revision {
 		remember_revision(db_name, revision);
 	}
 	// Imported files may have been renamed. Keep subsequent saves at the
 	// validated name the user opened, including for Android exports.
 	database.set_meta_entry(MetaEntry::new("db_name", db_name));
-	if adopt {
-		// The exact bucket bytes become the local file, rotating the copy
-		// from before into a generation once; nothing is re-encoded.
-		match &remote_bytes {
-			Some(bytes) if to_file(bytes, db_name).is_ok() => {}
-			_ => {
-				warn("The adopted copy could not be written locally; it will be on the next save.")
-			}
-		}
-		RekeyMarker::remove(db_name);
+	// What each bucket holds is recorded only when the copy the decision
+	// put first, or the one the operator chose, opened and is kept here.
+	if record
+		&& (plan.picked || !plan.records.is_empty())
+		&& let Ok(lines) = profiles::verified(&dir, db_name)
+		&& let Err(err) = profiles::write_verified(&dir, db_name, &lines_after(&plan, lines))
+	{
+		warn(&format!("Cannot record what the buckets hold: {err}"));
 	}
+	let mut rekey = pending_rekey;
+	if plan.picked && matches!(at, Where::Bucket(_)) {
+		// The chosen copy is now the local file: a pending change of the
+		// copy it replaced is over.
+		RekeyMarker::remove(db_name);
+		rekey = None;
+	}
+	let mut session = Session::new(dir, db_name, connect, gathered, &plan.states);
+	if paused.is_some() {
+		session.paused = paused;
+	}
+	session.set_base(Arc::clone(bytes));
 	Ok(OpenedVault {
 		database,
-		remote: provider,
-		synced: Arc::new(Mutex::new(synced)),
-		rekey: Arc::new(Mutex::new(pending_rekey)),
+		sync: Arc::new(Mutex::new(session)),
+		rekey: Arc::new(Mutex::new(rekey)),
 	})
+}
+
+/// The verified lines once a plan's copy opened. After a choice, a bucket
+/// switched off was last verified against copies the operator may just
+/// have set aside: its line is cleared, so switched on again it is checked
+/// from the start, never caught up over (ADR 0088).
+fn lines_after(plan: &Plan, mut lines: BTreeMap<String, Verified>) -> BTreeMap<String, Verified> {
+	if plan.picked {
+		for (name, line) in lines.iter_mut() {
+			if !plan.states.contains_key(name) && matches!(line, Verified::Object(_)) {
+				*line = Verified::Never;
+			}
+		}
+	}
+	lines.extend(plan.records.clone());
+	lines
 }
 
 /// Reads a vault file into memory, never more than the file budget plus
@@ -675,7 +1161,7 @@ fn to_file(dat: &[u8], db_name: &str) -> std::io::Result<()> {
 	write_atomic_keeping(&temp_path(db_name), &db_path(db_name), dat, GENERATIONS)
 }
 
-fn write_atomic(tmp_path: &Path, path: &Path, dat: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomic(tmp_path: &Path, path: &Path, dat: &[u8]) -> std::io::Result<()> {
 	write_atomic_keeping(tmp_path, path, dat, 0)
 }
 
@@ -972,5 +1458,455 @@ mod tests {
 		);
 		assert!(err.contains("~/.config/keptino/main.revision"));
 		assert!(check_revision(Some(5), Some(5), "main").is_ok());
+	}
+
+	mod plans {
+		//! The unlock's decision against memory buckets (ADR 0088).
+
+		use super::super::*;
+		use crate::storage::buckets::{Store, memory, tests::block_on};
+		use libkeptino::vault::KeyStore;
+
+		struct Fixture {
+			dir: PathBuf,
+			buckets: BTreeMap<String, Arc<memory::Bucket>>,
+			connect: buckets::Connect,
+		}
+
+		impl Fixture {
+			fn new(tag: &str, names: &[&str]) -> Self {
+				let dir =
+					env::temp_dir().join(format!("keptino-plan-{tag}-{}", std::process::id()));
+				let _ = fs::remove_dir_all(&dir);
+				fs::create_dir_all(&dir).unwrap();
+				let buckets: BTreeMap<String, Arc<memory::Bucket>> = names
+					.iter()
+					.map(|name| ((*name).to_owned(), Arc::new(memory::Bucket::new())))
+					.collect();
+				let reach = buckets.clone();
+				let connect: buckets::Connect = Arc::new(move |_: &Path, name: &str| {
+					reach
+						.get(name)
+						.map(|bucket| Store::Memory(Arc::clone(bucket)))
+						.ok_or_else(|| "not set up".to_owned())
+				});
+				let on: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+				profiles::write_switches(&dir, "main", &on).unwrap();
+				Self {
+					dir,
+					buckets,
+					connect,
+				}
+			}
+
+			fn put(&self, name: &str, bytes: &[u8]) {
+				*self.buckets[name].object.lock().unwrap() = Some(bytes.to_vec());
+			}
+
+			fn verified(&self, name: &str, bytes: &[u8]) {
+				let mut lines = profiles::verified(&self.dir, "main").unwrap();
+				lines.insert(name.to_owned(), Verified::Object(sync::digest(bytes)));
+				profiles::write_verified(&self.dir, "main", &lines).unwrap();
+			}
+
+			fn plan(
+				&self,
+				local: Option<&[u8]>,
+				floor: Option<u64>,
+				pick: Option<&Pick>,
+			) -> Result<Plan, Refusal> {
+				self.plan_after(local, floor, &Lineage::default(), pick)
+			}
+
+			fn plan_after(
+				&self,
+				local: Option<&[u8]>,
+				floor: Option<u64>,
+				lineage: &Lineage,
+				pick: Option<&Pick>,
+			) -> Result<Plan, Refusal> {
+				let gathered = block_on(buckets::gather(&self.dir, "main", &self.connect));
+				let local = local.map(|bytes| {
+					let envelope = Envelope::parse(bytes, KdfParams::BUILD_DEFAULT).unwrap();
+					(Arc::new(bytes.to_vec()), Summary::of(bytes, &envelope))
+				});
+				plan("main", local.as_ref(), &gathered, floor, lineage, pick)
+			}
+		}
+
+		impl Drop for Fixture {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.dir);
+			}
+		}
+
+		fn vault(salt: u8) -> Database {
+			Database::new(
+				SecretMemory::from_bytes(&[salt; 32]).unwrap(),
+				"main",
+				&[salt; 32],
+			)
+		}
+
+		fn encode(db: &Database) -> Vec<u8> {
+			db.encode(false, KdfParams::DEBUG).unwrap()
+		}
+
+		fn revision(bytes: &[u8]) -> Option<u64> {
+			Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
+				.unwrap()
+				.revision
+		}
+
+		fn picks(refusal: Refusal) -> (String, Vec<(Pick, bool)>) {
+			let Refusal::Choose { reason, copies } = refusal else {
+				panic!("expected a choice, got {refusal:?}");
+			};
+			(
+				reason,
+				copies
+					.into_iter()
+					.map(|copy| (copy.pick, copy.other_vault))
+					.collect(),
+			)
+		}
+
+		#[test]
+		fn a_change_that_descends_from_the_local_copy_opens_first_and_is_recorded() {
+			let fixture = Fixture::new("descends", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			let next = encode(&db);
+			fixture.verified("backblaze", &base);
+			fixture.verified("r2", &base);
+			fixture.put("backblaze", &next);
+			fixture.put("r2", &base);
+			let Ok(plan) = fixture.plan(Some(&base), revision(&base), None) else {
+				panic!("expected a plan");
+			};
+			let order: Vec<Where> = plan.order.iter().map(|(_, at)| at.clone()).collect();
+			assert_eq!(order, [Where::Bucket("backblaze".into()), Where::Local]);
+			assert_eq!(*plan.order[0].0, next);
+			assert_eq!(plan.states["backblaze"], State::Synced);
+			assert_eq!(plan.states["r2"], State::Behind);
+			assert_eq!(
+				plan.records["backblaze"],
+				Verified::Object(sync::digest(&next))
+			);
+			assert!(!plan.picked);
+		}
+
+		#[test]
+		fn two_buckets_changed_differently_offer_both_and_open_neither() {
+			let fixture = Fixture::new("fork", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			fixture.verified("backblaze", &base);
+			fixture.verified("r2", &base);
+			let ours = encode(&db);
+			fixture.put("backblaze", &ours);
+			// Another device's save from the same base: the same revision,
+			// other bytes.
+			let elsewhere = vault(1);
+			encode(&elsewhere);
+			let theirs = encode(&elsewhere);
+			fixture.put("r2", &theirs);
+			let refusal = fixture
+				.plan(Some(&base), revision(&base), None)
+				.err()
+				.unwrap();
+			let (reason, copies) = picks(refusal);
+			assert_eq!(reason, FORK_HELP);
+			assert_eq!(
+				copies,
+				[
+					(
+						Pick::Profile("backblaze".into(), sync::digest(&ours)),
+						false
+					),
+					(Pick::Profile("r2".into(), sync::digest(&theirs)), false)
+				]
+			);
+		}
+
+		#[test]
+		fn another_salt_in_a_bucket_offers_both_copies() {
+			let fixture = Fixture::new("stranger", &["r2"]);
+			let base = encode(&vault(1));
+			let other = vault(2);
+			let shown = encode(&other);
+			fixture.put("r2", &shown);
+			let refusal = fixture
+				.plan(Some(&base), revision(&base), None)
+				.err()
+				.unwrap();
+			let (reason, copies) = picks(refusal);
+			assert_eq!(reason, DIFFERENT_VAULT_HELP);
+			let r2 = Pick::Profile("r2".into(), sync::digest(&shown));
+			assert_eq!(
+				copies,
+				[
+					(Pick::Local(sync::digest(&base)), false),
+					(r2.clone(), true)
+				]
+			);
+			// Choosing the bucket's copy opens it alone, and records only
+			// the buckets holding exactly it.
+			let Ok(plan) = fixture.plan(Some(&base), revision(&base), Some(&r2)) else {
+				panic!("expected a plan");
+			};
+			assert!(plan.picked);
+			assert_eq!(plan.order.len(), 1);
+			assert_eq!(plan.order[0].1, Where::Bucket("r2".into()));
+			assert_eq!(plan.records.len(), 1);
+			// A copy that changed while the operator chose is refused, not
+			// opened in place of the one shown; so is a changed local copy.
+			fixture.put("r2", &encode(&other));
+			let refusal = fixture.plan(Some(&base), revision(&base), Some(&r2)).err();
+			assert!(
+				matches!(&refusal, Some(Refusal::Message(m)) if m.starts_with("The copy in r2 changed")),
+				"{refusal:?}"
+			);
+			let stale = Pick::Local(sync::digest(&shown));
+			let refusal = fixture
+				.plan(Some(&base), revision(&base), Some(&stale))
+				.err();
+			assert!(
+				matches!(&refusal, Some(Refusal::Message(m)) if m.starts_with("This device's copy changed")),
+				"{refusal:?}"
+			);
+		}
+
+		#[test]
+		fn choosing_one_side_leaves_another_at_its_revision_in_conflict() {
+			// r2 holds the local copy at revision 2; backblaze another save
+			// from the same base, also at revision 2.
+			let fixture = Fixture::new("sides", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			let ours = encode(&db);
+			fixture.verified("backblaze", &base);
+			fixture.verified("r2", &ours);
+			fixture.put("r2", &ours);
+			let elsewhere = vault(1);
+			encode(&elsewhere);
+			let theirs = encode(&elsewhere);
+			fixture.put("backblaze", &theirs);
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected the local copy to open");
+			};
+			assert_eq!(plan.states["backblaze"], State::Conflict);
+			// The operator opens backblaze's copy: r2 holds the side set
+			// aside, at the same revision, so it is no longer behind.
+			let pick = Pick::Profile("backblaze".into(), sync::digest(&theirs));
+			let Ok(plan) = fixture.plan(Some(&ours), revision(&ours), Some(&pick)) else {
+				panic!("expected a plan");
+			};
+			assert_eq!(plan.states["backblaze"], State::Synced);
+			assert_eq!(plan.states["r2"], State::Conflict);
+			assert_eq!(plan.records["r2"], Verified::Never);
+			assert_eq!(
+				plan.records["backblaze"],
+				Verified::Object(sync::digest(&theirs))
+			);
+			// A bucket switched off at the choice is checked from the start
+			// when switched on again; without a choice, lines stay.
+			let mut lines = BTreeMap::new();
+			lines.insert("aws".to_owned(), Verified::Object([5; 32]));
+			lines.insert("gcs".to_owned(), Verified::Absent);
+			let after = lines_after(&plan, lines.clone());
+			assert_eq!(after["aws"], Verified::Never);
+			assert_eq!(after["gcs"], Verified::Absent);
+			assert_eq!(after["r2"], Verified::Never);
+			let Ok(plain) = fixture.plan(Some(&ours), revision(&ours), None) else {
+				panic!("expected a plan");
+			};
+			assert_eq!(lines_after(&plain, lines.clone())["aws"], lines["aws"]);
+		}
+
+		#[test]
+		fn a_restored_local_copy_beside_another_side_asks_and_the_side_set_aside_stays() {
+			// r2 holds what was last verified there; the local file was
+			// restored to another copy at the same revision.
+			let fixture = Fixture::new("restored", &["r2"]);
+			let theirs = encode(&vault(1));
+			fixture.verified("r2", &theirs);
+			fixture.put("r2", &theirs);
+			let db = vault(1);
+			let ours = encode(&db);
+			let (reason, copies) = picks(
+				fixture
+					.plan(Some(&ours), revision(&ours), None)
+					.err()
+					.unwrap(),
+			);
+			assert_eq!(reason, FORK_HELP);
+			assert_eq!(
+				copies,
+				[
+					(Pick::Local(sync::digest(&ours)), false),
+					(Pick::Profile("r2".into(), sync::digest(&theirs)), false)
+				]
+			);
+			// The operator keeps the local copy: r2 is a conflict, and its
+			// line is cleared.
+			let Ok(plan) = fixture.plan(
+				Some(&ours),
+				revision(&ours),
+				Some(&Pick::Local(sync::digest(&ours))),
+			) else {
+				panic!("expected a plan");
+			};
+			assert_eq!(plan.states["r2"], State::Conflict);
+			let lines = lines_after(&plan, profiles::verified(&fixture.dir, "main").unwrap());
+			profiles::write_verified(&fixture.dir, "main", &lines).unwrap();
+			// A save a revision on leaves r2 as it is, and so does the next
+			// unlock, which opens without asking again.
+			let session = Arc::new(Mutex::new(Session::for_dir(
+				&fixture.dir,
+				"main",
+				Arc::clone(&fixture.connect),
+			)));
+			let next = encode(&db);
+			let report = block_on(buckets::save(
+				&session,
+				Arc::new(next.clone()),
+				&Lineage::default(),
+			));
+			assert!(report.synced.is_empty());
+			assert_eq!(
+				fixture.buckets["r2"].object.lock().unwrap().as_deref(),
+				Some(&theirs[..])
+			);
+			let Ok(plan) = fixture.plan(Some(&next), revision(&next), None) else {
+				panic!("expected the local copy to open");
+			};
+			assert_eq!(plan.order[0].1, Where::Local);
+			assert_eq!(plan.states["r2"], State::Conflict);
+		}
+
+		#[test]
+		fn beside_another_vault_the_copy_offered_is_the_one_that_would_open() {
+			let fixture = Fixture::new("stranger-newer", &["backblaze", "r2"]);
+			let db = vault(1);
+			let base = encode(&db);
+			fixture.verified("backblaze", &base);
+			// backblaze moved on from the copy here: that copy, not the
+			// stale local one, is offered beside the other vault.
+			let newer = encode(&db);
+			fixture.put("backblaze", &newer);
+			let stranger = encode(&vault(2));
+			fixture.put("r2", &stranger);
+			let (_, copies) = picks(
+				fixture
+					.plan(Some(&base), revision(&base), None)
+					.err()
+					.unwrap(),
+			);
+			assert_eq!(
+				copies,
+				[
+					(
+						Pick::Profile("backblaze".into(), sync::digest(&newer)),
+						false
+					),
+					(Pick::Profile("r2".into(), sync::digest(&stranger)), true)
+				]
+			);
+			// Another vault under the floor could not open: it is not
+			// offered, the vault opens, and the bucket stays held.
+			let fixture = Fixture::new("stranger-floor", &["r2"]);
+			let db = vault(1);
+			for _ in 0..5 {
+				encode(&db);
+			}
+			let base = encode(&db);
+			fixture.put("r2", &encode(&vault(2)));
+			let Ok(plan) = fixture.plan(Some(&base), revision(&base), None) else {
+				panic!("expected the vault to open");
+			};
+			assert_eq!(plan.order[0].1, Where::Local);
+			assert_eq!(plan.states["r2"], State::OtherVault);
+			assert!(plan.records.is_empty());
+		}
+
+		#[test]
+		fn a_pending_rekey_never_takes_another_vault_for_its_predecessor() {
+			// backblaze holds this vault from before a password change still
+			// pending; r2 was verified holding another vault, opened here
+			// before the operator chose this one.
+			let fixture = Fixture::new("rekey-stranger", &["backblaze", "r2"]);
+			let before = encode(&vault(1));
+			fixture.verified("backblaze", &before);
+			fixture.put("backblaze", &before);
+			let stranger = encode(&vault(2));
+			fixture.verified("r2", &stranger);
+			fixture.put("r2", &stranger);
+			let rekeyed = encode(&vault(3));
+			let lineage = Lineage {
+				predecessor: Some(sync::digest(&before)),
+				earlier_salts: vec![[1; SALT_SIZE]],
+			};
+			let (reason, copies) = picks(
+				fixture
+					.plan_after(Some(&rekeyed), revision(&rekeyed), &lineage, None)
+					.err()
+					.unwrap(),
+			);
+			assert_eq!(reason, DIFFERENT_VAULT_HELP);
+			assert_eq!(
+				copies,
+				[
+					(Pick::Local(sync::digest(&rekeyed)), false),
+					(Pick::Profile("r2".into(), sync::digest(&stranger)), true)
+				]
+			);
+			let Ok(plan) = fixture.plan_after(
+				Some(&rekeyed),
+				revision(&rekeyed),
+				&lineage,
+				Some(&Pick::Local(sync::digest(&rekeyed))),
+			) else {
+				panic!("expected a plan");
+			};
+			assert_eq!(plan.states["backblaze"], State::Behind);
+			assert_eq!(plan.states["r2"], State::OtherVault);
+		}
+
+		#[test]
+		fn copies_under_the_floor_are_a_rollback_and_nothing_anywhere_is_no_vault() {
+			let fixture = Fixture::new("floor", &["r2"]);
+			let old = encode(&vault(1));
+			let refusal = fixture.plan(Some(&old), Some(9), None).err().unwrap();
+			let Refusal::Message(message) = refusal else {
+				panic!("expected a message");
+			};
+			assert!(
+				message.contains("~/.config/keptino/main.revision"),
+				"{message}"
+			);
+			let refusal = fixture.plan(None, None, None).err().unwrap();
+			assert_eq!(refusal, Refusal::Message(no_such_vault("main")));
+			*fixture.buckets["r2"].reachable.lock().unwrap() = false;
+			let refusal = fixture.plan(None, None, None).err().unwrap();
+			assert_eq!(
+				refusal,
+				Refusal::Message("Could not reach memory storage.".into())
+			);
+		}
+
+		#[test]
+		fn with_every_switch_off_the_local_copy_opens_without_a_request() {
+			let fixture = Fixture::new("off", &["r2"]);
+			profiles::write_switches(&fixture.dir, "main", &[]).unwrap();
+			let base = encode(&vault(1));
+			let Ok(plan) = fixture.plan(Some(&base), revision(&base), None) else {
+				panic!("expected a plan");
+			};
+			assert_eq!(plan.order.len(), 1);
+			assert_eq!(plan.order[0].1, Where::Local);
+			assert!(plan.states.is_empty());
+			assert_eq!(*fixture.buckets["r2"].requests.lock().unwrap(), 0);
+		}
 	}
 }

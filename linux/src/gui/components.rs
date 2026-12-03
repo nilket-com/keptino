@@ -10,9 +10,11 @@ use crate::gui::paste_lines::paste_lines;
 use crate::gui::timed_copy::timed_copy;
 use crate::gui::{
 	messages::{InspectField, ListFilter, Message},
-	state::{GeneratorChoice, Inspect, KeysScreen, StoredFingerprint, StrengthForm},
+	state::{GeneratorChoice, Inspect, KeysScreen, StorageScreen, StoredFingerprint, StrengthForm},
 };
 use crate::storage::KdfParams;
+use crate::storage::buckets::Status;
+use crate::storage::persistence::{CopyChoice, Pick};
 use crate::{gui::colors, storage::PasswordEntry};
 use iced::{
 	Alignment, Background, Center, Color, Element, Fill, Font, Length, Padding,
@@ -57,6 +59,7 @@ const KEY: &[u8] = include_bytes!("icons/key.svg");
 const KEYPAD: &[u8] = include_bytes!("icons/keypad.svg");
 const LOCK: &[u8] = include_bytes!("icons/lock.svg");
 const REFRESH: &[u8] = include_bytes!("icons/refresh.svg");
+const STORAGE: &[u8] = include_bytes!("icons/storage.svg");
 
 const BOLD: Font = Font {
 	weight: font::Weight::Semibold,
@@ -106,6 +109,7 @@ pub fn title_bar<'a>(vault: Option<&str>) -> Element<'a, Message> {
 		bar = bar
 			.push(bar_icon(HEALTH, "Password health", Message::ShowHealth))
 			.push(bar_icon(KEY, "Password and keys", Message::ShowKeys))
+			.push(bar_icon(STORAGE, "Storage", Message::ShowStorage))
 			.push(bar_icon(LOCK, "Lock (Ctrl+L)", Message::Lock))
 			.push(
 				container(space::horizontal())
@@ -222,18 +226,39 @@ fn pipe<'a>() -> Element<'a, Message> {
 
 /// What the unlock screen shows besides the name and password.
 #[derive(Clone, Copy)]
-pub struct UnlockExtras {
+pub struct UnlockExtras<'a> {
 	/// The local copy carries key slots: ask for the key's PIN too.
 	pub has_slots: bool,
-	/// The bucket copy has another salt: offer to adopt it.
-	pub offer_adopt: bool,
+	/// Copies only the operator can choose between (ADR 0088).
+	pub choices: &'a [CopyChoice],
+}
+
+/// One copy offered at unlock, as a line: where it is, its revision and
+/// when it was saved.
+pub fn copy_label(choice: &CopyChoice) -> String {
+	let place = match &choice.pick {
+		Pick::Local(_) => "This device".to_owned(),
+		Pick::Profile(name, _) => name.clone(),
+	};
+	let revision = choice
+		.revision
+		.map_or_else(|| "no revision".to_owned(), |n| format!("revision {n}"));
+	let other = if choice.other_vault {
+		", another password"
+	} else {
+		""
+	};
+	format!(
+		"{place}: {revision}, saved {}{other}",
+		local_date(i64::try_from(choice.modified).ok())
+	)
 }
 
 pub fn unlock_screen<'a>(
 	db_name: &str,
 	db_password: &str,
 	db_pin: &str,
-	extras: UnlockExtras,
+	extras: UnlockExtras<'a>,
 	is_processing: &bool,
 	status: &'a str,
 ) -> Element<'a, Message> {
@@ -278,7 +303,7 @@ pub fn unlock_screen<'a>(
 				.on_submit(Message::AttemptUnlock),
 		));
 	}
-	let mut buttons = row![
+	let buttons = row![
 		filled_button_sized(
 			if *is_processing {
 				"Unlocking"
@@ -296,21 +321,29 @@ pub fn unlock_screen<'a>(
 		),
 	]
 	.spacing(12);
-	if extras.offer_adopt {
-		buttons = buttons.push(outline_button(
-			"Adopt bucket copy",
-			Message::AdoptRemote,
-			colors::AMBER,
-			colors::AMBER,
-		));
-	}
 	fields = fields
 		.push(space::vertical().height(4))
-		.push(row![space::horizontal().width(LABEL_WIDTH + 12), buttons])
-		.push(
-			container(text(status).size(14).color(colors::SKY))
-				.padding(Padding::ZERO.left(LABEL_WIDTH + 12)),
+		.push(row![space::horizontal().width(LABEL_WIDTH + 12), buttons]);
+	for (index, choice) in extras.choices.iter().enumerate() {
+		fields = fields.push(
+			row![
+				space::horizontal().width(LABEL_WIDTH + 12),
+				outline_button(
+					"Open",
+					Message::OpenCopy(index),
+					colors::AMBER,
+					colors::AMBER
+				),
+				text(copy_label(choice)).size(14).color(colors::TEXT),
+			]
+			.spacing(12)
+			.align_y(Center),
 		);
+	}
+	fields = fields.push(
+		container(text(status).size(14).color(colors::SKY))
+			.padding(Padding::ZERO.left(LABEL_WIDTH + 12)),
+	);
 	let panel = container(center(fields)).width(Fill).height(Fill);
 	column![title_bar(None), panel].into()
 }
@@ -2440,6 +2473,133 @@ pub fn inspect_screen<'a>(inspect: &'a Inspect, status: &'a str) -> Element<'a, 
 
 /// The health report in place of the editor: four lists, names and figures
 /// only, and the way back.
+/// A bucket's state as the Storage panel says it (ADR 0088).
+pub fn storage_line(status: &Status) -> String {
+	let other = |copy: &Option<crate::storage::buckets::Other>| match copy {
+		Some(copy) => format!(
+			"{}, saved {}",
+			copy.revision
+				.map_or_else(|| "no revision".to_owned(), |n| format!("revision {n}")),
+			local_date(i64::try_from(copy.modified).ok())
+		),
+		None => "an object that is not a vault".to_owned(),
+	};
+	match status {
+		Status::Off => "Off.".into(),
+		Status::Synced(Some(revision)) => format!("Synced at revision {revision}."),
+		Status::Synced(None) => "Synced.".into(),
+		Status::Behind => "Behind. Caught up at the next save.".into(),
+		Status::Pending(reason) => format!("Pending: {reason} Retried at the next save."),
+		Status::Conflict(copy) => {
+			format!("Holds {}, not the copy last synced here.", other(copy))
+		}
+		Status::OtherVault(copy) => {
+			format!("Holds another vault under this name: {}.", other(copy))
+		}
+	}
+}
+
+/// The Storage panel: a switch and a status line for each profile, for
+/// the open vault (ADR 0088).
+pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element<'a, Message> {
+	let mut body = column![
+		text("Storage").size(22).font(BOLD).color(colors::TEXT),
+		text("Choose the buckets this vault syncs with. Keys stay in setup.sh.")
+			.size(14)
+			.color(colors::MUTED),
+	]
+	.spacing(10);
+	if screen.rows.is_empty() {
+		body = body.push(
+			text("No bucket is set up on this device. Run setup.sh --configure-storage PROVIDER.")
+				.size(14)
+				.color(colors::AMBER),
+		);
+	}
+	for row in &screen.rows {
+		let name = match row.provider {
+			Some(provider) if provider != row.profile => format!("{} ({provider})", row.profile),
+			_ => row.profile.clone(),
+		};
+		let profile = row.profile.clone();
+		let on = row.on;
+		let mut switch = checkbox(on).label(name).text_size(15);
+		if !screen.busy {
+			switch = switch.on_toggle(move |now| Message::StorageSwitch(profile.clone(), now));
+		}
+		let color = match row.status {
+			Status::Off | Status::Synced(_) => colors::MUTED,
+			Status::Behind | Status::Pending(_) => colors::SKY,
+			Status::Conflict(_) | Status::OtherVault(_) => colors::AMBER,
+		};
+		let mut actions = row![].spacing(10);
+		if matches!(
+			row.status,
+			Status::Conflict(Some(_)) | Status::OtherVault(Some(_))
+		) {
+			actions = actions.push(outline_button(
+				"Open this copy",
+				Message::StorageOpenCopy(row.profile.clone()),
+				colors::COBALT,
+				colors::TEXT,
+			));
+		}
+		if row.replaceable {
+			if screen.confirm_replace.as_deref() == Some(row.profile.as_str()) {
+				actions = actions
+					.push(outline_button(
+						"Replace it",
+						Message::StorageReplaceConfirmed,
+						colors::AMBER,
+						colors::AMBER,
+					))
+					.push(outline_button(
+						"Keep it",
+						Message::StorageReplaceCanceled,
+						colors::COBALT,
+						colors::TEXT,
+					));
+			} else {
+				actions = actions.push(outline_button(
+					"Replace with this device's copy",
+					Message::StorageReplace(row.profile.clone()),
+					colors::AMBER,
+					colors::AMBER,
+				));
+			}
+		}
+		body = body.push(
+			column![
+				switch,
+				container(text(storage_line(&row.status)).size(14).color(color))
+					.padding(Padding::ZERO.left(28)),
+				container(actions).padding(Padding::ZERO.left(28)),
+			]
+			.spacing(4),
+		);
+	}
+	body = body.push(
+		text(format!(
+			"Vaults without switches of their own sync with {}. Add a bucket with setup.sh --add-profile NAME PROVIDER; change one's key with --configure-storage NAME --replace-key.",
+			screen.default
+		))
+		.size(13)
+		.color(colors::MUTED),
+	);
+	let button_bar = row![
+		outline_button("Back", Message::HideStorage, colors::COBALT, colors::TEXT),
+		space::horizontal(),
+	]
+	.spacing(10)
+	.padding([12, 16])
+	.align_y(Center);
+	let body = container(scrollable(body.padding(Padding::ZERO.right(12))).height(Fill))
+		.padding([16, 16])
+		.width(Fill)
+		.height(Fill);
+	column![title_bar(None), body, button_bar, status_line(status, &[])].into()
+}
+
 pub fn health_screen<'a>(report: &'a health::Report, status: &'a str) -> Element<'a, Message> {
 	let mut lines = column![
 		text("Password health")
@@ -2930,7 +3090,7 @@ fn timestamps(entry: &PasswordEntry) -> [String; 2] {
 }
 
 /// Seconds since the Unix epoch as a local date and time, or "unknown".
-fn local_date(seconds: Option<i64>) -> String {
+pub(crate) fn local_date(seconds: Option<i64>) -> String {
 	seconds
 		.and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
 		.map(|instant| {

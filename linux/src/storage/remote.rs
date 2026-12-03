@@ -1,4 +1,4 @@
-use super::secret::SecretMemory;
+use super::{profiles, secret::SecretMemory};
 use base64ct::{Base64, Encoding};
 use libkeptino::s3;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -19,7 +19,7 @@ const BACKBLAZE_NATIVE: &str =
 	"Backblaze now uses its S3-compatible API. Run setup with --configure-storage backblaze.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provider {
+pub(super) enum Provider {
 	Backblaze,
 	Aws,
 	Gcs,
@@ -29,22 +29,18 @@ enum Provider {
 }
 
 impl Provider {
-	fn selected(dir: &Path) -> Result<Self> {
-		match fs::read_to_string(dir.join("storage-provider")) {
-			Ok(name) => match name.trim_end_matches('\n') {
-				"backblaze" => Ok(Self::Backblaze),
-				"aws" => Ok(Self::Aws),
-				"gcs" => Ok(Self::Gcs),
-				"r2" => Ok(Self::R2),
-				"s3" => Ok(Self::S3),
-				_ => Err("Unknown storage provider. Run setup with --configure-storage.".into()),
-			},
-			Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::Backblaze),
-			Err(_) => Err("Cannot read the storage provider setting.".into()),
+	fn parse(name: &str) -> Option<Self> {
+		match name {
+			"backblaze" => Some(Self::Backblaze),
+			"aws" => Some(Self::Aws),
+			"gcs" => Some(Self::Gcs),
+			"r2" => Some(Self::R2),
+			"s3" => Some(Self::S3),
+			_ => None,
 		}
 	}
 
-	fn name(self) -> &'static str {
+	pub(super) fn name(self) -> &'static str {
 		match self {
 			Self::Backblaze => "backblaze",
 			Self::Aws => "aws",
@@ -52,28 +48,6 @@ impl Provider {
 			Self::R2 => "r2",
 			Self::S3 => "s3",
 		}
-	}
-
-	/// Hash of the encrypted credential file as written by setup.
-	fn credential_file_hash(self, dir: &Path) -> Result<blake3::Hash> {
-		let encrypted = fs::read(dir.join(format!("{}.cred", self.name())))
-			.map_err(|_| format!("Cannot read the {} credential file.", self.name()))?;
-		Ok(blake3::hash(&encrypted))
-	}
-
-	fn credentials(self, dir: &Path) -> Result<Zeroizing<Vec<u8>>> {
-		let name = self.name();
-		let output = Command::new(super::SYSTEMD_CREDS)
-			.args(["decrypt", "--user", &format!("--name={name}")])
-			.arg(dir.join(format!("{name}.cred")))
-			.arg("-")
-			.output()
-			.map_err(|_| "Cannot run systemd-creds.")?;
-		let bytes = Zeroizing::new(output.stdout);
-		if !output.status.success() {
-			return Err(format!("Cannot decrypt {name} credentials."));
-		}
-		Ok(bytes)
 	}
 
 	async fn request(
@@ -231,8 +205,65 @@ impl Provider {
 	}
 }
 
+/// Hash of a profile's encrypted credential file as written by setup.
+fn credential_file_hash(dir: &Path, profile: &str) -> Result<blake3::Hash> {
+	let encrypted = fs::read(dir.join(profiles::credential_file(profile))).map_err(|err| {
+		if err.kind() == io::ErrorKind::NotFound {
+			format!("The {profile} profile is not set up. Run setup with --configure-storage {profile} or --add-profile.")
+		} else {
+			format!("Cannot read the {profile} credential file.")
+		}
+	})?;
+	Ok(blake3::hash(&encrypted))
+}
+
+/// A profile's provider and credential fields. A built-in profile's
+/// credential holds the fields alone; an added one's starts with its
+/// provider's name and a NUL, authenticated with the rest (ADR 0088).
+fn profile_credential(dir: &Path, profile: &str) -> Result<(Provider, Zeroizing<Vec<u8>>)> {
+	if !profiles::valid_name(profile) {
+		return Err(BAD_CREDENTIAL.into());
+	}
+	let name = profiles::credential_name(profile);
+	let output = Command::new(super::SYSTEMD_CREDS)
+		.args(["decrypt", "--user", &format!("--name={name}")])
+		.arg(dir.join(profiles::credential_file(profile)))
+		.arg("-")
+		.output()
+		.map_err(|_| "Cannot run systemd-creds.")?;
+	let plain = Zeroizing::new(output.stdout);
+	if !output.status.success() {
+		return Err(format!("Cannot decrypt {profile} credentials."));
+	}
+	if let Some(provider) = Provider::parse(profile) {
+		return Ok((provider, plain));
+	}
+	split_provider(&plain)
+}
+
+/// The provider named at the start of an added profile's credential, and
+/// the fields after it.
+fn split_provider(plain: &[u8]) -> Result<(Provider, Zeroizing<Vec<u8>>)> {
+	let split = plain.iter().position(|b| *b == 0).ok_or(BAD_CREDENTIAL)?;
+	let provider = std::str::from_utf8(&plain[..split])
+		.ok()
+		.and_then(Provider::parse)
+		.ok_or(BAD_CREDENTIAL)?;
+	Ok((provider, Zeroizing::new(plain[split + 1..].to_vec())))
+}
+
+/// Why an upload did not land.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UploadError {
+	/// The store refused the precondition: the object is not what was
+	/// fetched.
+	Changed,
+	Failed(String),
+}
+
 /// What a fetch of the remote object came back with: the vault bytes, if
 /// any, and the entity tag a later upload may condition on.
+#[derive(Clone)]
 pub(super) struct Fetched {
 	pub bytes: Option<Vec<u8>>,
 	pub etag: Option<String>,
@@ -308,9 +339,6 @@ async fn bounded_body(mut resp: Response, what: &str) -> Result<Vec<u8>> {
 	Ok(body)
 }
 
-/// An upload's precondition failed: the object is not what was fetched.
-pub(super) const REMOTE_CHANGED: &str = "The remote vault changed since this session synced it. Saved locally only; unlock again to load the newer copy before uploading.";
-
 /// The storage session opened with this vault. The API credential is
 /// decrypted once at unlock and kept in secret memory, so a save spawns no
 /// helper and passes no plaintext through a pipe. The encrypted file is
@@ -318,35 +346,40 @@ pub(super) const REMOTE_CHANGED: &str = "The remote vault changed since this ses
 /// noticed and forces a fresh unlock.
 #[derive(Clone)]
 pub(super) struct Remote {
+	profile: String,
 	provider: Provider,
 	credential: Arc<SecretMemory>,
 	credential_file: blake3::Hash,
 }
 
 impl Remote {
-	pub(super) async fn download(dir: &Path, db_name: &str) -> Result<(Self, Fetched)> {
-		let provider = Provider::selected(dir)?;
-		let credential_file = provider.credential_file_hash(dir)?;
-		let credentials = provider.credentials(dir)?;
+	/// Decrypts a profile's credential into secret memory for the session.
+	pub(super) fn connect(dir: &Path, profile: &str) -> Result<Self> {
+		let credential_file = credential_file_hash(dir, profile)?;
+		let (provider, credentials) = profile_credential(dir, profile)?;
 		let credential = SecretMemory::new(credentials.len().max(1))
 			.and_then(|memory| memory.write(0, &credentials).map(|()| memory))
 			.map_err(|_| "Cannot hold the storage credential in secret memory.")?;
-		let remote = Self {
+		Ok(Self {
+			profile: profile.to_owned(),
 			provider,
 			credential: Arc::new(credential),
 			credential_file,
-		};
-		let fetched = provider.download(&credentials, db_name).await?;
-		Ok((remote, fetched))
+		})
+	}
+
+	pub(super) fn provider(&self) -> Provider {
+		self.provider
 	}
 
 	/// The session credential, after checking that setup has not replaced
-	/// the provider or its credential file since unlock.
+	/// the profile's credential file since unlock.
 	fn session_credentials(&self, dir: &Path) -> Result<Zeroizing<Vec<u8>>> {
-		if Provider::selected(dir)? != self.provider
-			|| self.provider.credential_file_hash(dir)? != self.credential_file
-		{
-			return Err("Storage configuration changed. Unlock again before syncing.".into());
+		if credential_file_hash(dir, &self.profile)? != self.credential_file {
+			return Err(format!(
+				"The {} credential changed. Unlock again before syncing with it.",
+				self.profile
+			));
 		}
 		// A short-lived copy: the mapping's lock must not be held across a request.
 		let mapped = self
@@ -371,8 +404,8 @@ impl Remote {
 		db_name: &str,
 		bytes: &[u8],
 		precondition: Precondition<'_>,
-	) -> Result<()> {
-		let credentials = self.session_credentials(dir)?;
+	) -> std::result::Result<(), UploadError> {
+		let credentials = self.session_credentials(dir).map_err(UploadError::Failed)?;
 		let response = self
 			.provider
 			.request(
@@ -381,7 +414,8 @@ impl Remote {
 				Some(Base64::encode_string(bytes)),
 				precondition,
 			)
-			.await?;
+			.await
+			.map_err(UploadError::Failed)?;
 		// 412 is the precondition failing; S3 may answer 409 to a conditional
 		// write that lost a race, or 404 to If-Match on an object deleted
 		// meanwhile. Each means the object is not what was fetched.
@@ -390,14 +424,14 @@ impl Remote {
 				response.status(),
 				StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT | StatusCode::NOT_FOUND
 			) {
-			return Err(REMOTE_CHANGED.into());
+			return Err(UploadError::Changed);
 		}
 		if !response.status().is_success() {
-			return Err(format!(
+			return Err(UploadError::Failed(format!(
 				"{} upload failed (HTTP {}).",
 				self.provider.name(),
 				response.status().as_u16()
-			));
+			)));
 		}
 		Ok(())
 	}
@@ -674,6 +708,19 @@ mod tests {
 			.err()
 			.unwrap();
 		assert_eq!(err, BACKBLAZE_NATIVE);
+	}
+
+	#[test]
+	fn an_added_profile_names_its_provider_before_its_fields() {
+		let (provider, fields) =
+			split_provider(b"backblaze\0vaults\0us-west-002\0id\0key").unwrap();
+		assert_eq!(provider, Provider::Backblaze);
+		assert_eq!(fields.as_slice(), b"vaults\0us-west-002\0id\0key");
+		let (provider, _) = split_provider(b"s3\0https://h\0b\0r\0i\0k").unwrap();
+		assert_eq!(provider, Provider::S3);
+		for plain in [&b"ftp\0vaults\0r\0i\0k"[..], b"vaults", b"", b"\0vaults"] {
+			assert_eq!(split_provider(plain).err().as_deref(), Some(BAD_CREDENTIAL));
+		}
 	}
 
 	#[test]

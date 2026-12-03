@@ -1,6 +1,8 @@
+pub mod buckets;
 mod drill;
 pub mod keys;
 pub mod persistence;
+pub mod profiles;
 mod remote;
 mod secret;
 pub mod strength;

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the Linux head against a RustFS single node through the `s3`
-# provider: missing object, upload, download, overwrite, a save refused
-# because the object changed underneath, and the oversize bound. Three ways:
+# provider: missing object, upload, download, overwrite, the bucket's
+# switch off and on again (ADR 0088), a save refused because the object
+# changed underneath, and the oversize bound. Three ways:
 #   ./linux/rustfs-check.sh                  a node on this machine over
 #                                            loopback HTTP (debug build only)
 #   ./linux/rustfs-check.sh --remote HOST    a node started over ssh on HOST
@@ -194,7 +195,13 @@ fi
 say 'Download: the same vault opens from the bucket alone'
 rm "$work/home/.config/keptino/$db.keptino" "$work/home/.config/keptino/$db.revision"
 linux read "$db" "$password" | grep -q '"first"' || { echo "remote copy did not open"; cat "$work/linux.log"; exit 1; }
-ok 'the bucket copy opened without a local file'
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+# The object is the vault in base64; the local file is the vault itself.
+base64 -d "$work/curl.out" | cmp -s - "$work/home/.config/keptino/$db.keptino" || { echo "the opened bucket copy was not kept on this device"; exit 1; }
+: >"$work/home/.config/keptino/$db.storage"
+linux read "$db" "$password" | grep -q '"first"' || { echo "the kept copy did not open with every switch off"; tail -5 "$work/linux.log"; exit 1; }
+rm "$work/home/.config/keptino/$db.storage"
+ok 'the bucket copy opened without a local file, was kept here byte for byte, and opens with every switch off'
 
 say 'Overwrite: a second save replaces the object'
 printf '[{"name":"second","username":"b","password":"two"}]' | linux write "$db" "$password"
@@ -202,6 +209,20 @@ code=$(aws_curl GET "$endpoint/$bucket/$db.keptino")
 [[ $code == 200 ]] && ! cmp -s "$work/curl.out" "$work/first.b64" || { echo "overwrite failed: HTTP $code"; exit 1; }
 linux read "$db" "$password" | grep -q '"second"' || { echo "overwritten copy did not open"; exit 1; }
 ok 'overwrite landed and reopens'
+
+say 'Switches: with every switch off a save stays here; switched on again, the bucket catches up'
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/synced.b64"
+: >"$work/home/.config/keptino/$db.storage"
+printf '[{"name":"offline","username":"d","password":"four"}]' | linux write "$db" "$password"
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+cmp -s "$work/curl.out" "$work/synced.b64" || { echo "a save with every switch off reached the bucket"; exit 1; }
+printf 's3\n' >"$work/home/.config/keptino/$db.storage"
+printf '[]' | linux write "$db" "$password"
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+! cmp -s "$work/curl.out" "$work/synced.b64" || { echo "the bucket was not caught up"; exit 1; }
+rm "$work/home/.config/keptino/$db.keptino"
+linux read "$db" "$password" | grep -q '"offline"' || { echo "the caught-up copy lacks the edit saved while off"; exit 1; }
+ok 'switched off, the save stayed here; switched on, the bucket caught up'
 
 say 'Conflict: an object changed between the open and the save is not overwritten'
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/before.b64"
@@ -211,7 +232,7 @@ printf '[{"name":"third","username":"c","password":"three"}]' | KEPTINO_INTEROP_
 rc=$?
 set -e
 [[ $rc == 3 ]] || { echo "the conflicting write was not refused (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
-grep -q "changed since this session synced it" "$work/linux.log" || { echo "the refusal did not name the conflict"; tail -5 "$work/linux.log"; exit 1; }
+grep -q "s3 holds a copy not synced here" "$work/linux.log" || { echo "the refusal did not name the conflict"; tail -5 "$work/linux.log"; exit 1; }
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
 cmp -s "$work/curl.out" "$work/first.b64" || { echo "the planted copy was overwritten"; exit 1; }
 ok 'the save over a changed object stayed local'

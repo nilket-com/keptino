@@ -12,10 +12,13 @@ if (( EUID == 0 )); then
     exit 1
 fi
 
-# Remote storage providers for vault sync. The active one is named in
-# ~/.config/keptino/storage-provider (identifier plus newline); an absent file
-# means the legacy Backblaze configuration. Each provider keeps its own
-# <provider>.cred, encrypted by systemd-creds --user --name=<provider>.
+# Remote storage for vault sync, as profiles (ADR 0088). A built-in profile is
+# named for its provider and keeps <provider>.cred, encrypted by systemd-creds
+# --user --name=<provider>. An added profile NAME keeps storage-NAME.cred under
+# the name storage-NAME, its plaintext the provider's name and a NUL before the
+# provider's fields. The profile vaults without switches of their own sync with
+# is named in ~/.config/keptino/storage-provider (identifier plus newline); an
+# absent file means Backblaze. The app switches profiles on and off per vault.
 #   backblaze: bucket, region, application key ID, key     (4 NUL-separated fields;
 #              the S3-compatible API, ADR 0085)
 #   aws:       bucket, region, access key ID, secret        (4 NUL-separated fields)
@@ -25,8 +28,11 @@ providers=(backblaze aws gcs r2 s3)
 provider_file_name=storage-provider
 
 usage() {
-    printf 'Usage: %s [--reset-backblaze|--restore-pepper|--configure-storage PROVIDER]\n' "$0"
-    printf 'PROVIDER is one of: backblaze (default), aws, gcs, r2\n'
+    printf 'Usage: %s [--reset-backblaze | --restore-pepper | --list-storage\n' "$0"
+    printf '        | --configure-storage NAME [--replace-key]\n'
+    printf '        | --add-profile NAME PROVIDER [--replace-key]]\n'
+    printf 'PROVIDER is one of: backblaze (default), aws, gcs, r2, s3\n'
+    printf 'NAME is a provider, or a profile added with --add-profile.\n'
 }
 
 fail() {
@@ -40,6 +46,38 @@ is_provider() {
         [[ $candidate == "$provider" ]] && return 0
     done
     return 1
+}
+
+# A name for an added profile: 1 to 32 lowercase letters, digits and hyphens,
+# starting with a letter.
+valid_profile_name() {
+    [[ $1 =~ ^[a-z][a-z0-9-]{0,31}$ ]]
+}
+
+# The systemd-creds name, and file stem, of a profile's credential.
+credential_name_of() {
+    if is_provider "$1"; then
+        printf '%s' "$1"
+    else
+        printf 'storage-%s' "$1"
+    fi
+}
+
+# Sets profile_provider to the provider of profile $1: its own name for a
+# built-in profile, the first field of an added one's credential. Only that
+# field is read into the shell; the rest of the plaintext is discarded.
+profile_provider() {
+    local name=$1 credential
+    profile_provider=
+    if is_provider "$name"; then
+        profile_provider=$name
+        return 0
+    fi
+    credential="$config_dir/storage-$name.cred"
+    [[ -e $credential ]] || return 1
+    IFS= read -r -d '' profile_provider \
+        < <(systemd-creds decrypt --user --name="storage-$name" "$credential" - 2>/dev/null) || return 1
+    is_provider "$profile_provider"
 }
 
 provider_label() {
@@ -145,8 +183,11 @@ backblaze_region() {
     location=$value
 }
 
+# Asks for a provider's fields and saves them as the credential named $2,
+# default the provider's own name. An added profile passes its provider as $3,
+# written before the fields.
 provision_object_store() {
-    local provider=$1 bucket location key_id secret
+    local provider=$1 name=${2:-$1} prefix=${3:-} bucket location key_id secret
     printf 'Provisioning %s credentials...\n' "$(provider_label "$provider")"
     provider_hint "$provider"
     ask_field bucket "Enter bucket name:" yes
@@ -174,15 +215,18 @@ provision_object_store() {
     esac
     ask_field key_id "Enter access key ID:"
     ask_field secret "Enter secret access key:"
-    printf '%s\0%s\0%s\0%s' "$bucket" "$location" "$key_id" "$secret" | encrypt_credential "$provider"
+    {
+        [[ -z $prefix ]] || printf '%s\0' "$prefix"
+        printf '%s\0%s\0%s\0%s' "$bucket" "$location" "$key_id" "$secret"
+    } | encrypt_credential "$name"
     unset key_id secret
-    mv -- "$temp_dir/$provider.cred" "$config_dir/$provider.cred"
+    mv -- "$temp_dir/$name.cred" "$config_dir/$name.cred"
 }
 
 # An S3-compatible store of the user's own: the endpoint is part of the
 # credential, so one provider name covers RustFS, MinIO and the rest.
 provision_s3() {
-    local endpoint bucket region key_id secret
+    local name=${1:-s3} prefix=${2:-} endpoint bucket region key_id secret
     printf 'Provisioning S3-compatible endpoint credentials...\n'
     provider_hint s3
     ask_field endpoint "Enter endpoint URL (https://host or https://host:port):" yes
@@ -197,17 +241,111 @@ provision_s3() {
     validate_dns_label 'region' "$region" 'us-east-1'
     ask_field key_id "Enter access key ID:"
     ask_field secret "Enter secret access key:"
-    printf '%s\0%s\0%s\0%s\0%s' "$endpoint" "$bucket" "$region" "$key_id" "$secret" | encrypt_credential s3
+    {
+        [[ -z $prefix ]] || printf '%s\0' "$prefix"
+        printf '%s\0%s\0%s\0%s\0%s' "$endpoint" "$bucket" "$region" "$key_id" "$secret"
+    } | encrypt_credential "$name"
     unset key_id secret
-    mv -- "$temp_dir/s3.cred" "$config_dir/s3.cred"
+    mv -- "$temp_dir/$name.cred" "$config_dir/$name.cred"
 }
 
+# provision_provider PROVIDER [CREDENTIAL_NAME PREFIX]
 provision_provider() {
     case $1 in
-        backblaze|aws|gcs|r2) provision_object_store "$1" ;;
-        s3) provision_s3 ;;
+        backblaze|aws|gcs|r2) provision_object_store "$1" "${2:-$1}" "${3:-}" ;;
+        s3) provision_s3 "${2:-s3}" "${3:-}" ;;
         *) fail "Unknown storage provider: $1" ;;
     esac
+}
+
+# Returns 0 when a profile's credential decrypts and has its provider's field
+# count, one more for an added profile's provider field; the plaintext only
+# ever crosses a pipe, never a file or argv.
+credential_format_ok() {
+    local name=$1 credential=$2 expected_separators separators
+    profile_provider "$name" || return 1
+    case $profile_provider in
+        s3) expected_separators=4 ;;
+        *) expected_separators=3 ;;
+    esac
+    is_provider "$name" || expected_separators=$((expected_separators + 1))
+    separators=$(systemd-creds decrypt --user --name="$(credential_name_of "$name")" "$credential" - 2>/dev/null | tr -dc '\0' | wc -c) || return 1
+    (( separators == expected_separators ))
+}
+
+# --configure-storage NAME: reuses a saved credential that reads, asks for the
+# key only when there is none or --replace-key was given, then makes NAME the
+# profile vaults without switches of their own sync with.
+configure_storage() {
+    local name=$1 replace=$2 cname credential
+    cname=$(credential_name_of "$name")
+    credential="$config_dir/$cname.cred"
+    if [[ $replace == no && -e $credential ]] && credential_format_ok "$name" "$credential"; then
+        printf 'Reusing the saved %s credential.\n' "$name"
+    elif is_provider "$name"; then
+        provision_provider "$name"
+    elif [[ $replace == yes ]] && profile_provider "$name"; then
+        provision_provider "$profile_provider" "$cname" "$profile_provider"
+    else
+        fail "No readable profile named $name. Add it with $0 --add-profile $name PROVIDER."
+    fi
+    select_storage_provider "$name"
+    printf 'Vaults without switches of their own now sync with %s. Pepper unchanged.\n' "$name"
+}
+
+# --add-profile NAME PROVIDER: saves a further bucket of any provider, such as
+# a second Backblaze bucket. The default is left as it is.
+add_profile() {
+    local name=$1 provider=$2 replace=$3
+    if is_provider "$name" || ! valid_profile_name "$name"; then
+        fail "Invalid profile name '$name': use 1 to 32 lowercase letters, digits and hyphens, starting with a letter, other than ${providers[*]}."
+    fi
+    is_provider "$provider" || fail "Unknown storage provider '$provider'. Expected one of: ${providers[*]}."
+    if [[ -e "$config_dir/storage-$name.cred" && $replace == no ]]; then
+        fail "A profile named $name exists. Pass --replace-key to enter its key again."
+    fi
+    provision_provider "$provider" "storage-$name" "$provider"
+    printf 'Profile %s (%s) saved. Switch it on for a vault in the Storage panel.\n' \
+        "$name" "$(provider_label "$provider")"
+}
+
+# --list-storage: the profiles, the default, and each vault's own switches.
+list_storage() {
+    local file name label
+    read_storage_provider
+    printf 'Profiles:\n'
+    for file in "$config_dir"/*.cred; do
+        [[ -e $file ]] || continue
+        name=${file##*/}
+        name=${name%.cred}
+        if [[ $name == storage-* ]]; then
+            name=${name#storage-}
+            valid_profile_name "$name" && ! is_provider "$name" || continue
+        else
+            is_provider "$name" || continue
+        fi
+        if profile_provider "$name"; then
+            label=$(provider_label "$profile_provider")
+        else
+            label='unreadable'
+        fi
+        if [[ $name == "$active_provider" ]]; then
+            label="$label, the default"
+        fi
+        printf '  %s (%s)\n' "$name" "$label"
+    done
+    printf 'Vaults with switches of their own:\n'
+    for file in "$config_dir"/*.storage; do
+        [[ -e $file ]] || continue
+        name=${file##*/}
+        name=${name%.storage}
+        if [[ -s $file ]]; then
+            printf '  %s: %s\n' "$name" "$(tr '\n' ' ' < "$file" | sed 's/ $//')"
+        else
+            printf '  %s: every switch off\n' "$name"
+        fi
+    done
+    printf 'Other vaults sync with %s.\n' "$active_provider"
 }
 
 # Atomically record the active provider. Call only after its credential is in place.
@@ -226,8 +364,8 @@ read_storage_provider() {
         return
     fi
     active_provider=$(<"$file")
-    if ! is_provider "$active_provider"; then
-        fail "Invalid storage provider in $file: '$active_provider'. Expected one of: ${providers[*]}. Run $0 --configure-storage PROVIDER to repair it."
+    if ! is_provider "$active_provider" && ! valid_profile_name "$active_provider"; then
+        fail "Invalid storage provider in $file: '$active_provider'. Expected one of: ${providers[*]}, or an added profile. Run $0 --configure-storage NAME to repair it."
     fi
 }
 
@@ -370,17 +508,23 @@ check_credential_encryption() {
     systemd-creds decrypt --user --name=setup-check "$temp_dir/check.cred" /dev/null
 }
 
+replace_key=no
 case "${1:-}" in
-    --reset-backblaze|--restore-pepper)
+    --reset-backblaze|--restore-pepper|--list-storage)
         [[ $# == 1 ]] || { usage >&2; exit 2; }
         ;;
     --configure-storage)
-        [[ $# == 2 ]] || { usage >&2; exit 2; }
-        if ! is_provider "$2"; then
-            printf "Unknown storage provider '%s'.\n" "$2" >&2
+        [[ $# == 2 || ( $# == 3 && $3 == --replace-key ) ]] || { usage >&2; exit 2; }
+        [[ $# == 2 ]] || replace_key=yes
+        if ! is_provider "$2" && ! valid_profile_name "$2"; then
+            printf "Unknown storage profile '%s'.\n" "$2" >&2
             usage >&2
             exit 2
         fi
+        ;;
+    --add-profile)
+        [[ $# == 3 || ( $# == 4 && $4 == --replace-key ) ]] || { usage >&2; exit 2; }
+        [[ $# == 3 ]] || replace_key=yes
         ;;
     -h|--help)
         usage
@@ -405,17 +549,23 @@ if [[ -n "${1:-}" ]]; then
             read_storage_provider
             printf 'Backblaze credentials updated. Pepper unchanged.\n'
             if [[ $active_provider != backblaze ]]; then
-                printf 'Vault sync still uses %s. Run %s --configure-storage backblaze to switch.\n' \
-                    "$(provider_label "$active_provider")" "$0"
+                printf 'Vaults without switches of their own still sync with %s. Run %s --configure-storage backblaze to change that.\n' \
+                    "$active_provider" "$0"
             fi
             ;;
         --configure-storage)
             require_credential_tools systemd-creds systemd-ask-password
             check_credential_encryption
-            provision_provider "$2"
-            select_storage_provider "$2"
-            printf '%s credentials saved; vault sync now uses %s. Pepper unchanged.\n' \
-                "$(provider_label "$2")" "$(provider_label "$2")"
+            configure_storage "$2" "$replace_key"
+            ;;
+        --add-profile)
+            require_credential_tools systemd-creds systemd-ask-password
+            check_credential_encryption
+            add_profile "$2" "$3" "$replace_key"
+            ;;
+        --list-storage)
+            require_credential_tools systemd-creds
+            list_storage
             ;;
     esac
     exit 0
@@ -456,30 +606,24 @@ check_security_key_access
 prepare_config_dir
 check_credential_encryption
 
-# Returns 0 when <name>.cred decrypts and has the expected field count; the
-# plaintext only ever crosses a pipe, never a file or argv.
-credential_format_ok() {
-    local name=$1 credential=$2 expected_separators=3 separators
-    case $name in
-        s3) expected_separators=4 ;;
-        *) expected_separators=3 ;;
-    esac
-    separators=$(systemd-creds decrypt --user --name="$name" "$credential" - 2>/dev/null | tr -dc '\0' | wc -c) || return 1
-    (( separators == expected_separators ))
-}
 
 # Only the selected provider and the pepper are used by Keptino.
 read_storage_provider
 unreadable_credentials=0
 for name in pepper "$active_provider"; do
-    credential="$config_dir/$name.cred"
+    if [[ $name == pepper ]]; then
+        cname=pepper
+    else
+        cname=$(credential_name_of "$name")
+    fi
+    credential="$config_dir/$cname.cred"
     [[ -e "$credential" ]] || continue
     chmod 600 -- "$credential"
     if [[ ! -s "$credential" ]]; then
         printf "Existing credential is empty: %s. Restore or repair it before rerunning.\n" "$credential" >&2
         exit 1
     fi
-    if ! systemd-creds decrypt --user --name="$name" "$credential" - >/dev/null; then
+    if ! systemd-creds decrypt --user --name="$cname" "$credential" - >/dev/null; then
         printf 'Cannot decrypt %s.\n' "$credential" >&2
         case "$name" in
             pepper)
@@ -487,7 +631,7 @@ for name in pepper "$active_provider"; do
             backblaze)
                 printf 'To re-enter the Backblaze application key, run %s --reset-backblaze.\n' "$0" >&2 ;;
             *)
-                printf 'To re-enter the %s credentials, run %s --configure-storage %s.\n' "$(provider_label "$name")" "$0" "$name" >&2 ;;
+                printf 'To re-enter the %s credentials, run %s --configure-storage %s --replace-key.\n' "$name" "$0" "$name" >&2 ;;
         esac
         unreadable_credentials=1
         continue
@@ -504,7 +648,7 @@ for name in pepper "$active_provider"; do
         if [[ $name == backblaze ]]; then
             printf 'Backblaze credentials made before ADR 0085 are for the native API, which sent the key with every request.\n' >&2
         fi
-        printf 'Saved %s credential has an unexpected format. Run %s --configure-storage %s to re-enter it.\n' \
+        printf 'Saved %s credential has an unexpected format. Run %s --configure-storage %s --replace-key to re-enter it.\n' \
             "$name" "$0" "$name" >&2
         exit 1
     fi
@@ -537,9 +681,11 @@ else
     printf "Reusing existing pepper credential.\n"
 fi
 
-if [[ -e "$config_dir/$active_provider.cred" ]]; then
-    printf "Reusing existing %s credentials.\n" "$(provider_label "$active_provider")"
+if [[ -e "$config_dir/$(credential_name_of "$active_provider").cred" ]]; then
+    printf "Reusing the saved %s credential.\n" "$active_provider"
 elif [[ -e "$config_dir/$provider_file_name" ]]; then
+    is_provider "$active_provider" \
+        || fail "The default profile $active_provider has no credential. Add it with $0 --add-profile $active_provider PROVIDER."
     printf "Storage provider %s is selected but has no credentials yet.\n" "$(provider_label "$active_provider")"
     provision_provider "$active_provider"
 else
@@ -549,4 +695,4 @@ else
     active_provider=$selected_provider
 fi
 
-printf "Keptino setup finished. Vault sync uses %s.\n" "$(provider_label "$active_provider")"
+printf "Keptino setup finished. Vaults without switches of their own sync with %s.\n" "$active_provider"

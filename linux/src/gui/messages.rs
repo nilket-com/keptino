@@ -1,6 +1,6 @@
 use crate::gui::keypad::{Layer, Target};
 use crate::storage::keys::KeysOutcome;
-use crate::storage::persistence::OpenedVault;
+use crate::storage::persistence::{OpenedVault, Refusal};
 use iced::widget::text_editor;
 use libkeptino::vault::EntryKind;
 use zeroize::Zeroizing;
@@ -27,7 +27,9 @@ pub enum InspectField {
 pub enum Message {
 	AttemptUnlock,
 	AttemptCreate,
-	AdoptRemote,
+	/// Opens the copy at this place in the unlock screen's choices
+	/// (ADR 0088).
+	OpenCopy(usize),
 	CloseWindow,
 	CopyUsername,
 	CopyPassword,
@@ -160,5 +162,17 @@ pub enum Message {
 	TogglePasswordVisibility,
 	TogglePinVisibility,
 	ToggleNoteVisibility,
-	UnlockResult(Result<OpenedVault, String>),
+	UnlockResult(Result<OpenedVault, Refusal>),
+	/// The Storage panel (ADR 0088).
+	ShowStorage,
+	HideStorage,
+	/// Switches a profile's bucket on or off for the open vault.
+	StorageSwitch(String, bool),
+	StorageSwitched(Result<String, String>),
+	/// Replace was pressed on a conflicting bucket; asks to confirm.
+	StorageReplace(String),
+	StorageReplaceConfirmed,
+	StorageReplaceCanceled,
+	/// Locks and offers that bucket's copy at unlock.
+	StorageOpenCopy(String),
 }

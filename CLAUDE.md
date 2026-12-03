@@ -44,8 +44,10 @@ with the operator. These rules keep that safe.
   `android/droid/tests/fixtures` must open on both platforms and its parity
   must recompute byte for byte. Never write a format marker or AAD again;
   extend the TLV meta set and rely on the mirror check.
-- The vault talks to one thing, the user's own storage bucket. No new IPC,
-  network or plugin surface without a decision record.
+- The vault talks only to the user's own storage buckets, each switched on
+  by the operator for that vault (ADR 0088); with every switch off it makes
+  no network request. No new IPC, network or plugin surface without a
+  decision record.
 
 ## Before pushing
 - `ci/check.sh` from the root: rustfmt, clippy with warnings denied, the
