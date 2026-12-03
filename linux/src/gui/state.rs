@@ -2026,7 +2026,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			screen.busy = true;
 			screen.confirm_replace = None;
 			*status = if on {
-				format!("Checking {profile}...")
+				format!("Checking {}...", profiles::shown(&profile))
 			} else {
 				String::new()
 			};
@@ -2035,9 +2035,12 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				async move {
 					switching.await.map(|()| {
 						if on {
-							format!("{profile} switched on.")
+							format!("{} switched on.", profiles::shown(&profile))
 						} else {
-							format!("{profile} switched off. Its copy stays in the bucket.")
+							format!(
+								"{} switched off. Its copy stays in the bucket.",
+								profiles::shown(&profile)
+							)
 						}
 					})
 				},
@@ -2059,7 +2062,8 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 					.any(|row| row.profile == profile && row.replaceable)
 			{
 				*status = format!(
-					"Replace {profile}'s copy with this device's at the next save? Its copy is lost unless another bucket or device holds it."
+					"Replace {}'s copy with this device's at the next save? Its copy is lost unless another bucket or device holds it.",
+					profiles::shown(&profile)
 				);
 				screen.confirm_replace = Some(profile);
 			}
@@ -2078,7 +2082,10 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				return Task::none();
 			};
 			*status = match vault.replace_bucket(&profile) {
-				Ok(()) => format!("{profile} is written over at the next save."),
+				Ok(()) => format!(
+					"{} is written over at the next save.",
+					profiles::shown(&profile)
+				),
 				Err(err) => err,
 			};
 			screen.rows = vault.storage_rows();
@@ -2110,7 +2117,8 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			locked.has_slots = persistence::local_has_slots(&db_name);
 			locked.db_name = db_name;
 			locked.status = format!(
-				"Enter the password for {profile}'s copy, then press Open. It replaces this device's copy, which is kept as a generation."
+				"Enter the password for {}'s copy, then press Open. It replaces this device's copy, which is kept as a generation.",
+				profiles::shown(&profile)
 			);
 			locked.choices = vec![choice];
 			*app_state = AppState::Locked(Box::new(locked));
@@ -2789,7 +2797,10 @@ mod tests {
 		assert_eq!(state.status, persistence::DIFFERENT_VAULT_HELP);
 		assert_eq!(state.db_pin.as_str(), "1234");
 		let label = components::copy_label(&copies[1]);
-		assert!(label.starts_with("r2: revision 8, saved "), "{label}");
+		assert!(
+			label.starts_with("Cloudflare R2: revision 8, saved "),
+			"{label}"
+		);
 		assert!(label.ends_with(", another password"), "{label}");
 		let _ = view(&app);
 		// A choice out of range does nothing; a refusal with a message
@@ -2893,7 +2904,10 @@ mod tests {
 		);
 		let _ = update(&mut app, Message::StorageReplace("r2".into()));
 		let _ = update(&mut app, Message::StorageReplaceConfirmed);
-		assert_eq!(editor(&app).status, "r2 is written over at the next save.");
+		assert_eq!(
+			editor(&app).status,
+			"Cloudflare R2 is written over at the next save."
+		);
 		assert_eq!(rows(&app)[1].status, Status::Behind);
 		// Another vault is never offered for replacing.
 		assert!(rows(&app).iter().all(|row| !row.replaceable));

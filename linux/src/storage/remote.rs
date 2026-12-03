@@ -40,6 +40,11 @@ impl Provider {
 		}
 	}
 
+	/// What the screens call this provider.
+	fn label(self) -> &'static str {
+		profiles::provider_label(self.name()).unwrap_or(self.name())
+	}
+
 	pub(super) fn name(self) -> &'static str {
 		match self {
 			Self::Backblaze => "backblaze",
@@ -77,7 +82,7 @@ impl Provider {
 		self.build(&client, credentials, db_name, body, precondition)?
 			.send()
 			.await
-			.map_err(|_| format!("Could not reach {} storage.", self.name()))
+			.map_err(|_| format!("Could not reach {} storage.", self.label()))
 	}
 
 	/// The signed request for the vault object. Every provider signs with
@@ -192,7 +197,7 @@ impl Provider {
 		}
 		Err(format!(
 			"{} download failed (HTTP {}).",
-			self.name(),
+			self.label(),
 			status.as_u16()
 		))
 	}
@@ -429,7 +434,7 @@ impl Remote {
 		if !response.status().is_success() {
 			return Err(UploadError::Failed(format!(
 				"{} upload failed (HTTP {}).",
-				self.provider.name(),
+				self.provider.label(),
 				response.status().as_u16()
 			)));
 		}
@@ -721,6 +726,24 @@ mod tests {
 		for plain in [&b"ftp\0vaults\0r\0i\0k"[..], b"vaults", b"", b"\0vaults"] {
 			assert_eq!(split_provider(plain).err().as_deref(), Some(BAD_CREDENTIAL));
 		}
+	}
+
+	#[test]
+	fn every_provider_is_named_on_screen_by_its_label() {
+		for provider in [
+			Provider::Backblaze,
+			Provider::Aws,
+			Provider::Gcs,
+			Provider::R2,
+			Provider::S3,
+		] {
+			assert_eq!(Provider::parse(provider.name()), Some(provider));
+			assert_eq!(
+				Some(provider.label()),
+				profiles::provider_label(provider.name())
+			);
+		}
+		assert_eq!(Provider::R2.label(), "Cloudflare R2");
 	}
 
 	#[test]

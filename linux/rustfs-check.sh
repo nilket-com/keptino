@@ -232,7 +232,7 @@ printf '[{"name":"third","username":"c","password":"three"}]' | KEPTINO_INTEROP_
 rc=$?
 set -e
 [[ $rc == 3 ]] || { echo "the conflicting write was not refused (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
-grep -q "s3 holds a copy not synced here" "$work/linux.log" || { echo "the refusal did not name the conflict"; tail -5 "$work/linux.log"; exit 1; }
+grep -q "Custom S3 holds a copy not synced here" "$work/linux.log" || { echo "the refusal did not name the conflict"; tail -5 "$work/linux.log"; exit 1; }
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
 cmp -s "$work/curl.out" "$work/first.b64" || { echo "the planted copy was overwritten"; exit 1; }
 ok 'the save over a changed object stayed local'

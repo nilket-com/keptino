@@ -15,6 +15,7 @@ use crate::gui::{
 use crate::storage::KdfParams;
 use crate::storage::buckets::Status;
 use crate::storage::persistence::{CopyChoice, Pick};
+use crate::storage::profiles;
 use crate::{gui::colors, storage::PasswordEntry};
 use iced::{
 	Alignment, Background, Center, Color, Element, Fill, Font, Length, Padding,
@@ -238,7 +239,7 @@ pub struct UnlockExtras<'a> {
 pub fn copy_label(choice: &CopyChoice) -> String {
 	let place = match &choice.pick {
 		Pick::Local(_) => "This device".to_owned(),
-		Pick::Profile(name, _) => name.clone(),
+		Pick::Profile(name, _) => profiles::shown(name),
 	};
 	let revision = choice
 		.revision
@@ -2517,9 +2518,11 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 		);
 	}
 	for row in &screen.rows {
-		let name = match row.provider {
-			Some(provider) if provider != row.profile => format!("{} ({provider})", row.profile),
-			_ => row.profile.clone(),
+		let name = match row.provider.and_then(profiles::provider_label) {
+			Some(label) if !profiles::is_built_in(&row.profile) => {
+				format!("{} ({label})", row.profile)
+			}
+			_ => profiles::shown(&row.profile),
 		};
 		let profile = row.profile.clone();
 		let on = row.on;
@@ -2581,7 +2584,7 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 	body = body.push(
 		text(format!(
 			"Vaults without switches of their own sync with {}. Add a bucket with setup.sh --add-profile NAME PROVIDER; change one's key with --configure-storage NAME --replace-key.",
-			screen.default
+			profiles::shown(&screen.default)
 		))
 		.size(13)
 		.color(colors::MUTED),

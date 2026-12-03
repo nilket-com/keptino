@@ -21,6 +21,24 @@ pub fn is_built_in(name: &str) -> bool {
 	BUILT_IN.contains(&name)
 }
 
+/// What the screens call a provider, the names Android shows too.
+pub fn provider_label(provider: &str) -> Option<&'static str> {
+	match provider {
+		"backblaze" => Some("Backblaze"),
+		"aws" => Some("Amazon S3"),
+		"gcs" => Some("Google Cloud Storage"),
+		"r2" => Some("Cloudflare R2"),
+		"s3" => Some("Custom S3"),
+		_ => None,
+	}
+}
+
+/// What the screens call a profile. A built-in profile shows its provider;
+/// an added one shows the name it was given in setup.
+pub fn shown(profile: &str) -> String {
+	provider_label(profile).map_or_else(|| profile.to_owned(), str::to_owned)
+}
+
 /// A profile name: a built-in one, or an added one of 1 to 32 lowercase
 /// letters, digits and hyphens that starts with a letter.
 pub fn valid_name(name: &str) -> bool {
@@ -332,5 +350,16 @@ mod tests {
 		assert_eq!(own.verified(&read, "r2"), Verified::Never);
 		assert_eq!(own.verified(&read, "aws"), Verified::Absent);
 		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn the_screens_name_a_built_in_profile_for_its_provider_and_an_added_one_as_given() {
+		assert!(BUILT_IN.iter().all(|name| provider_label(name).is_some()));
+		assert_eq!(shown("backblaze"), "Backblaze");
+		assert_eq!(shown("r2"), "Cloudflare R2");
+		assert_eq!(shown("aws"), "Amazon S3");
+		assert_eq!(shown("gcs"), "Google Cloud Storage");
+		assert_eq!(shown("s3"), "Custom S3");
+		assert_eq!(shown("b2-old"), "b2-old");
 	}
 }

@@ -136,15 +136,16 @@ impl OpenedVault {
 		let problems: Vec<String> = session
 			.rows()
 			.into_iter()
-			.filter_map(|row| match row.status {
-				buckets::Status::Pending(_) => Some(format!("{} pending", row.profile)),
-				buckets::Status::Conflict(_) => {
-					Some(format!("{} holds a copy not synced here", row.profile))
+			.filter_map(|row| {
+				let name = profiles::shown(&row.profile);
+				match row.status {
+					buckets::Status::Pending(_) => Some(format!("{name} pending")),
+					buckets::Status::Conflict(_) => {
+						Some(format!("{name} holds a copy not synced here"))
+					}
+					buckets::Status::OtherVault(_) => Some(format!("{name} holds another vault")),
+					_ => None,
 				}
-				buckets::Status::OtherVault(_) => {
-					Some(format!("{} holds another vault", row.profile))
-				}
-				_ => None,
 			})
 			.collect();
 		if problems.is_empty() {
@@ -681,9 +682,14 @@ fn plan(
 				(0..inputs.len())
 					.find(|i| name(*i) == *profile)
 					.and_then(|i| copy(Origin::Bucket(i)))
-					.ok_or_else(|| format!("{profile} holds no copy of this vault now."))?,
+					.ok_or_else(|| {
+						format!(
+							"{} holds no copy of this vault now.",
+							profiles::shown(profile)
+						)
+					})?,
 				digest,
-				format!("The copy in {profile}"),
+				format!("The copy in {}", profiles::shown(profile)),
 			),
 		};
 		if chosen.digest != *shown {
@@ -844,7 +850,8 @@ fn plan(
 					Fetch::Unreachable(reason) => return Err(reason.clone().into()),
 					Fetch::Unreadable => {
 						return Err(format!(
-							"{profile} holds an object under this name that is not a readable vault."
+							"{} holds an object under this name that is not a readable vault.",
+							profiles::shown(profile)
 						)
 						.into());
 					}
@@ -983,12 +990,14 @@ async fn open(
 		if plan.picked {
 			database.zeroize();
 			return Err(format!(
-				"The copy from {profile} could not be kept on this device ({err}). Nothing was changed."
+				"The copy from {} could not be kept on this device ({err}). Nothing was changed.",
+				profiles::shown(profile)
 			)
 			.into());
 		}
 		let note = format!(
-			"The copy from {profile} could not be kept on this device ({err}). Uploads paused, and nothing recorded, until the next unlock."
+			"The copy from {} could not be kept on this device ({err}). Uploads paused, and nothing recorded, until the next unlock.",
+			profiles::shown(profile)
 		);
 		warn(&note);
 		paused = Some(note);
@@ -1664,7 +1673,7 @@ mod tests {
 			fixture.put("r2", &encode(&other));
 			let refusal = fixture.plan(Some(&base), revision(&base), Some(&r2)).err();
 			assert!(
-				matches!(&refusal, Some(Refusal::Message(m)) if m.starts_with("The copy in r2 changed")),
+				matches!(&refusal, Some(Refusal::Message(m)) if m.starts_with("The copy in Cloudflare R2 changed")),
 				"{refusal:?}"
 			);
 			let stale = Pick::Local(sync::digest(&shown));

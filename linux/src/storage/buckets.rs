@@ -531,9 +531,15 @@ impl Report {
 			return "Saved on this device. No bucket is switched on.".into();
 		}
 		if !self.synced.is_empty() {
-			parts.push(format!("Synced to {}", list(&self.synced)));
+			let names: Vec<String> = self
+				.synced
+				.iter()
+				.map(|name| profiles::shown(name))
+				.collect();
+			parts.push(format!("Synced to {}", list(&names)));
 		}
 		for (name, status) in &self.problems {
+			let name = profiles::shown(name);
 			parts.push(match status {
 				Status::Pending(reason) => format!("{name} pending: {reason}"),
 				Status::OtherVault(_) => format!("{name} holds another vault"),
@@ -1093,7 +1099,7 @@ pub(super) mod tests {
 		assert!(report.problems.is_empty() && report.settled);
 		assert_eq!(
 			report.message(None),
-			"Saved. Synced to backblaze and b2-old."
+			"Saved. Synced to Backblaze and b2-old."
 		);
 		for name in ["backblaze", "b2-old"] {
 			assert_eq!(holds(&buckets[name]).as_deref(), Some(&first[..]));
@@ -1144,7 +1150,11 @@ pub(super) mod tests {
 		let report = block_on(save(&session, Arc::clone(&first), &Lineage::default()));
 		assert_eq!(report.synced, ["backblaze"]);
 		assert!(matches!(report.problems[..], [(ref name, Status::Pending(_))] if name == "r2"));
-		assert!(report.message(None).contains("r2 pending: Could not reach"));
+		assert!(
+			report
+				.message(None)
+				.contains("Cloudflare R2 pending: Could not reach")
+		);
 		assert!(holds(&buckets["r2"]).is_none());
 		*buckets["r2"].reachable.lock().unwrap() = true;
 		let second = encode(&db);
