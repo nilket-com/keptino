@@ -219,7 +219,7 @@ class BucketSyncTest {
     }
 
     @Test fun displayNamesDistinguishProviderDefaultsFromNamedBuckets() {
-        assertEquals("Backblaze", b2.copy(name = "backblaze").displayName)
+        assertEquals("Backblaze B2", b2.copy(name = "backblaze").displayName)
         assertEquals("Cloudflare R2", r2.copy(name = "r2").displayName)
         assertEquals("Amazon S3", aws.displayName)
         assertEquals("Google Cloud Storage", gcs.displayName)

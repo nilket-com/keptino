@@ -39,7 +39,8 @@ class CreateVaultTest {
         val settings = Settings(pepper, "fixture-id", "fixture-key", "backblaze", bucket = "fixture", region = "us-west-004")
         val remote = S3Remote(settings) { error("Unexpected network access") }
         val name = "refuse-b2-" + java.util.UUID.randomUUID()
-        assertThrows(IllegalStateException::class.java) { create(name, remote) }
+        val refusal = assertThrows(IllegalStateException::class.java) { create(name, remote) }
+        assertEquals("Backblaze B2 cannot safely reserve a new vault name. Create locally, then enable Backblaze B2 in Storage.", refusal.message)
         assertNull(storage.read(name))
     }
 

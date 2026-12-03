@@ -435,9 +435,9 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
                     Input("R2 account ID", account, { account = it }, enabled = !vm.busy)
                     Input("R2 bucket name", bucket, { bucket = it }, enabled = !vm.busy)
                 } else {
-                    Text("Backblaze sync (optional)")
-                    Input("Backblaze bucket name", bucket, { bucket = it }, enabled = !vm.busy)
-                    Input("Backblaze S3 region or endpoint", region, { region = it }, enabled = !vm.busy)
+                    Text("$BACKBLAZE_B2 sync (optional)")
+                    Input("$BACKBLAZE_B2 bucket name", bucket, { bucket = it }, enabled = !vm.busy)
+                    Input("$BACKBLAZE_B2 S3 region or endpoint", region, { region = it }, enabled = !vm.busy)
                 }
                 Input(if (r2) "R2 access key ID" else "Application key ID", keyId, { keyId = it }, enabled = !vm.busy)
                 Input(if (r2) "R2 secret access key" else "Application key", appKey, { appKey = it }, secret = true, enabled = !vm.busy)

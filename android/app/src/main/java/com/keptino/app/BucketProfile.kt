@@ -5,7 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 
-internal val providerNames = mapOf("backblaze" to "Backblaze", "r2" to "Cloudflare R2",
+internal const val BACKBLAZE_B2 = "Backblaze B2"
+internal val providerNames = mapOf("backblaze" to BACKBLAZE_B2, "r2" to "Cloudflare R2",
     "aws" to "Amazon S3", "gcs" to "Google Cloud Storage", "s3" to "Custom S3")
 
 data class BucketProfile(val name: String, val provider: String, val bucket: String, val location: String,
@@ -103,12 +104,12 @@ data class Settings(val pepper: ByteArray, val profiles: List<BucketProfile> = e
     }
 
     companion object {
-        internal const val LEGACY_MESSAGE = "Backblaze setup has changed. Use Change setup to enter the bucket, S3 region, and new application key. Leave the pepper fields empty to keep the saved pepper."
+        internal const val LEGACY_MESSAGE = "$BACKBLAZE_B2 setup has changed. Use Change setup to enter the bucket, S3 region, and new application key. Leave the pepper fields empty to keep the saved pepper."
         internal fun backblazeRegion(input: String): String {
             val value = input.trim().lowercase().removeSuffix("/")
             val endpoint = Regex("(?:https://)?s3\\.([a-z0-9-]+)\\.backblazeb2\\.com").matchEntire(value)
             return (endpoint?.groupValues?.get(1) ?: value).also {
-                require(BucketProfile.dnsLabel.matches(it)) { "Enter the Backblaze S3 region or endpoint from the bucket page" }
+                require(BucketProfile.dnsLabel.matches(it)) { "Enter the $BACKBLAZE_B2 S3 region or endpoint from the bucket page" }
             }
         }
         internal fun parse(plain: ByteArray): Settings {

@@ -10,7 +10,7 @@ internal fun createVault(storage: VaultStorage, name: String, password: ByteArra
                          checkActive: () -> Unit): CreatedVault {
     val service = remote?.label
     require(password.isNotEmpty()) { "Enter a master password." }
-    check(remote == null || remote.conditional) { "Backblaze cannot safely reserve a new vault name. Create locally, then enable Backblaze in Storage." }
+    check(remote == null || remote.conditional) { "$BACKBLAZE_B2 cannot safely reserve a new vault name. Create locally, then enable $BACKBLAZE_B2 in Storage." }
     storage.requireUnusedName(name)
     if (remote != null) check(remote.fetch(name).bytes == null) { "This vault already exists in $service. Use Unlock." }
     checkActive()
