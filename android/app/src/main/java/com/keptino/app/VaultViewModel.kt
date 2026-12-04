@@ -134,6 +134,9 @@ class VaultViewModel internal constructor(
     internal var crossMerge by mutableStateOf<CrossMergeDialog?>(null); private set
     private var crossMergeProfiles by mutableStateOf(false)
     private var mergeProtection by mutableStateOf<String?>(null)
+    private var mergeInputs by mutableStateOf(emptySet<String>())
+    private data class StorageMergeStatus(val stamp: BucketStamp?, val protection: String?,
+        val profilePath: Boolean, val inputs: Set<String>)
     internal var storagePanel by mutableStateOf(false); private set
     internal var editingBucket by mutableStateOf<BucketDraft?>(null)
     internal var setupBucket by mutableStateOf(BucketDraft())
@@ -150,14 +153,17 @@ class VaultViewModel internal constructor(
             showBuckets(sync)
         }
         val local = heldFile
-        val (stamp, protection, profilePath) = withContext(Dispatchers.IO) {
-            Triple(local?.let(BucketStamp::of), local?.let { runCatching { Core.protection(it) }.getOrNull() },
-                mergeProfiles && storage.markers(dbName).isEmpty())
+        val (stamp, protection, profilePath, inputs) = withContext(Dispatchers.IO) {
+            val stamp = local?.let(BucketStamp::of)
+            StorageMergeStatus(stamp, local?.let { runCatching { Core.protection(it) }.getOrNull() },
+                mergeProfiles && storage.markers(dbName).isEmpty(),
+                stamp?.let { storage.mergeEvidence(dbName, it).evidence?.inputs }.orEmpty())
         }
         if (started != generation) return@task
         localBucketStamp = stamp
         mergeProtection = protection
         crossMergeProfiles = profilePath
+        mergeInputs = inputs
         storagePanel = true
         displacedCopy = null
         canMergeDisplaced = false
@@ -185,7 +191,8 @@ class VaultViewModel internal constructor(
         val ours = mergeProtection ?: return null
         val theirs = row.protection ?: return null
         val stamp = row.stamp ?: return null
-        return if (crossMergeProfiles && unlocked && row.enabled && ours != theirs) BucketChoice(row.profile, stamp) else null
+        return if (crossMergeProfiles && unlocked && row.enabled && ours != theirs && stamp.digest !in mergeInputs)
+            BucketChoice(row.profile, stamp) else null
     }
 
     private fun checkCrossMerge(attempt: CrossMergeAttempt) {
@@ -207,7 +214,11 @@ class VaultViewModel internal constructor(
         try {
             val peer = withContext(Dispatchers.IO) {
                 check(storage.markers(group.name).isEmpty()) { "Finish the pending password change before merging." }
-                check(!storage.mergeEvidence(group.name, BucketStamp.of(attempt.base.bytes)).damaged) { DAMAGED_MERGE_EVIDENCE }
+                val evidence = storage.mergeEvidence(group.name, BucketStamp.of(attempt.base.bytes))
+                check(!evidence.damaged) { DAMAGED_MERGE_EVIDENCE }
+                check(attempt.displaced || target.stamp.digest !in evidence.evidence?.inputs.orEmpty()) {
+                    "This copy is already merged. Save to upload it."
+                }
                 val bytes = if (attempt.displaced) storage.displacedForMerge(group.name, target.stamp.digest)
                     else group.candidate(target, null, "That copy changed since it was shown. Look again.")
                 check(Core.protection(bytes) != Core.protection(attempt.base.bytes)) { "That copy uses this device's protection." }
@@ -296,8 +307,12 @@ class VaultViewModel internal constructor(
                 if (slots != null) slots = Core.keySlots(handle)
                 recordedStrength = null
                 mergeProtection = Core.protection(merged.bytes)
-                withContext(Dispatchers.IO) { group.refreshAfterProtectionMerge(merged.bytes) }
+                val inputs = withContext(Dispatchers.IO) {
+                    group.refreshAfterProtectionMerge(merged.bytes)
+                    storage.mergeEvidence(group.name, BucketStamp.of(merged.bytes)).evidence?.inputs.orEmpty()
+                }
                 if (attempt.generation != generation || attempt.canceled.get()) return@task
+                mergeInputs = inputs
                 showBuckets(group)
                 refreshDisplaced(group.name, attempt.generation)
             }
@@ -1441,6 +1456,7 @@ class VaultViewModel internal constructor(
         canMergeAcrossDisplaced = false
         crossMergeProfiles = false
         mergeProtection = null
+        mergeInputs = emptySet()
         buckets = null; bucketRows = emptyList(); clearBucketChoices(); storagePanel = false
         localBucketStamp = null; heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
         checklist = null; olderSecretFields = emptyList()

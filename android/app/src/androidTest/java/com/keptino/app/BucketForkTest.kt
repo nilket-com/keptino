@@ -118,7 +118,11 @@ class BucketForkTest {
         assertNull(storage.displacedStamp(name))
     }
 
-    @Test fun storageMergesACopyUnderAnotherPasswordAndKeepsTheChosenProtection() {
+    @Test fun storageMergesACopyUnderAnotherPasswordAndKeepsTheChosenProtection() = crossPasswordMerge(keepPeer = true)
+
+    @Test fun storageHidesMergeForTheSameInputAfterKeepingDeviceProtection() = crossPasswordMerge(keepPeer = false)
+
+    private fun crossPasswordMerge(keepPeer: Boolean) {
         val settings = S3Fixture.settings(pepper)
         val profile = settings.default!!
         val remote = S3Remote(profile)
@@ -146,24 +150,38 @@ class BucketForkTest {
                 waitFor("Keep this copy's")
             }
             openMerge()
-            val canceled = compose.runOnIdle { (vm.crossMerge as CrossMergeDialog.Choose).copy }
-            scenario.moveToState(Lifecycle.State.CREATED)
-            assertThrows(RuntimeException::class.java) { Core.protectionOf(canceled) }
-            assertArrayEquals(local, storage.read(name))
-            scenario.moveToState(Lifecycle.State.RESUMED)
-            if (!compose.runOnIdle { vm.storagePanel }) showStorage()
-            openMerge()
-            compose.onNodeWithText("Keep this device's").assertExists()
-            click("Keep this copy's")
+            if (keepPeer) {
+                val canceled = compose.runOnIdle { (vm.crossMerge as CrossMergeDialog.Choose).copy }
+                scenario.moveToState(Lifecycle.State.CREATED)
+                assertThrows(RuntimeException::class.java) { Core.protectionOf(canceled) }
+                assertArrayEquals(local, storage.read(name))
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                if (!compose.runOnIdle { vm.storagePanel }) showStorage()
+                openMerge()
+            }
+            click(if (keepPeer) "Keep this copy's" else "Keep this device's")
             waitFor("Save to upload it")
+            compose.onNodeWithText("Merge with this copy").assertDoesNotExist()
+            if (!keepPeer) {
+                compose.onNodeWithContentDescription("Back").performClick()
+                showStorage()
+                compose.onNodeWithText("Merge with this copy").assertDoesNotExist()
+            }
             assertArrayEquals(peer, remote.fetch(name).bytes)
             assertArrayEquals(local, File(storage.file(name).path + ".1").readBytes())
             val combined = checkNotNull(storage.read(name))
-            assertEquals(BucketStamp.of(peer).salt, BucketStamp.of(combined).salt)
-            val h = Core.open(name, changed.toByteArray(), pepper, combined, null, 4096)
+            assertEquals(BucketStamp.of(if (keepPeer) peer else local).salt, BucketStamp.of(combined).salt)
+            val h = Core.open(name, (if (keepPeer) changed else password).toByteArray(), pepper, combined, null, 4096)
             try {
                 assertTrue(Core.listRows(h).asList().containsAll(listOf("device-only entry", "bucket-only entry")))
             } finally { Core.close(h) }
+            if (!keepPeer) {
+                val nextPeer = rekeyFixturePassword(name, save(base, "new bucket entry"), password.toByteArray(), changed.toByteArray(), pepper)
+                assertTrue(remote.put(name, nextPeer, remote.fetch(name)))
+                click("Retry pending buckets")
+                waitFor("Merge with this copy")
+                assertArrayEquals(nextPeer, remote.fetch(name).bytes)
+            }
         }
     }
 
