@@ -55,6 +55,7 @@ Pick the established term and keep it; a new word reads as a new concept.
 | writer id | an 8-byte identity for one unbroken history of writing a vault | device id, account id |
 | writer table | each writer id and the latest stamp seen from it | vector clock, version table |
 | merge record | the hidden entry holding the vault id and writer table | manifest, header |
+| merge evidence | what a head keeps beside a vault after a merge across a password change: the digests it may write over and the salts whose forks stay held | merge record, sidecar |
 | vault id | a 16-byte identity a vault keeps across rekeys | salt, vault name |
 | content digest | eight bytes of BLAKE3 over an entry's content, stored beside its stamp | hash, checksum, fingerprint |
 | writer file | the local file holding this writer id and its last stamp | writer record, device id |

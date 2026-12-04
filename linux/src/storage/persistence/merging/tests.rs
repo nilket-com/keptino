@@ -29,7 +29,8 @@ impl Fixture {
 		let db = Database::new(SecretMemory::from_bytes(&KEY).unwrap(), "main", &SALT);
 		db.set_kdf(KdfParams::DEBUG);
 		set(&db, "base", "original");
-		let saved = write_database(&db, &dir, "main", None, false).unwrap();
+		let saved =
+			write_database(&db, &dir, "main", None, false, EvidenceChange::Carry, false).unwrap();
 		let origin = saved.bytes.as_ref().clone();
 		let mut lines = BTreeMap::new();
 		for (name, bucket) in &buckets {
@@ -82,7 +83,16 @@ impl Fixture {
 		let fork = self.branch("mail", "peer");
 		let ours = open(&self.origin);
 		set(&ours, "mail", "local");
-		write_database(&ours, &self.dir, "main", None, false).unwrap();
+		write_database(
+			&ours,
+			&self.dir,
+			"main",
+			None,
+			false,
+			EvidenceChange::Carry,
+			false,
+		)
+		.unwrap();
 		self.put("aws", &fork);
 		self.put("r2", &fork);
 		let saved = self.local();
@@ -176,7 +186,16 @@ fn first_save_keeps_its_generation_then_merges_a_branch_below_its_floor() {
 	let fork = fixture.branch("older fork", "peer");
 	let first_revision = fixture.vault.database.revision().unwrap();
 	for _ in 0..2 {
-		write_database(&fixture.vault.database, &fixture.dir, "main", None, false).unwrap();
+		write_database(
+			&fixture.vault.database,
+			&fixture.dir,
+			"main",
+			None,
+			false,
+			EvidenceChange::Carry,
+			false,
+		)
+		.unwrap();
 	}
 	fixture.put("r2", &fork);
 	set(&fixture.vault.database, "our edit", "local");
@@ -210,7 +229,16 @@ fn an_authenticated_ancestor_merges_without_resurrecting_a_deleted_entry() {
 	let mut fixture = Fixture::new("ancestor");
 	let fork = fixture.branch("unrelated", "peer");
 	assert!(fixture.vault.database.delete_password_entry("base"));
-	write_database(&fixture.vault.database, &fixture.dir, "main", None, false).unwrap();
+	write_database(
+		&fixture.vault.database,
+		&fixture.dir,
+		"main",
+		None,
+		false,
+		EvidenceChange::Carry,
+		false,
+	)
+	.unwrap();
 	fixture.put("r2", &fork);
 	let batch = fixture.probe();
 	let (message, success) = fixture.complete(*batch);
@@ -364,7 +392,16 @@ fn another_session_changing_the_first_save_cannot_be_overwritten_or_grant_consen
 	let good = fixture.local();
 	let changed = open(&good);
 	set(&changed, "another device's save", "new");
-	write_database(&changed, &fixture.dir, "main", None, false).unwrap();
+	write_database(
+		&changed,
+		&fixture.dir,
+		"main",
+		None,
+		false,
+		EvidenceChange::Carry,
+		false,
+	)
+	.unwrap();
 	let replacement = fixture.local();
 	let previous = profiles::verified(&fixture.dir, "main").unwrap();
 	let (message, success) = fixture.complete(*batch);
@@ -460,6 +497,15 @@ fn unlock_fixture_with(
 	observed: Option<&vault_file::Local>,
 	key: &[u8; 32],
 ) -> Result<OpenedVault, Refusal> {
+	unlock_fixture_with_pick(fixture, observed, key, None)
+}
+
+fn unlock_fixture_with_pick(
+	fixture: &Fixture,
+	observed: Option<&vault_file::Local>,
+	key: &[u8; 32],
+	pick: Option<&Pick>,
+) -> Result<OpenedVault, Refusal> {
 	let reach = fixture.buckets.clone();
 	let connect: buckets::Connect =
 		Arc::new(move |_, name| Ok(Store::Memory(Arc::clone(&reach[name]))));
@@ -476,13 +522,15 @@ fn unlock_fixture_with(
 			.and_then(|snapshot| snapshot.envelope.as_ref())
 			.is_some_and(|envelope| marker.covers(envelope))
 	});
+	let evidence =
+		merge_evidence::read(&fixture.dir, "main", local.as_ref().map(|(_, copy)| *copy));
 	let mut selected = plan(
 		"main",
 		local.as_ref(),
 		&gathered,
 		floor(&fixture.dir, "main"),
-		&Lineage::of(pending.as_ref()),
-		None,
+		&evidence.lineage(pending.as_ref()),
+		pick,
 	)
 	.or_else(|err| fork_plan(&err, local.as_ref(), &gathered).ok_or(err))?;
 	let copies = selected
@@ -620,7 +668,16 @@ fn unlock_refuses_a_changed_local_file_or_a_bucket_changed_during_unlock() {
 fn unlock_holds_all_aliases_of_an_unauthenticated_ranked_copy() {
 	let fixture = Fixture::new("unlock-auth-aliases");
 	set(&fixture.vault.database, "local edit", "our copy");
-	write_database(&fixture.vault.database, &fixture.dir, "main", None, false).unwrap();
+	write_database(
+		&fixture.vault.database,
+		&fixture.dir,
+		"main",
+		None,
+		false,
+		EvidenceChange::Carry,
+		false,
+	)
+	.unwrap();
 	let peer = open(&fixture.branch("must not open", "peer"));
 	let corrupt = unauthenticated(&peer.encode(false, KdfParams::DEBUG).unwrap());
 	fixture.put("aws", &corrupt);
@@ -647,7 +704,16 @@ fn unlock_holds_all_aliases_of_an_unauthenticated_ranked_copy() {
 fn one_ranked_remote_open_retains_displacement_and_recording() {
 	let fixture = Fixture::new("one-ranked-remote");
 	set(&fixture.vault.database, "local edit", "our copy");
-	write_database(&fixture.vault.database, &fixture.dir, "main", None, false).unwrap();
+	write_database(
+		&fixture.vault.database,
+		&fixture.dir,
+		"main",
+		None,
+		false,
+		EvidenceChange::Carry,
+		false,
+	)
+	.unwrap();
 	let local = unauthenticated(&fixture.local());
 	fs::write(fixture.dir.join("main.keptino"), &local).unwrap();
 	let peer = open(&fixture.branch("remote edit", "peer"));
@@ -703,7 +769,16 @@ fn merge_unlock_checks_the_rekey_marker_against_the_installed_copy() {
 			let fixture = Fixture::new(&format!("unlock-rekey-{path}-{case}"));
 			let ours = &fixture.vault.database;
 			set(ours, "mail", "local");
-			write_database(ours, &fixture.dir, "main", None, false).unwrap();
+			write_database(
+				ours,
+				&fixture.dir,
+				"main",
+				None,
+				false,
+				EvidenceChange::Carry,
+				false,
+			)
+			.unwrap();
 			let local = fixture.local();
 			let peer = fixture.branch(if held { "mail" } else { "other entry" }, "peer");
 			fixture.put("r2", &peer);
@@ -740,7 +815,16 @@ fn merge_unlock_checks_the_rekey_marker_against_the_installed_copy() {
 fn a_held_unlock_leaves_buckets_with_the_opened_copy_synced() {
 	let fixture = Fixture::new("unlock-hold-local-alias");
 	set(&fixture.vault.database, "mail", "local");
-	write_database(&fixture.vault.database, &fixture.dir, "main", None, false).unwrap();
+	write_database(
+		&fixture.vault.database,
+		&fixture.dir,
+		"main",
+		None,
+		false,
+		EvidenceChange::Carry,
+		false,
+	)
+	.unwrap();
 	let local = fixture.local();
 	let peer = open(&fixture.branch("mail", "peer"));
 	let remote = peer.encode(false, KdfParams::DEBUG).unwrap();
@@ -860,12 +944,12 @@ fn crossing_a_password_change_catches_up_exact_inputs_and_aliases_after_reopenin
 			assert!(report.contains("1 added"), "{report}");
 			assert_eq!(fixture.object("r2"), peer);
 			assert_eq!(fs::read(fixture.dir.join("main.keptino.1")).unwrap(), base);
-			let marker = RekeyMarker::read_in(&fixture.dir, "main").unwrap();
+			let evidence = fixture.vault.lineage();
 			assert_eq!(
-				marker.merge_inputs,
+				evidence.merge_inputs,
 				[sync::digest(&base), sync::digest(&peer)]
 			);
-			assert_eq!(marker.merge_salts, [SALT, PEER_SALT]);
+			assert_eq!(evidence.merge_salts, [SALT, PEER_SALT]);
 			let (kept, discarded) = if keep == Keep::Here {
 				(&KEY, &PEER_KEY)
 			} else {
@@ -996,7 +1080,7 @@ fn a_slot_only_fork_is_not_ranked_and_stays_held_after_a_later_rekey() {
 	reopened.note_rekey();
 	let pending = reopened.rekey.lock().unwrap().clone().unwrap();
 	assert!(pending.earlier_salts.contains(&SALT));
-	assert!(pending.merge_salts.contains(&SALT));
+	assert!(reopened.lineage().merge_salts.contains(&SALT));
 	assert!(block_on(reopened.save_synced()).is_err());
 	assert_eq!(fixture.object("aws"), third);
 	assert_eq!(fixture.object("r2"), fixture.local());
@@ -1096,4 +1180,401 @@ fn a_displaced_merge_rechecks_bytes_and_requires_the_same_vault() {
 		.unwrap();
 	assert!(!path.exists());
 	assert_eq!(fixture.vault.database.names(), ["base", "displaced edit"]);
+}
+
+fn summary(bytes: &[u8]) -> Summary {
+	Summary::of(bytes, &Envelope::parse(bytes, KdfParams::DEBUG).unwrap())
+}
+
+#[test]
+fn damaged_evidence_holds_same_salt_slots_and_another_password_during_unlock_save_and_rekey() {
+	use libkeptino::roaming::{KeySlot, UvMode};
+	let fixture = Fixture::new("damaged-evidence");
+	let metadata = fixture.dir.join("main.keptino.merge");
+	fs::write(&metadata, b"damaged").unwrap();
+	let old = summary(&fixture.local());
+	let slot_fork = open(&fixture.origin);
+	let slot = KeySlot::wrap(UvMode::TouchOnly, &[1], [3; 32], &[4; 32], &[5; 32]).unwrap();
+	keys::set_slots(&slot_fork, &[slot]);
+	set(&slot_fork, "slot edit", "higher revision");
+	let slot_fork = slot_fork.encode(false, KdfParams::DEBUG).unwrap();
+	let other = protected_branch(&fixture, PEER_SALT, "other password");
+	for (profile, bytes) in [("aws", &slot_fork), ("r2", &other)] {
+		fixture.put(profile, bytes);
+		set_bucket_record(&fixture, profile, Some(sync::digest(bytes)));
+	}
+	let mut vault = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+	assert!(vault.status().contains(merge_evidence::RECOVERED));
+	assert_eq!(vault.database.names(), ["base"]);
+	assert!(vault.lineage().guard);
+	assert!(vault.lineage().merge_inputs.is_empty());
+	assert_eq!(vault.lineage().history(None).predecessor, None);
+	assert!(block_on(vault.save_synced()).is_err());
+	assert_eq!(fixture.object("aws"), slot_fork);
+	assert_eq!(fixture.object("r2"), other);
+
+	vault
+		.database
+		.rekey(SecretMemory::from_bytes(&KEY).unwrap(), &[81; 32]);
+	vault.note_rekey();
+	assert!(block_on(vault.save_synced()).is_err());
+	assert!(vault.lineage().guard);
+	assert!(!vault.lineage().merge_inputs.contains(&old.digest));
+	assert_eq!(vault.lineage().history(None).predecessor, None);
+	assert_eq!(fixture.object("backblaze"), fixture.local());
+	assert_eq!(fixture.object("aws"), slot_fork);
+	assert_eq!(fixture.object("r2"), other);
+
+	*fixture.buckets["r2"].object.lock().unwrap() = None;
+	assert!(block_on(vault.save_synced()).is_err());
+	assert!(
+		vault
+			.storage_rows()
+			.iter()
+			.any(|row| row.profile == "r2" && matches!(row.status, Status::Missing(_)))
+	);
+	assert!(block_on(vault.recover_bucket("r2".into())).is_ok());
+	assert_eq!(fixture.object("r2"), fixture.local());
+	assert!(metadata.exists());
+}
+
+#[test]
+fn migration_accepts_plain_markers_and_recovers_old_and_broken_evidence() {
+	let fixture = Fixture::new("evidence-migration");
+	profiles::write_switches(&fixture.dir, "main", &[]).unwrap();
+	let local = summary(&fixture.local());
+	let metadata = fixture.dir.join("main.keptino.merge");
+	let marker = fixture.dir.join("main.keptino.rekey");
+	let salt = hex::encode(local.salt);
+	let revision = local.revision.unwrap();
+	let plain = format!("none\n{salt}\n{revision}\n\n");
+	let fifth = hex::encode([7; 32]);
+	let sixth = hex::encode([8; 32]);
+	let six_lines = format!("{plain}{fifth}\n{sixth}\n");
+	assert!(matches!(
+		merge_evidence::read(&fixture.dir, "main", Some(local)),
+		merge_evidence::Read::None
+	));
+	fs::write(&marker, &plain).unwrap();
+	assert!(matches!(
+		merge_evidence::read(&fixture.dir, "main", Some(local)),
+		merge_evidence::Read::None
+	));
+	for text in [
+		"garbled".into(),
+		format!("{plain}{fifth}\n"),
+		format!("{six_lines}more\n"),
+		six_lines.clone(),
+	] {
+		fs::write(&marker, &text).unwrap();
+		assert!(matches!(
+			merge_evidence::read(&fixture.dir, "main", Some(local)),
+			merge_evidence::Read::Damaged
+		));
+		let opened = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+		assert!(opened.status().contains(merge_evidence::RECOVERED));
+		assert!(opened.lineage().guard);
+		assert!(opened.lineage().merge_inputs.is_empty());
+		if text == six_lines {
+			assert_eq!(fs::read_to_string(&marker).unwrap(), plain);
+		} else {
+			assert!(!marker.exists());
+		}
+		fs::remove_file(&metadata).unwrap();
+	}
+	fs::write(&marker, format!("none\n{}\n1\n", hex::encode([87; 32]))).unwrap();
+	let opened = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+	assert!(!opened.lineage().has_merge_evidence());
+	assert!(!marker.exists());
+
+	let mut guarded = merge_evidence::Entry::for_copy(local, true);
+	let old_input = [96; 32];
+	guarded.authorize(old_input, PEER_SALT);
+	merge_evidence::stage(&fixture.dir, "main", None, guarded).unwrap();
+	fs::write(&marker, b"new damage").unwrap();
+	let recovered = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+	assert!(recovered.status().contains(merge_evidence::RECOVERED));
+	assert!(recovered.lineage().guard);
+	assert!(recovered.lineage().merge_inputs.is_empty());
+}
+
+#[test]
+fn an_unwritable_guard_refuses_rekey_and_cross_protection_merge_then_retries_at_unlock() {
+	let fixture = Fixture::new("evidence-unwritable");
+	let metadata = fixture.dir.join("main.keptino.merge");
+	fs::create_dir(&metadata).unwrap();
+	let legacy = RekeyMarker {
+		predecessor: None,
+		salt: [95; 32],
+		revision: 99,
+		earlier_salts: Vec::new(),
+		merge_inputs: vec![[96; 32]],
+		merge_salts: vec![PEER_SALT],
+	};
+	legacy.write_in(&fixture.dir, "main").unwrap();
+	let foreign = protected_branch(&fixture, PEER_SALT, "foreign");
+	fixture.put("r2", &foreign);
+	let mut vault = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+	assert!(vault.status().contains(merge_evidence::DAMAGED));
+	assert!(vault.lineage().guard);
+	assert_eq!(RekeyMarker::read_in(&fixture.dir, "main"), Some(legacy));
+	let source = MergeSource::Bucket("r2".into(), sync::digest(&foreign));
+	let opened = vault
+		.prepare_protection_merge(source)
+		.unwrap()
+		.open_key(SecretMemory::from_bytes(&PEER_KEY).unwrap())
+		.unwrap();
+	assert_eq!(
+		vault
+			.finish_protection_merge(&opened, Keep::Here)
+			.unwrap_err(),
+		merge_evidence::DAMAGED
+	);
+	vault
+		.database
+		.rekey(SecretMemory::from_bytes(&KEY).unwrap(), &[89; 32]);
+	vault.note_rekey();
+	assert!(
+		block_on(vault.save_synced())
+			.unwrap_err()
+			.contains(merge_evidence::DAMAGED)
+	);
+	assert_eq!(fixture.local(), fixture.origin);
+	assert_eq!(fixture.object("r2"), foreign);
+	fs::remove_dir(&metadata).unwrap();
+	let vault = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+	assert!(vault.status().contains(merge_evidence::RECOVERED));
+	assert!(vault.lineage().guard);
+	assert!(vault.lineage().merge_inputs.is_empty());
+}
+
+#[test]
+fn a_first_merge_interrupted_before_install_allows_the_next_save_and_rekey() {
+	for rekey in [false, true] {
+		let mut fixture = Fixture::new(&format!("evidence-first-merge-abort-{rekey}"));
+		let base = summary(&fixture.local());
+		let peer = protected_branch(&fixture, PEER_SALT, "peer");
+		let source = bucket_for_merge(&fixture, "r2", &peer);
+		let opened = fixture
+			.vault
+			.prepare_protection_merge(source)
+			.unwrap()
+			.open_key(SecretMemory::from_bytes(&PEER_KEY).unwrap())
+			.unwrap();
+		let blocker = fixture.dir.join(".main.keptino");
+		fs::create_dir(&blocker).unwrap();
+		assert!(
+			fixture
+				.vault
+				.finish_protection_merge(&opened, Keep::Here)
+				.is_err()
+		);
+		assert!(fixture.dir.join("main.keptino.merge").exists());
+		assert_eq!(summary(&fixture.local()), base);
+		assert!(matches!(
+			merge_evidence::read(&fixture.dir, "main", Some(base)),
+			merge_evidence::Read::None
+		));
+		fs::remove_dir(&blocker).unwrap();
+		profiles::write_switches(&fixture.dir, "main", &[]).unwrap();
+
+		if rekey {
+			fixture
+				.vault
+				.database
+				.rekey(SecretMemory::from_bytes(&KEY).unwrap(), &[88; 32]);
+			fixture.vault.note_rekey();
+		}
+		assert!(block_on(fixture.vault.save_synced()).is_ok());
+		assert!(!fixture.dir.join("main.keptino.merge").exists());
+		let next = summary(&fixture.local());
+		if rekey {
+			let marker = RekeyMarker::read_in(&fixture.dir, "main").unwrap();
+			assert_eq!(marker.salt, next.salt);
+			assert_eq!(
+				marker.predecessor,
+				Some(blake3::Hash::from_bytes(base.digest))
+			);
+		}
+		let reopened = unlock_fixture(&fixture, Some(&snapshot(&fixture))).unwrap();
+		assert!(!reopened.lineage().has_merge_evidence());
+		assert!(!reopened.status().contains("merge evidence"));
+	}
+}
+
+#[test]
+fn exact_policies_survive_staging_a_first_merge_a_save_and_an_independent_adoption() {
+	let mut fixture = Fixture::new("evidence-staged");
+	let base = fixture.local();
+	let before = summary(&base);
+	let peer = protected_branch(&fixture, PEER_SALT, "input");
+	let source = bucket_for_merge(&fixture, "r2", &peer);
+	let opened = fixture
+		.vault
+		.prepare_protection_merge(source)
+		.unwrap()
+		.open_key(SecretMemory::from_bytes(&PEER_KEY).unwrap())
+		.unwrap();
+	let blocked_commit = fixture.dir.join(".main.keptino");
+	fs::create_dir(&blocked_commit).unwrap();
+	assert!(
+		fixture
+			.vault
+			.finish_protection_merge(&opened, Keep::Here)
+			.is_err()
+	);
+	assert!(matches!(
+		merge_evidence::read(&fixture.dir, "main", Some(before)),
+		merge_evidence::Read::None
+	));
+	fs::remove_dir(&blocked_commit).unwrap();
+	let metadata = fixture.dir.join("main.keptino.merge");
+	fs::write(&metadata, b"damaged").unwrap();
+	assert_eq!(
+		merge_evidence::recover(&fixture.dir, "main", before),
+		Some(merge_evidence::RECOVERED)
+	);
+	fixture
+		.vault
+		.finish_protection_merge(&opened, Keep::Here)
+		.unwrap();
+	let merged = fixture.local();
+	let merged_copy = summary(&merged);
+	let peer_digest = sync::digest(&peer);
+	let evidence = || merge_evidence::read(&fixture.dir, "main", Some(summary(&fixture.local())));
+	assert!(evidence().active().unwrap().permits("r2", peer_digest));
+
+	fs::create_dir(&blocked_commit).unwrap();
+	assert!(
+		write_database(
+			&fixture.vault.database,
+			&fixture.dir,
+			"main",
+			None,
+			false,
+			EvidenceChange::Carry,
+			false
+		)
+		.is_err()
+	);
+	assert_eq!(fixture.local(), merged);
+	assert!(evidence().active().unwrap().permits("r2", peer_digest));
+	let staged = fs::read_to_string(&metadata).unwrap();
+	assert_eq!(
+		serde_json::from_str::<serde_json::Value>(&staged).unwrap()["entries"]
+			.as_array()
+			.unwrap()
+			.len(),
+		2
+	);
+	fs::remove_dir(&blocked_commit).unwrap();
+	write_database(
+		&fixture.vault.database,
+		&fixture.dir,
+		"main",
+		None,
+		false,
+		EvidenceChange::Carry,
+		false,
+	)
+	.unwrap();
+	assert!(evidence().active().unwrap().permits("r2", peer_digest));
+	assert!(evidence().lineage(None).guard);
+
+	let old = summary(&fixture.local());
+	let mut independent = fixture.branch("independent", "another history");
+	while summary(&independent).revision < old.revision {
+		let db = open(&independent);
+		set(&db, "independent", &format!("revision {:?}", db.revision()));
+		independent = db.encode(false, KdfParams::DEBUG).unwrap();
+	}
+	let next = summary(&independent);
+	assert_eq!((next.salt, next.revision), (old.salt, old.revision));
+	merge_evidence::adopt(&fixture.dir, "main", Some(old), next).unwrap();
+	assert!(evidence().active().unwrap().permits("r2", peer_digest));
+	fs::write(fixture.dir.join("main.keptino"), &independent).unwrap();
+	assert!(evidence().lineage(None).guard);
+	assert!(!evidence().active().unwrap().permits("r2", peer_digest));
+	fs::write(fixture.dir.join("main.keptino"), &merged).unwrap();
+	assert!(matches!(evidence(), merge_evidence::Read::Damaged));
+	assert_eq!(
+		merge_evidence::recover(&fixture.dir, "main", merged_copy),
+		Some(merge_evidence::RECOVERED)
+	);
+	assert!(evidence().lineage(None).guard);
+	assert!(evidence().lineage(None).merge_inputs.is_empty());
+}
+
+#[test]
+fn no_readable_local_copy_means_an_explicit_pick_even_if_one_bucket_ranks_newest() {
+	let fixture = Fixture::new("evidence-pick");
+	let local = fixture.dir.join("main.keptino");
+	fs::remove_file(&local).unwrap();
+	fs::write(fixture.dir.join("main.keptino.merge"), b"damaged").unwrap();
+	let newer = fixture.branch("newer", "second");
+	fixture.put("r2", &newer);
+	let refusal = unlock_fixture(&fixture, None).err().unwrap();
+	let Refusal::Choose { reason, copies } = refusal else {
+		panic!("expected choices");
+	};
+	assert_eq!(reason, merge_evidence::DAMAGED);
+	assert!(
+		copies
+			.iter()
+			.any(|copy| copy.pick == Pick::Profile("r2".into(), sync::digest(&newer)))
+	);
+	assert!(!local.exists());
+	let picked = Pick::Profile("aws".into(), sync::digest(&fixture.origin));
+	let opened = unlock_fixture_with_pick(&fixture, None, &KEY, Some(&picked)).unwrap();
+	assert_eq!(fixture.local(), fixture.origin);
+	assert!(opened.lineage().guard);
+}
+
+#[test]
+fn retirement_requires_one_fresh_read_of_all_enabled_buckets_and_all_records_enabled() {
+	let fixture = Fixture::new("evidence-settle");
+	let base = summary(&fixture.origin);
+	let mut evidence = merge_evidence::Entry::for_copy(base, false);
+	evidence.authorize([54; 32], PEER_SALT);
+	merge_evidence::stage(&fixture.dir, "main", None, evidence).unwrap();
+	let attempts = || {
+		let settlement = buckets::settle_evidence(&fixture.vault.lock_sync());
+		block_on(settlement);
+	};
+	let retained = || assert!(has_merge_evidence(&fixture.dir, "main", base));
+	profiles::write_switches(&fixture.dir, "main", &[]).unwrap();
+	attempts();
+	retained();
+	let before = *fixture.buckets["r2"].requests.lock().unwrap();
+	profiles::write_switches(
+		&fixture.dir,
+		"main",
+		&["backblaze".to_owned(), "aws".to_owned()],
+	)
+	.unwrap();
+	attempts();
+	assert_eq!(*fixture.buckets["r2"].requests.lock().unwrap(), before);
+	retained();
+	set_bucket_record(&fixture, "r2", None);
+	profiles::write_switches(
+		&fixture.dir,
+		"main",
+		&["backblaze".into(), "aws".into(), "r2".into()],
+	)
+	.unwrap();
+	*fixture.buckets["r2"].reachable.lock().unwrap() = false;
+	attempts();
+	retained();
+	*fixture.buckets["r2"].reachable.lock().unwrap() = true;
+	let foreign = protected_branch(&fixture, PEER_SALT, "unmerged");
+	fixture.put("r2", &foreign);
+	attempts();
+	retained();
+	fixture.put("r2", &fixture.origin);
+	fixture.put("aws", &foreign);
+	attempts();
+	retained();
+	fixture.put("aws", &fixture.origin);
+	attempts();
+	assert!(!has_merge_evidence(&fixture.dir, "main", base));
 }

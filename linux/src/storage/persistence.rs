@@ -4,6 +4,7 @@
 //! The file format, the cryptography, the database model and the selection
 //! rules are `libkeptino`'s; this module supplies the I/O around them.
 
+pub(super) mod merge_evidence;
 mod merging;
 mod repair_file;
 pub use libkeptino::vault::Keep;
@@ -50,6 +51,35 @@ use zeroize::Zeroizing;
 /// both platforms read unmarked vaults with a revision. The interop harness
 /// turns it on only to regenerate the marked fixtures.
 const WRITE_AAD_FORMAT: bool = cfg!(feature = "write-format-2");
+
+pub(super) fn has_merge_evidence(dir: &Path, name: &str, copy: Summary) -> bool {
+	merge_evidence::read(dir, name, Some(copy))
+		.active()
+		.is_some()
+}
+
+/// Caller holds the write lock and has rechecked the storage selection.
+pub(super) fn retire_merge_evidence(
+	dir: &Path,
+	name: &str,
+	copy: Summary,
+	bytes: &[u8],
+	enabled: &[String],
+) {
+	if merge_evidence::installed(dir, name, bytes)
+		&& has_merge_evidence(dir, name, copy)
+		&& let Ok(mut lines) = profiles::verified(dir, name)
+		&& lines.keys().all(|profile| enabled.contains(profile))
+	{
+		for profile in enabled {
+			lines.insert(profile.clone(), Verified::Object(copy.digest));
+		}
+		if profiles::write_verified(dir, name, &lines).is_err() {
+			return;
+		}
+		merge_evidence::retire(dir, name, copy);
+	}
+}
 
 fn revision_path(db_name: &str) -> PathBuf {
 	base_path().join(format!("{db_name}.revision"))
@@ -273,7 +303,14 @@ impl OpenedVault {
 	/// The copy a pending rekey replaces, and the salts from before it,
 	/// which a bucket may still hold.
 	fn lineage(&self) -> Lineage {
-		Lineage::of(
+		let session = self.lock_sync();
+		let (dir, name) = session.place();
+		let evidence = if session.evidence_write_failed {
+			merge_evidence::Read::Damaged
+		} else {
+			merge_evidence::read(&dir, &name, session.base.as_ref().map(|(_, copy)| *copy))
+		};
+		evidence.lineage(
 			self.rekey
 				.lock()
 				.unwrap_or_else(|e| e.into_inner())
@@ -297,7 +334,11 @@ impl OpenedVault {
 				return Err(SaveFailure::Unverified.to_string());
 			}
 			if on {
-				buckets::switch_on(&sync, &profile, &lineage).await
+				buckets::switch_on(&sync, &profile, &lineage).await?;
+				let settlement =
+					buckets::settle_evidence(&sync.lock().unwrap_or_else(|e| e.into_inner()));
+				settlement.await;
+				Ok(())
 			} else {
 				buckets::switch_off(&sync, &profile)
 			}
@@ -319,6 +360,9 @@ impl OpenedVault {
 				return Err(SaveFailure::Unverified.to_string());
 			}
 			buckets::recover(&sync, &profile, &lineage).await?;
+			let settlement =
+				buckets::settle_evidence(&sync.lock().unwrap_or_else(|e| e.into_inner()));
+			settlement.await;
 			let name = profiles::shown(&profile);
 			let status = sync
 				.lock()
@@ -573,6 +617,7 @@ fn creation_blocker(dir: &Path, db_name: &str) -> Option<String> {
 	[
 		format!("{db_name}.keptino"),
 		format!("{db_name}.keptino.rekey"),
+		format!("{db_name}.keptino.merge"),
 		format!("{db_name}.revision"),
 		format!("{db_name}.writer"),
 		format!("{db_name}.storage"),
@@ -772,15 +817,22 @@ fn plan(
 	let name = |i: usize| gathered.buckets[index[i]].0.clone();
 	let fetch = |i: usize| &gathered.buckets[index[i]].2;
 	let local_protection = local
-		.filter(|_| !lineage.merge_salts.is_empty())
+		.filter(|_| lineage.has_merge_evidence())
 		.and_then(|(bytes, _)| Envelope::parse(bytes, KdfParams::BUILD_DEFAULT).ok());
-	let decide = |reference: Option<Summary>, lineage: &Lineage| {
+	let decide = |reference: Option<Summary>, lineage: &Lineage, protection: Option<&Envelope>| {
 		let mut candidates = inputs.clone();
 		let held: Vec<_> = candidates
 			.iter_mut()
 			.enumerate()
 			.map(|(i, bucket)| {
-				let state = lineage.held_protection(fetch(i), local_protection.as_ref());
+				let state = if fetch(i)
+					.summary()
+					.is_some_and(|copy| lineage.scoped_predecessor(&name(i), &copy))
+				{
+					Some(State::Behind)
+				} else {
+					lineage.held_protection(fetch(i), protection)
+				};
 				if state.is_some() {
 					bucket.found = sync::Found::Unreachable;
 				}
@@ -791,9 +843,13 @@ fn plan(
 		for (i, state) in held.iter().enumerate() {
 			if let Some(state) = state {
 				decision.states[i] = *state;
-				decision.records[i] = fetch(i)
-					.summary()
-					.and_then(|copy| sync::hold_line(inputs[i].verified, copy.digest));
+				decision.records[i] = if *state == State::Behind {
+					None
+				} else {
+					fetch(i)
+						.summary()
+						.and_then(|copy| lineage.hold_line(inputs[i].verified, copy.digest))
+				};
 			}
 		}
 		(decision, held)
@@ -839,6 +895,25 @@ fn plan(
 			}
 		}
 	};
+
+	if local.is_none() && lineage.guard && pick.is_none() {
+		let copies: Vec<_> = (0..inputs.len())
+			.filter(|&i| {
+				fetch(i)
+					.summary()
+					.is_some_and(|copy| policy::check_revision(copy.revision, floor).is_ok())
+			})
+			.filter_map(|i| offer(Origin::Bucket(i), false))
+			.collect();
+		return if copies.is_empty() {
+			Err(merge_evidence::DAMAGED.into())
+		} else {
+			Err(Refusal::Choose {
+				reason: merge_evidence::DAMAGED.into(),
+				copies,
+			})
+		};
+	}
 
 	if let Some(pick) = pick {
 		let ((bytes, at, chosen), shown, place) = match pick {
@@ -889,11 +964,21 @@ fn plan(
 		// Where each bucket stands against the chosen copy. Only buckets
 		// holding exactly it are verified now; the others keep their lines.
 		// A bucket copy chosen ends any pending password change here.
-		let lineage = match at {
-			Where::Local => lineage.clone(),
-			Where::Bucket(_) => Lineage::default(),
+		let adopted = matches!(at, Where::Bucket(_))
+			&& local.is_none_or(|(_, copy)| copy.digest != chosen.digest);
+		let lineage = if adopted {
+			Lineage {
+				guard: lineage.has_merge_evidence(),
+				..Lineage::default()
+			}
+		} else {
+			lineage.clone()
 		};
-		let (mut again, held) = decide(Some(chosen), &lineage);
+		let chosen_protection = lineage
+			.has_merge_evidence()
+			.then(|| Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT).ok())
+			.flatten();
+		let (mut again, held) = decide(Some(chosen), &lineage, chosen_protection.as_ref());
 		guard(&lineage, Some(&chosen), &mut again.states);
 		// A bucket holding another side at the chosen copy's revision or
 		// later is a conflict until resolved, and its line is held so no
@@ -922,7 +1007,11 @@ fn plan(
 		// The operator chose the copy the core ranks first, as from the
 		// prompt beside another vault: this device's copy, if it ranked, is
 		// set aside just as when it opens without a choice (ADR 0092).
-		let (unpicked, _) = decide(local.map(|(_, summary)| *summary), &lineage);
+		let (unpicked, _) = decide(
+			local.map(|(_, summary)| *summary),
+			&lineage,
+			local_protection.as_ref(),
+		);
 		// Whether the copy chosen is the one the core ranks first, whatever
 		// else ranked: chosen, it opens under the same checks as without a
 		// choice.
@@ -976,7 +1065,11 @@ fn plan(
 		});
 	}
 
-	let (mut decision, held) = decide(local.map(|(_, summary)| *summary), lineage);
+	let (mut decision, held) = decide(
+		local.map(|(_, summary)| *summary),
+		lineage,
+		local_protection.as_ref(),
+	);
 	guard(
 		lineage,
 		local.map(|(_, summary)| summary),
@@ -1204,14 +1297,17 @@ async fn open(
 	// bucket still holding the copy from before is behind, not another
 	// vault, and the next save writes over it.
 	let pending_rekey = RekeyMarker::read(db_name).filter(|marker| {
-		local_envelope
-			.as_ref()
-			.is_some_and(|env| marker.covers(env))
+		marker.merge_inputs.is_empty()
+			&& marker.merge_salts.is_empty()
+			&& local_envelope
+				.as_ref()
+				.is_some_and(|env| marker.covers(env))
 	});
 	if pending_rekey.is_some() {
 		info("Finishing a rekey: a bucket may still hold the copy from before it.");
 	}
-	let lineage = Lineage::of(pending_rekey.as_ref());
+	let evidence = merge_evidence::read(&dir, db_name, local.as_ref().map(|(_, copy)| *copy));
+	let lineage = evidence.lineage(pending_rekey.as_ref());
 	let mut fork = None;
 	let decision = plan(
 		db_name,
@@ -1410,24 +1506,37 @@ async fn open(
 	// put first, or the one the operator chose, opened and is kept here.
 	// After a ranked fallback the plan holds only the losing buckets' holds,
 	// and those are recorded all the same (ADR 0092).
-	if (record || ranked_fallback)
-		&& (plan.picked || !plan.records.is_empty())
-		&& let Ok(lines) = profiles::verified(&dir, db_name)
-		&& let Err(err) = profiles::write_verified(&dir, db_name, &lines_after(&plan, lines))
+	if matches!(at, Where::Bucket(_))
+		&& lineage.has_merge_evidence()
+		&& local
+			.as_ref()
+			.is_none_or(|(_, copy)| copy.digest != sync::digest(bytes))
 	{
-		warn(&format!("Cannot record what the buckets hold: {err}"));
+		plan.records
+			.retain(|_, record| *record == Verified::Object(sync::digest(bytes)));
 	}
-	let mut rekey = if installed.not_kept.is_none() {
-		keys::reconcile_marker(db_name, Some(&copies[opened.index].0))
-	} else {
-		pending_rekey
+	let rekey = {
+		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
+		if (record || ranked_fallback)
+			&& (plan.picked || !plan.records.is_empty())
+			&& let Ok(lines) = profiles::verified(&dir, db_name)
+			&& let Err(err) = profiles::write_verified(&dir, db_name, &lines_after(&plan, lines))
+		{
+			warn(&format!("Cannot record what the buckets hold: {err}"));
+		}
+		if installed.evidence_write_failed {
+			None
+		} else if plan.picked && matches!(at, Where::Bucket(_)) {
+			// The chosen copy is now the local file and ends the pending
+			// change of the copy it replaced.
+			RekeyMarker::remove(db_name);
+			None
+		} else if installed.not_kept.is_none() {
+			keys::reconcile_marker(db_name, Some(&copies[opened.index].0))
+		} else {
+			pending_rekey
+		}
 	};
-	if plan.picked && matches!(at, Where::Bucket(_)) {
-		// The chosen copy is now the local file: a pending change of the
-		// copy it replaced is over.
-		RekeyMarker::remove(db_name);
-		rekey = None;
-	}
 	// The line naming the ranked copy that opened.
 	let newest = plan
 		.ranked
@@ -1449,6 +1558,8 @@ async fn open(
 		session.paused = paused;
 	}
 	session.set_base(Arc::clone(bytes));
+	session.evidence_write_failed = installed.evidence_write_failed;
+	buckets::settle_evidence(&session).await;
 	Ok(OpenedVault {
 		database,
 		sync: Arc::new(Mutex::new(session)),
@@ -1463,11 +1574,41 @@ async fn open(
 /// What became of the local file once a copy opened.
 struct Installed {
 	repair_note: Option<String>,
+	evidence_write_failed: bool,
 	/// This device's copy, set aside as the displaced copy.
 	displaced: Option<Displaced>,
 	/// Why the bucket copy that opened could not be kept here: uploads
 	/// pause and nothing is recorded.
 	not_kept: Option<String>,
+}
+
+impl Installed {
+	fn finish_evidence(
+		&mut self,
+		dir: &Path,
+		name: &str,
+		bytes: &[u8],
+		copy: Summary,
+		recovered_by_adoption: bool,
+	) {
+		if !merge_evidence::installed(dir, name, bytes) {
+			self.evidence_write_failed = matches!(
+				merge_evidence::read(dir, name, Some(copy)),
+				merge_evidence::Read::Damaged
+			);
+			return;
+		}
+		let note = merge_evidence::recover(dir, name, copy)
+			.or(recovered_by_adoption.then_some(merge_evidence::RECOVERED));
+		self.evidence_write_failed = note == Some(merge_evidence::DAMAGED);
+		if let Some(note) = note {
+			self.repair_note = Some(
+				self.repair_note
+					.take()
+					.map_or_else(|| note.into(), |repair| format!("{repair} {note}")),
+			);
+		}
+	}
 }
 
 /// Keeps the bucket copy that opened as the local file, its exact bytes,
@@ -1496,6 +1637,7 @@ fn install_observed(
 ) -> Result<Installed, Refusal> {
 	let mut installed = Installed {
 		repair_note: None,
+		evidence_write_failed: false,
 		displaced: None,
 		not_kept: None,
 	};
@@ -1520,13 +1662,18 @@ fn install_observed(
 		)
 	};
 	let accept = || {
-		let _writes = local_writes(dir).map_err(|err| err.to_string())?;
+		let writes = local_writes(dir).map_err(|err| err.to_string())?;
 		if plan.guarded && !unchanged() {
 			return Err(changed());
 		}
-		Ok(())
+		Ok(writes)
 	};
 	let (bytes, at) = &plan.order[index];
+	let copy = Summary::of(bytes, &parse_envelope(bytes, "Vault")?);
+	let stage_adoption = || {
+		merge_evidence::adopt(dir, db_name, local.map(|(_, copy)| *copy), copy)
+			.map_err(|err| format!("Cannot record merge evidence: {err}"))
+	};
 	let Where::Bucket(profile) = at else {
 		if let Some(o) = observed.filter(|o| o.repaired) {
 			let _writes = local_writes(dir).map_err(|err| err.to_string())?;
@@ -1535,8 +1682,10 @@ fn install_observed(
 			}
 			installed.repair_note =
 				Some(repair_file::write_repaired(&path, bytes, o.had_io_error)?);
+			installed.finish_evidence(dir, db_name, bytes, copy, false);
 		} else {
-			accept()?;
+			let _writes = accept()?;
+			installed.finish_evidence(dir, db_name, bytes, copy, false);
 		}
 		return Ok(installed);
 	};
@@ -1555,6 +1704,7 @@ fn install_observed(
 			Err(e) => return Err(format!("Cannot read the vault revision: {e}").into()),
 		};
 		check_revision(parse_envelope(bytes, "Bucket")?.revision, floor, db_name)?;
+		let recovered = stage_adoption()?;
 		repair_file::preserve_damaged(&path)
 			.map_err(|e| format!("Cannot keep the damaged copy: {e}"))?;
 		repair_file::install_verified(&path, bytes).map_err(|e| {
@@ -1564,13 +1714,15 @@ fn install_observed(
 			)
 		})?;
 		installed.repair_note = Some("The damaged copy was kept beside the vault.".into());
+		installed.finish_evidence(dir, db_name, bytes, copy, recovered);
 		return Ok(installed);
 	}
 	let digest = sync::digest(bytes);
 	if !(plan.picked || index == 0 || plan.ranked.is_some())
 		|| local.is_some_and(|(_, summary)| summary.digest == digest)
 	{
-		accept()?;
+		let _writes = accept()?;
+		installed.finish_evidence(dir, db_name, bytes, copy, false);
 		return Ok(installed);
 	}
 	let displace = plan
@@ -1578,44 +1730,53 @@ fn install_observed(
 		.as_ref()
 		.and_then(|ranked| ranked.displace.as_ref());
 	if let Some((aside, summary)) = displace {
-		if let Err((err, changed)) =
-			replace_displacing(dir, db_name, aside, bytes, observed.map(|o| o.guard))
-		{
-			if changed {
-				return Err(format!("{err} Unlock again.").into());
-			}
-			// Offered again with the operator's consent to rotate this
-			// device's copy into a generation, bound to that copy.
-			let choices: Vec<CopyChoice> = plan
-				.ranked
-				.as_ref()
-				.map(|ranked| ranked.choices.clone())
-				.unwrap_or_default()
-				.into_iter()
-				.map(|mut choice| {
-					if let Pick::Profile(profile, digest) = choice.pick {
-						choice.pick = Pick::Replacing {
-							profile,
-							digest,
-							local: summary.digest,
-						};
-					}
-					choice
-				})
-				.collect();
-			if choices.is_empty() {
-				return Err(format!(
+		let recovered = match replace_displacing(
+			dir,
+			db_name,
+			aside,
+			bytes,
+			observed.map(|o| o.guard),
+		) {
+			Ok(recovered) => recovered,
+			Err((err, changed)) => {
+				if changed {
+					return Err(format!("{err} Unlock again.").into());
+				}
+				// Offered again with the operator's consent to rotate this
+				// device's copy into a generation, bound to that copy.
+				let choices: Vec<CopyChoice> = plan
+					.ranked
+					.as_ref()
+					.map(|ranked| ranked.choices.clone())
+					.unwrap_or_default()
+					.into_iter()
+					.map(|mut choice| {
+						if let Pick::Profile(profile, digest) = choice.pick {
+							choice.pick = Pick::Replacing {
+								profile,
+								digest,
+								local: summary.digest,
+							};
+						}
+						choice
+					})
+					.collect();
+				if choices.is_empty() {
+					return Err(format!(
 					"{err} Nothing was changed. Open this device's copy, then keep or discard the displaced copy in Storage."
 				)
 				.into());
+				}
+				return Err(Refusal::Choose {
+					reason: format!(
+						"{err} Nothing was changed. Choose the copy to open; a bucket copy replaces this device's, which is kept as a generation."
+					),
+					copies: choices,
+				});
 			}
-			return Err(Refusal::Choose {
-				reason: format!(
-					"{err} Nothing was changed. Choose the copy to open; a bucket copy replaces this device's, which is kept as a generation."
-				),
-				copies: choices,
-			});
-		}
+		};
+		let _writes = local_writes(dir).map_err(|err| err.to_string())?;
+		installed.finish_evidence(dir, db_name, bytes, copy, recovered);
 		installed.displaced = Some(Displaced {
 			digest: summary.digest,
 			revision: summary.revision,
@@ -1625,15 +1786,32 @@ fn install_observed(
 	}
 	let written = {
 		let _writes = local_writes(dir).map_err(|err| err.to_string())?;
-		if plan.guarded && !unchanged() {
+		let has_evidence = !matches!(
+			merge_evidence::read(dir, db_name, local.map(|(_, copy)| *copy)),
+			merge_evidence::Read::None
+		);
+		if (plan.guarded || has_evidence) && !unchanged() {
 			return Err(changed());
 		}
-		write_atomic_keeping(
+		let recovered = stage_adoption()?;
+		let written = write_atomic_keeping(
 			&dir.join(format!(".{db_name}.keptino")),
 			&dir.join(format!("{db_name}.keptino")),
 			bytes,
 			GENERATIONS,
 		)
+		.and_then(|()| {
+			if has_evidence && !merge_evidence::installed(dir, db_name, bytes) {
+				return Err(io::Error::other(
+					"The installed copy could not be verified.",
+				));
+			}
+			Ok(())
+		});
+		if written.is_ok() {
+			installed.finish_evidence(dir, db_name, bytes, copy, recovered);
+		}
+		written
 	};
 	if let Err(err) = written {
 		let from = profiles::shown(profile);
@@ -1750,7 +1928,7 @@ fn replace_displacing(
 	aside: &[u8],
 	new: &[u8],
 	guard: Option<[u8; 32]>,
-) -> Result<(), (String, bool)> {
+) -> Result<bool, (String, bool)> {
 	let _writes = local_writes(dir).map_err(|err| (err.to_string(), false))?;
 	let wrote = set_aside(dir, db_name, aside).map_err(|err| (err, false))?;
 	let path = dir.join(format!("{db_name}.keptino"));
@@ -1772,12 +1950,33 @@ fn replace_displacing(
 			false,
 		));
 	}
+	let stage = || {
+		let old = Summary::of(aside, &parse_envelope(aside, "Local")?);
+		let next = Summary::of(new, &parse_envelope(new, "Bucket")?);
+		merge_evidence::adopt(dir, db_name, Some(old), next)
+			.map_err(|err| format!("Cannot record merge evidence: {err}"))
+	};
+	let recovered = match stage() {
+		Ok(recovered) => recovered,
+		Err(err) => {
+			undo();
+			return Err((err, false));
+		}
+	};
 	if let Err(err) = write_atomic_keeping(
 		&dir.join(format!(".{db_name}.keptino")),
 		&path,
 		new,
 		GENERATIONS,
-	) {
+	)
+	.and_then(|()| {
+		if !merge_evidence::installed(dir, db_name, new) {
+			return Err(io::Error::other(
+				"The installed copy could not be verified.",
+			));
+		}
+		Ok(())
+	}) {
 		if still_aside() {
 			undo();
 			return Err((
@@ -1792,7 +1991,7 @@ fn replace_displacing(
 			true,
 		));
 	}
-	Ok(())
+	Ok(recovered)
 }
 
 /// The displaced copy's bytes, only while it is still the one the operator
@@ -3674,8 +3873,7 @@ mod tests {
 			let lineage = Lineage {
 				predecessor: Some(sync::digest(&before)),
 				earlier_salts: vec![[1; SALT_SIZE]],
-				merge_inputs: Vec::new(),
-				merge_salts: Vec::new(),
+				..Lineage::default()
 			};
 			let (reason, copies) = picks(
 				fixture

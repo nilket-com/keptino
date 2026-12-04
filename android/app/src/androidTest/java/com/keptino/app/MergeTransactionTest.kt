@@ -98,6 +98,100 @@ class MergeTransactionTest {
         done
     }
 
+    @Test fun ordinarySaveAndIndependentAdoptionKeepSeparatePoliciesOnBothSidesOfTheInstall() {
+        val base = edit(null, "base")
+        val otherPassword = "other password".toByteArray()
+        val peer = rekeyFixturePassword(name, edit(base, "peer"), password, otherPassword, pepper)
+        install(base, base)
+        val metadata = File(primary.path + ".merge")
+        metadata.writeText("malformed")
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(name, base))
+        val handle = Core.open(name, password, pepper, base, null, 4096)
+        val copy = Core.openCopy(peer, otherPassword, pepper, null)
+        val merged = try {
+            checkNotNull(storage.mergeAcrossAndCommit(name, handle, copy, false, MergeBase.Save(base, BucketStamp.of(base).revision),
+                BucketStamp.of(peer), null, {}).bytes)
+        } finally { Core.close(copy); Core.close(handle) }
+        assertThrows(org.json.JSONException::class.java) { org.json.JSONArray(metadata.readText()) }
+        val input = BucketStamp.of(peer).digest
+        val restarted = VaultStorage(context)
+        fun policy(bytes: ByteArray) = checkNotNull(restarted.mergeEvidence(name, BucketStamp.of(bytes)).evidence)
+        assertTrue(policy(merged).guard)
+        assertTrue(input in policy(merged).inputs)
+        fun save(): ByteArray {
+            val h = Core.open(name, password, pepper, merged, null, 4096)
+            try { return storage.save(name, h, BucketStamp.of(merged).revision) }
+            finally { Core.close(h) }
+        }
+        checkpoint = { if (it == MergeCheckpoint.BeforeInstall) error("stopped before install") }
+        assertThrows(IllegalStateException::class.java) { save() }
+        assertArrayEquals(merged, storage.read(name))
+        assertTrue(input in policy(merged).inputs)
+        checkpoint = { if (it == MergeCheckpoint.BeforeReadback) error("stopped after install") }
+        assertThrows(UnverifiedVaultSave::class.java) { save() }
+        val saved = checkNotNull(restarted.read(name))
+        assertTrue(input in policy(saved).inputs)
+        assertTrue(policy(saved).guard)
+
+        var independent = base
+        while (BucketStamp.of(independent).revision < BucketStamp.of(saved).revision) {
+            independent = edit(independent, "independent-${BucketStamp.of(independent).revision}")
+        }
+        assertEquals(BucketStamp.of(saved).salt, BucketStamp.of(independent).salt)
+        assertEquals(BucketStamp.of(saved).revision, BucketStamp.of(independent).revision)
+        checkpoint = { if (it == MergeCheckpoint.BeforeInstall) error("stopped before install") }
+        assertThrows(IllegalStateException::class.java) { storage.adopt(name, saved, independent) }
+        assertArrayEquals(saved, restarted.read(name))
+        assertTrue(input in policy(saved).inputs)
+        checkpoint = { if (it == MergeCheckpoint.BeforeReadback) error("stopped after install") }
+        assertThrows(IllegalStateException::class.java) { storage.adopt(name, saved, independent) }
+        assertArrayEquals(independent, restarted.read(name))
+        assertTrue(policy(independent).guard)
+        assertTrue(policy(independent).inputs.isEmpty())
+    }
+
+    @Test fun aLegacyArrayRequiresAnExactBindingAndACorruptFileThatCannotBeWrittenStaysGuarded() {
+        val base = edit(null, "base")
+        val local = edit(base, "local")
+        val independent = edit(base, "independent")
+        val stamp = BucketStamp.of(local)
+        val input = BucketStamp.of(base).digest
+        install(local, local)
+        val metadata = File(primary.path + ".merge")
+        val old = MergeEvidence(stamp.salt, stamp.revision - 1uL, setOf(input), setOf(stamp.salt), emptyMap())
+        metadata.writeText(org.json.JSONArray(listOf(old.copy(installedDigest = stamp.digest).json())).toString())
+        assertNull(storage.reconcileMerge(name, local))
+        assertEquals(setOf(input), storage.mergeEvidence(name, stamp).evidence?.inputs)
+        assertEquals(2, org.json.JSONObject(metadata.readText()).getInt("version"))
+
+        metadata.writeText(org.json.JSONArray(listOf(old.json())).toString())
+        primary.writeBytes(independent)
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(name, independent))
+        assertTrue(checkNotNull(storage.mergeEvidence(name, BucketStamp.of(independent)).evidence).inputs.isEmpty())
+        metadata.writeText("malformed")
+        val blockedWrite = File(metadata.path + ".new")
+        assertTrue(blockedWrite.mkdir())
+        val contents = File(blockedWrite, "keep")
+        contents.writeText("prevents AtomicFile from deleting this directory")
+        assertEquals(DAMAGED_MERGE_EVIDENCE, storage.reconcileMerge(name, independent))
+        assertTrue(storage.mergeEvidence(name, BucketStamp.of(independent)).damaged)
+        val peerPassword = "other password".toByteArray()
+        val peer = rekeyFixturePassword(name, independent, password, peerPassword, pepper)
+        val refusal = assertThrows(IllegalStateException::class.java) { storage.stageMergeRekey(name, independent, peer) }
+        assertEquals(DAMAGED_MERGE_EVIDENCE, refusal.message)
+        val handle = Core.open(name, password, pepper, independent, null, 4096)
+        val copy = Core.openCopy(peer, peerPassword, pepper, null)
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                storage.mergeAcrossAndCommit(name, handle, copy, false, MergeBase.Save(independent, stamp.revision), BucketStamp.of(peer), null, {})
+            }
+        } finally { Core.close(copy); Core.close(handle) }
+        assertArrayEquals(independent, storage.read(name))
+        assertTrue(contents.delete())
+        assertTrue(blockedWrite.delete())
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(name, independent))
+    }
+
     @Test fun stagedMergeEvidenceSelectsOnlyTheInstalledFileOnBothSidesOfTheInstall() {
         val base = edit(null, "base")
         val first = "different password".toByteArray()
@@ -111,6 +205,11 @@ class MergeTransactionTest {
                     BucketStamp.of(peer), null, {}).bytes
             } finally { Core.close(h); Core.close(copy) }
         }
+        checkpoint = { if (it == MergeCheckpoint.BeforeInstall) error("stopped during first merge") }
+        assertThrows(IllegalStateException::class.java) { commit(base, remote, first, false) }
+        assertEquals(MergeEvidenceRead(), storage.mergeEvidence(name, BucketStamp.of(base)))
+        assertNull(storage.reconcileMerge(name, base))
+        checkpoint = {}
         val installed = checkNotNull(commit(base, remote, first, false))
         val evidence = storage.mergeEvidence(name, BucketStamp.of(installed)).evidence
         assertNotNull(evidence)
@@ -129,6 +228,47 @@ class MergeTransactionTest {
         assertTrue(active.inputs.containsAll(evidence!!.inputs))
         assertTrue(active.guardedSalts.containsAll(evidence.guardedSalts))
         assertTrue(BucketStamp.of(other).digest in active.inputs)
+    }
+
+    @Test fun aFirstMergeInterruptedBeforeInstallAllowsTheNextSaveAndPasswordChange() {
+        val base = edit(null, "base")
+        val peerPassword = "other password".toByteArray()
+        val remote = rekeyFixturePassword(name, edit(base, "bucket edit"), password, peerPassword, pepper)
+        install(base, base)
+        val group = BucketSync(name, settings, storage)
+        var current = base
+        for (rekey in listOf(false, true)) {
+            val stamp = BucketStamp.of(current)
+            group.recordVerified(profile, current)
+            val h = Core.open(name, password, pepper, current, null, 4096)
+            val copy = Core.openCopy(remote, peerPassword, pepper, null)
+            try {
+                checkpoint = { if (it == MergeCheckpoint.BeforeInstall) error("stopped after staging") }
+                assertThrows(IllegalStateException::class.java) {
+                    storage.mergeAcrossAndCommit(name, h, copy, false, MergeBase.Save(current, stamp.revision),
+                        BucketStamp.of(remote), null, {})
+                }
+                assertArrayEquals(current, storage.read(name))
+                assertTrue(storage.hasMergeFile(name))
+                assertEquals(MergeEvidenceRead(), storage.mergeEvidence(name, stamp))
+                checkpoint = {}
+                val next = if (rekey) prepareFixturePassword(h, current, password, "new password".toByteArray(), pepper) else h
+                try {
+                    current = storage.save(name, next, stamp.revision, rekey = rekey, expected = current) { created ->
+                        if (rekey && storage.mergeEvidence(name, stamp) == MergeEvidenceRead()) {
+                            group.prepareRekey(current, created)
+                        }
+                    }
+                } finally { if (next != h) Core.close(next) }
+                assertFalse(storage.hasMergeFile(name))
+                assertNull(storage.reconcileMerge(name, current))
+                if (rekey) {
+                    val record = storage.bucketRecords(name).getValue(profile.name)
+                    assertEquals(stamp.digest, record.predecessor)
+                    assertEquals(BucketStamp.of(current).salt, record.rekeySalt)
+                }
+            } finally { Core.close(copy); Core.close(h) }
+        }
     }
 
     @Test fun heldUnlockRechecksTheFloorBeforeRetainingThePhoneCopy() {

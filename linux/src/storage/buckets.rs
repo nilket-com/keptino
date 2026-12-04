@@ -198,6 +198,8 @@ pub(super) struct Lineage {
 	pub earlier_salts: Vec<[u8; SALT_SIZE]>,
 	pub merge_inputs: Vec<Digest>,
 	pub merge_salts: Vec<[u8; SALT_SIZE]>,
+	pub guard: bool,
+	pub merge_predecessors: BTreeMap<String, (Digest, [u8; SALT_SIZE])>,
 }
 
 impl Lineage {
@@ -207,6 +209,7 @@ impl Lineage {
 			earlier_salts: marker.earlier_salts.clone(),
 			merge_inputs: marker.merge_inputs.clone(),
 			merge_salts: marker.merge_salts.clone(),
+			..Self::default()
 		})
 	}
 
@@ -220,7 +223,7 @@ impl Lineage {
 			(Some(found), Some(ours)) => {
 				found.salt != ours.salt
 					&& !self.authorized(found.digest)
-					&& !self.earlier_salts.contains(&found.salt)
+					&& (self.guard || !self.earlier_salts.contains(&found.salt))
 			}
 			_ => false,
 		}
@@ -228,20 +231,49 @@ impl Lineage {
 
 	pub(super) fn history(&self, floor: Option<u64>) -> History<'_> {
 		History {
-			predecessor: self.predecessor,
+			predecessor: self.predecessor.filter(|_| !self.guard),
 			merge_inputs: &self.merge_inputs,
 			floor,
 		}
 	}
 
+	pub(super) fn has_merge_evidence(&self) -> bool {
+		self.guard || !self.merge_salts.is_empty()
+	}
+
 	fn authorized(&self, digest: Digest) -> bool {
-		self.predecessor == Some(digest) || self.merge_inputs.contains(&digest)
+		!self.guard && self.predecessor == Some(digest) || self.merge_inputs.contains(&digest)
+	}
+
+	pub(super) fn scoped_predecessor(&self, profile: &str, copy: &Summary) -> bool {
+		self.merge_predecessors.get(profile) == Some(&(copy.digest, copy.salt))
+	}
+
+	pub(super) fn hold_line(&self, verified: Verified, digest: Digest) -> Option<Verified> {
+		if self.guard && matches!(verified, Verified::Object(_)) {
+			None
+		} else {
+			sync::hold_line(verified, digest)
+		}
+	}
+
+	fn for_bucket(&self, profile: &str, found: &Fetch) -> std::borrow::Cow<'_, Self> {
+		if let Some(copy) = found
+			.summary()
+			.filter(|copy| self.scoped_predecessor(profile, copy))
+		{
+			let mut lineage = self.clone();
+			lineage.merge_inputs.push(copy.digest);
+			std::borrow::Cow::Owned(lineage)
+		} else {
+			std::borrow::Cow::Borrowed(self)
+		}
 	}
 
 	pub(super) fn held_protection(&self, found: &Fetch, ours: Option<&Envelope>) -> Option<State> {
 		let copy = found.summary()?;
 		let ours = ours?;
-		if !self.merge_salts.contains(&copy.salt)
+		if !self.guard && !self.merge_salts.contains(&copy.salt)
 			|| self.authorized(copy.digest)
 			|| !found.protection_differs(ours)
 		{
@@ -405,6 +437,7 @@ pub(super) struct Session {
 	pub paused: Option<String>,
 	/// The bytes this session opened or last saved, and their summary.
 	pub base: Option<(Arc<Vec<u8>>, Summary)>,
+	pub evidence_write_failed: bool,
 	/// The copy in each bucket the operator confirmed replacing in this
 	/// session: the one write over a copy not behind this session's.
 	replaced: BTreeMap<String, Digest>,
@@ -428,6 +461,7 @@ impl Session {
 			found: BTreeMap::new(),
 			paused: gathered.paused,
 			base: None,
+			evidence_write_failed: false,
 			replaced: BTreeMap::new(),
 			switch_changes: BTreeMap::new(),
 		};
@@ -470,6 +504,7 @@ impl Session {
 			found: BTreeMap::new(),
 			paused: None,
 			base: None,
+			evidence_write_failed: false,
 			replaced: BTreeMap::new(),
 			switch_changes: BTreeMap::new(),
 		};
@@ -500,6 +535,7 @@ impl Session {
 			found: BTreeMap::new(),
 			paused: None,
 			base: None,
+			evidence_write_failed: false,
 			replaced: BTreeMap::new(),
 			switch_changes: BTreeMap::new(),
 		}
@@ -532,6 +568,7 @@ impl Session {
 			found: BTreeMap::new(),
 			paused: Some("Test session".into()),
 			base: None,
+			evidence_write_failed: false,
 			replaced: BTreeMap::new(),
 			switch_changes: BTreeMap::new(),
 		}
@@ -582,12 +619,12 @@ impl Session {
 	}
 
 	pub(super) fn merge_guards(&self, profile: &str, lineage: &Lineage) -> bool {
-		!lineage.merge_salts.is_empty()
-			&& self.found.get(profile).is_some_and(|found| {
-				lineage
-					.held_protection(found, self.base_envelope().as_ref())
-					.is_some()
-			})
+		self.found.get(profile).is_some_and(|found| {
+			lineage
+				.for_bucket(profile, found)
+				.held_protection(found, self.base_envelope().as_ref())
+				.is_some()
+		})
 	}
 
 	fn other_protection(&self, profile: &str, ours: &Envelope) -> Option<Digest> {
@@ -627,6 +664,7 @@ impl Session {
 			let Some(copy) = fetch.summary() else {
 				continue;
 			};
+			let lineage = lineage.for_bucket(profile, fetch);
 			let status = if lineage.merge_inputs.contains(&copy.digest) {
 				Status::Behind
 			} else if let Some(state) = lineage.held_protection(fetch, ours.as_ref()) {
@@ -688,6 +726,57 @@ impl Session {
 				.map(other);
 			self.status
 				.insert(name, Status::MergeHeld(copy, failure.reason));
+		}
+	}
+}
+
+/// Recheck every selected bucket in one attempt while merge evidence stands.
+pub(super) fn settle_evidence(session: &Session) -> impl std::future::Future<Output = ()> + use<> {
+	let (dir, name) = session.place();
+	let connect = Arc::clone(&session.connect);
+	let base = session
+		.base
+		.clone()
+		.filter(|_| session.paused.is_none() && !session.evidence_write_failed);
+	async move {
+		let Some((bytes, copy)) = base else { return };
+		if !persistence::has_merge_evidence(&dir, &name, copy) {
+			return;
+		}
+		let Ok(switches) = profiles::switches(&dir, &name) else {
+			return;
+		};
+		let eligible = || {
+			profiles::verified(&dir, &name)
+				.is_ok_and(|lines| lines.keys().all(|profile| switches.on.contains(profile)))
+		};
+		if switches.on.is_empty() || !eligible() {
+			return;
+		}
+		let selection_current = || profiles::switches(&dir, &name).is_ok_and(|now| now == switches);
+		let mut checked = Vec::with_capacity(switches.on.len());
+		for profile in &switches.on {
+			if !selection_current() {
+				return;
+			}
+			let Ok(store) = connect(&dir, profile) else {
+				return;
+			};
+			if !store
+				.fetch(&dir, &name)
+				.await
+				.is_ok_and(|found| found.bytes.as_deref() == Some(&bytes[..]))
+			{
+				return;
+			}
+			checked.push(store);
+		}
+		if let Ok(_writes) = persistence::local_writes(&dir)
+			&& selection_current()
+			&& eligible()
+			&& checked.iter().all(|store| store.is_current(&dir))
+		{
+			persistence::retire_merge_evidence(&dir, &name, copy, &bytes, &switches.on);
 		}
 	}
 }
@@ -1085,6 +1174,7 @@ pub(super) async fn probe_save(
 			}
 			let fetched = store.fetch(dir, db_name).await.map_err(Status::Pending)?;
 			let fetch = Fetch::of(Ok(fetched.clone()));
+			let lineage = lineage.for_bucket(name, &fetch);
 			let eligible = merge
 				&& matches!(&fetch, Fetch::Object { summary, bytes }
 					if summary.digest != written && verified != Verified::Object(summary.digest)
@@ -1094,7 +1184,7 @@ pub(super) async fn probe_save(
 			let action = if let Some(state) = lineage.held_protection(&fetch, ours.as_ref()) {
 				let line = fetch
 					.summary()
-					.and_then(|copy| sync::hold_line(verified, copy.digest));
+					.and_then(|copy| lineage.hold_line(verified, copy.digest));
 				SaveAction::Held(Outcome::Diverged(Status::of(state, &fetch), line))
 			} else if eligible
 				&& !fetch
@@ -1110,7 +1200,7 @@ pub(super) async fn probe_save(
 					summary.as_ref(),
 					verified,
 					consent,
-					lineage,
+					&lineage,
 					written,
 				)
 			};
@@ -1276,6 +1366,7 @@ async fn check(
 	if !profiles::valid_name(name) {
 		return Err("That is not a profile name.".into());
 	}
+	let writes = persistence::local_writes(&dir).map_err(|err| err.to_string())?;
 	let switches = profiles::switches(&dir, &db_name)?;
 	let mut lines = profiles::verified(&dir, &db_name)?;
 	let mut on = switches.on.clone();
@@ -1290,11 +1381,25 @@ async fn check(
 			.map_err(|err| format!("Cannot record the switch: {err}"))?;
 	}
 	let seen = *lines.entry(name.to_owned()).or_insert(Verified::Never);
+	profiles::write_verified(&dir, &db_name, &lines)
+		.map_err(|err| format!("Cannot record what the bucket holds: {err}"))?;
+	drop(writes);
 	let record = |lines: &BTreeMap<String, Verified>| {
-		profiles::write_verified(&dir, &db_name, lines)
+		let _writes = persistence::local_writes(&dir).map_err(|err| err.to_string())?;
+		if !profiles::switches(&dir, &db_name)?
+			.on
+			.iter()
+			.any(|profile| profile == name)
+		{
+			return Err(switched_off());
+		}
+		let mut current = profiles::verified(&dir, &db_name)?;
+		if let Some(line) = lines.get(name) {
+			current.insert(name.to_owned(), *line);
+		}
+		profiles::write_verified(&dir, &db_name, &current)
 			.map_err(|err| format!("Cannot record what the bucket holds: {err}"))
 	};
-	record(&lines)?;
 	let set = |status: Status, fetch: Option<Fetch>, store: Option<Store>| {
 		let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
 		session.status.insert(name.to_owned(), status);
@@ -1326,6 +1431,7 @@ async fn check(
 		}
 	};
 	let fetch = Fetch::of(Ok(fetched.clone()));
+	let lineage = lineage.for_bucket(name, &fetch);
 	let Some(found) = fetch.found() else {
 		set(Status::Conflict(None), Some(fetch), Some(store));
 		return Ok(After::Done);
@@ -1350,12 +1456,12 @@ async fn check(
 		set(Status::Synced(summary.revision), Some(fetch), Some(store));
 		return Ok(After::Done);
 	}
-	if !lineage.merge_salts.is_empty() {
+	if lineage.guard || !lineage.merge_salts.is_empty() {
 		let ours = Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT).ok();
 		if let Some(state) = lineage.held_protection(&fetch, ours.as_ref()) {
 			if let Some(line) = fetch
 				.summary()
-				.and_then(|copy| sync::hold_line(seen, copy.digest))
+				.and_then(|copy| lineage.hold_line(seen, copy.digest))
 			{
 				lines.insert(name.to_owned(), line);
 				record(&lines)?;
@@ -1445,6 +1551,8 @@ async fn check(
 /// Switches a bucket off for the vault. Its verified line, its credential
 /// and its object stay.
 pub(super) fn switch_off(session: &Arc<Mutex<Session>>, name: &str) -> Result<(), String> {
+	let (dir, _) = session.lock().unwrap_or_else(|e| e.into_inner()).place();
+	let _writes = persistence::local_writes(&dir).map_err(|err| err.to_string())?;
 	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
 	let switches = profiles::switches(&session.dir, &session.db_name)?;
 	let on: Vec<String> = switches.on.into_iter().filter(|n| n != name).collect();
@@ -1475,6 +1583,8 @@ pub(super) fn replace(
 	name: &str,
 	lineage: &Lineage,
 ) -> Result<(), String> {
+	let (dir, _) = session.lock().unwrap_or_else(|e| e.into_inner()).place();
+	let _writes = persistence::local_writes(&dir).map_err(|err| err.to_string())?;
 	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
 	if !session.replaceable(name) || session.merge_guards(name, lineage) {
 		return Err("Only a bucket holding another copy of this vault, at another revision, can be replaced. Open its copy instead.".into());

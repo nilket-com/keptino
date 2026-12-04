@@ -343,7 +343,7 @@ pub struct RekeyMarker {
 	pub merge_salts: Vec<[u8; SALT_SIZE]>,
 }
 
-fn marker_path(dir: &std::path::Path, db_name: &str) -> PathBuf {
+pub(super) fn marker_path(dir: &std::path::Path, db_name: &str) -> PathBuf {
 	dir.join(format!("{db_name}.keptino.rekey"))
 }
 
@@ -353,7 +353,29 @@ impl RekeyMarker {
 	}
 
 	pub(super) fn read_in(dir: &std::path::Path, db_name: &str) -> Option<Self> {
-		let text = fs::read_to_string(marker_path(dir, db_name)).ok()?;
+		Self::read_checked(dir, db_name).ok().flatten()
+	}
+
+	pub(super) fn read_checked(
+		dir: &std::path::Path,
+		db_name: &str,
+	) -> std::io::Result<Option<Self>> {
+		let bytes = match super::persistence::merge_evidence::read_small(&marker_path(dir, db_name))
+		{
+			Ok(bytes) => bytes,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			Err(err) => return Err(err),
+		};
+		std::str::from_utf8(&bytes)
+			.ok()
+			.and_then(Self::parse)
+			.map(Some)
+			.ok_or_else(|| {
+				std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid rekey marker.")
+			})
+	}
+
+	pub(super) fn parse(text: &str) -> Option<Self> {
 		let mut lines = text.lines();
 		let predecessor = match lines.next()? {
 			"none" => None,
@@ -402,19 +424,24 @@ impl RekeyMarker {
 			.map(|hash| hash.to_hex().to_string())
 			.unwrap_or_else(|| "none".into());
 		let earlier: Vec<String> = self.earlier_salts.iter().map(hex::encode).collect();
-		let mut text = format!(
+		let text = format!(
 			"{predecessor}\n{}\n{}\n{}\n",
 			hex::encode(self.salt),
 			self.revision,
 			earlier.join(" ")
 		);
-		if !self.merge_inputs.is_empty() || !self.merge_salts.is_empty() {
-			for values in [&self.merge_inputs, &self.merge_salts] {
-				let encoded: Vec<_> = values.iter().map(hex::encode).collect();
-				text.push_str(&encoded.join(" "));
-				text.push('\n');
+		#[cfg(test)]
+		let text = {
+			let mut text = text;
+			if !self.merge_inputs.is_empty() || !self.merge_salts.is_empty() {
+				for values in [&self.merge_inputs, &self.merge_salts] {
+					let encoded: Vec<_> = values.iter().map(hex::encode).collect();
+					text.push_str(&encoded.join(" "));
+					text.push('\n');
+				}
 			}
-		}
+			text
+		};
 		let path = marker_path(dir, db_name);
 		let temp = dir.join(format!(".{db_name}.keptino.rekey"));
 		{
@@ -471,6 +498,9 @@ pub(super) fn reconcile_marker_in(
 ) -> Option<RekeyMarker> {
 	let local = local?;
 	let marker = RekeyMarker::read_in(dir, db_name)?;
+	if !marker.merge_inputs.is_empty() || !marker.merge_salts.is_empty() {
+		return None;
+	}
 	match marker.covers(local) {
 		true => Some(marker),
 		_ => {

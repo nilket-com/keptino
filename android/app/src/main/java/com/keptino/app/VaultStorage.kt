@@ -55,13 +55,15 @@ class VaultStorage internal constructor(
     }
 
     private val legacy = AtomicFile(File(context.filesDir, "settings.enc"))
+    private val unpersistedGuards = mutableSetOf<String>()
     private val secure = AtomicFile(File(context.filesDir, "settings-v2.enc"))
     private val store get() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val legacyAlias = "digisafe-settings"
     private val securePrefix = "digisafe-settings-v2-"
 
     // AtomicFile.openRead also recovers a .bak left by older framework versions.
-    private fun AtomicFile.present() = baseFile.exists() || File(baseFile.path + ".bak").exists()
+    private fun AtomicFile.present() = Files.exists(baseFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+        Files.exists(File(baseFile.path + ".bak").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
 
     init {
         for (entry in context.filesDir.list().orEmpty()) {
@@ -146,8 +148,10 @@ class VaultStorage internal constructor(
             val encrypted = try { authorized.doFinal(plain) } finally { plain.fill(0) }
             val header = ByteBuffer.allocate(16).putLong(id.mostSignificantBits).putLong(id.leastSignificantBits).array()
             val blob = header + authorized.iv + encrypted
-            settingsVersion++
-            writeAtomic(secure, blob)
+            synchronized(revisionLock) {
+                settingsVersion++
+                writeAtomic(secure, blob)
+            }
             committed = true
             // Some AtomicFile implementations log a failed rename instead of throwing.
             // Keep both keys if the committed file cannot be verified.
@@ -428,7 +432,7 @@ class VaultStorage internal constructor(
             when {
                 observed?.damaged == true -> {
                     check(!localWon)
-                    stageMergeAdoption(name, null)
+                    stageMergeAdoption(name, null, winner)
                     repair.keepDamaged(observed, winner)
                     "The damaged copy was kept on this device."
                 }
@@ -438,6 +442,7 @@ class VaultStorage internal constructor(
         }
 
     internal fun save(name: String, handle: Long, previous: ULong, create: Boolean = false,
+                      rekey: Boolean = false, expected: ByteArray? = null,
                       beforeCommit: (ByteArray) -> Unit = {}): ByteArray = synchronized(revisionLock) {
         if (create) requireUnusedName(name)
         check(previous >= revisionFloor(name)) { "Another session saved this vault. Reopen before saving." }
@@ -445,7 +450,17 @@ class VaultStorage internal constructor(
         val last = writerStamp(name)
         var revision = previous
         val bytes = Core.saveWithWriter(handle, last) { encoded, next, saved ->
+            val original = if (hasMergeFile(name)) observed(name)?.candidate else null
+            if (hasMergeFile(name) && expected != null) {
+                check(original.contentEquals(expected)) { "The local vault changed. Reopen before saving." }
+            }
+            if (original != null) discardStagedEmpty(name, BucketStamp.of(original))
             beforeCommit(encoded)
+            if (rekey && hasMergeFile(name)) {
+                check(original != null) { DAMAGED_MERGE_EVIDENCE }
+                stageMergeRekey(name, original, encoded)
+            } else if (original != null) stageMergeCarry(name, original, encoded)
+            mergeCheckpoint(MergeCheckpoint.BeforeInstall)
             if (next != null) {
                 try { VaultRepair(writer).writeDurably(next) }
                 catch (failure: Exception) { throw IOException("Could not record the writer stamp.", failure) }
@@ -453,6 +468,15 @@ class VaultStorage internal constructor(
             val primary = VaultRepair(file(name))
             if (!create) primary.resume()
             primary.writeDurably(encoded, create)
+            if (hasMergeFile(name)) {
+                try {
+                    mergeCheckpoint(MergeCheckpoint.BeforeReadback)
+                    file(name).inputStream().use { verifyBytes(it, encoded) }
+                } catch (e: Exception) {
+                    throw UnverifiedVaultSave(e)
+                }
+            }
+            compactMerge(name, encoded)
             revision = saved.toULong()
         }
         try {
@@ -511,7 +535,9 @@ class VaultStorage internal constructor(
             if (writer != null) VaultRepair(File(target.parentFile, "$name.writer")).writeDurably(writer)
             val deviceBytes = local?.candidate
             val deviceDigest = deviceBytes?.let { runCatching { BucketStamp.of(it).digest }.getOrNull() }
-            if (opened.none { it.digest == deviceDigest }) stageMergeAdoption(name, deviceBytes)
+            if (opened.none { it.digest == deviceDigest }) stageMergeAdoption(name, deviceBytes, bytes)
+            else if (deviceBytes != null) stageMergeCarry(name, deviceBytes, bytes)
+            mergeCheckpoint(MergeCheckpoint.BeforeInstall)
             when {
                 local == null -> repair.writeDurably(bytes, create = true)
                 local.damaged -> repair.keepDamaged(local, bytes)
@@ -523,6 +549,7 @@ class VaultStorage internal constructor(
             try {
                 mergeCheckpoint(MergeCheckpoint.BeforeReadback)
                 target.inputStream().use { verifyBytes(it, bytes) }
+                compactMerge(name, bytes)
                 mergeCheckpoint(MergeCheckpoint.BeforeAcceptRevision)
                 acceptRevision(name, counter.toULong())
             } catch (e: Exception) {
@@ -562,11 +589,13 @@ class VaultStorage internal constructor(
             val earlier = mergeEvidence(name, before)
             check(!earlier.damaged) { DAMAGED_MERGE_EVIDENCE }
             val after = BucketStamp.of(bytes)
-            val previous = earlier.evidence
-            val next = MergeEvidence(after.salt, after.revision, previous?.inputs.orEmpty() + opened.map { it.digest },
-                previous?.guardedSalts.orEmpty() + setOf(before.salt, other.salt),
-                recordedPredecessors(name, before.salt) + previous?.predecessors.orEmpty())
-            writeMergeEvidence(name, listOfNotNull(previous, next))
+            val previous = earlier.evidence ?: MergeEvidence.forCopy(before)
+            val next = previous.boundTo(after).copy(
+                inputs = previous.inputs + opened.map { it.digest },
+                guardedSalts = previous.guardedSalts + setOf(before.salt, other.salt),
+                predecessors = if (previous.guard) previous.predecessors
+                    else recordedPredecessors(name, before.salt) + previous.predecessors)
+            stageMerge(name, previous, next)
             mergeCheckpoint(MergeCheckpoint.BeforeInstall)
             if (writer != null) VaultRepair(File(target.parentFile, "$name.writer")).writeDurably(writer)
             VaultRepair(File(target.path + ".1")).writeDurably(checkNotNull(local).bytes)
@@ -626,30 +655,52 @@ class VaultStorage internal constructor(
 
     private fun mergeFile(name: String) = AtomicFile(File(file(name).path + ".merge"))
 
+    internal fun hasMergeFile(name: String) = synchronized(revisionLock) {
+        name in unpersistedGuards || mergeFile(name).present()
+    }
+
     private fun evidenceRows(name: String): List<MergeEvidence> {
         val file = mergeFile(name)
         if (!file.present()) return emptyList()
-        val json = JSONArray(file.openRead().use { it.readBounded(MAX_METADATA_BYTES, "Merge evidence") }.decodeToString())
-        require(json.length() in 1..2)
-        return (0 until json.length()).map { MergeEvidence.parse(json.getJSONObject(it)) }
+        val data = file.openRead().use { it.readBounded(MAX_METADATA_BYTES, "Merge evidence") }.decodeToString().trim()
+        val legacy = data.startsWith("[")
+        val rows = if (legacy) JSONArray(data) else JSONObject(data).let {
+            require(it.get("version") == 2)
+            it.getJSONArray("entries")
+        }
+        require(rows.length() in 1..2)
+        return (0 until rows.length()).map { MergeEvidence.parse(rows.getJSONObject(it), legacy) }.also {
+            require(it.mapNotNull(MergeEvidence::installedDigest).let { digests -> digests.size == digests.toSet().size })
+        }
     }
 
     private fun writeMergeEvidence(name: String, rows: List<MergeEvidence>) {
-        val data = JSONArray(rows.map(MergeEvidence::json)).toString().toByteArray()
+        check(rows.all { it.installedDigest != null })
+        val data = JSONObject().put("version", 2).put("entries", JSONArray(rows.map(MergeEvidence::json)))
+            .toString().toByteArray()
         check(data.size <= MAX_METADATA_BYTES) { "Merge evidence exceeds its size limit." }
         val file = mergeFile(name)
         writeAtomic(file, data)
         verify(file, data)
+        syncMergeDirectory()
+    }
+
+    private fun syncMergeDirectory() {
         val directory = android.system.Os.open(context.filesDir.path, android.system.OsConstants.O_RDONLY, 0)
         try { android.system.Os.fsync(directory) } finally { android.system.Os.close(directory) }
     }
 
     internal fun mergeEvidence(name: String, local: BucketStamp?): MergeEvidenceRead = synchronized(revisionLock) {
+        if (name in unpersistedGuards) return@synchronized MergeEvidenceRead(damaged = true)
+        readMergeEvidence(name, local)
+    }
+
+    private fun readMergeEvidence(name: String, local: BucketStamp?): MergeEvidenceRead =
         try {
             val rows = evidenceRows(name)
-            MergeEvidenceRead(rows.filter { local != null && it.covers(local) }.maxByOrNull { it.revision })
+            val selected = local?.let { stamp -> rows.firstOrNull { it.covers(stamp) }?.boundTo(stamp) }
+            MergeEvidenceRead(selected?.takeUnless { it.empty }, rows.isNotEmpty() && selected == null)
         } catch (_: Exception) { MergeEvidenceRead(damaged = true) }
-    }
 
     private fun recordedPredecessors(name: String, salt: String): Map<String, MergePredecessor> =
         bucketRecords(name).mapNotNull { (profile, value) ->
@@ -667,56 +718,105 @@ class VaultStorage internal constructor(
         val previous = read.evidence ?: return@synchronized false
         val base = bucketRecords(name).filterValues { it.verified == before.digest }
             .mapValues { MergePredecessor(before.digest, before.salt) }
-        val predecessors = recordedPredecessors(name, before.salt) + previous.predecessors + base
-        writeMergeEvidence(name, listOf(previous, previous.copy(salt = after.salt, revision = after.revision,
-            predecessors = predecessors, installedDigest = null)))
+        val predecessors = if (previous.guard) previous.predecessors + base
+            else recordedPredecessors(name, before.salt) + previous.predecessors + base
+        stageMerge(name, previous, previous.boundTo(after).copy(predecessors = predecessors))
         true
     }
 
-    // Until the replacement reads back, the old evidence covers only the exact file being displaced.
-    private fun stageMergeAdoption(name: String, previous: ByteArray?) {
-        if (!mergeFile(name).present()) return
+    private fun stageMerge(name: String, previous: MergeEvidence?, next: MergeEvidence) {
+        if (previous?.installedDigest == next.installedDigest) return
+        writeMergeEvidence(name, listOfNotNull(previous, next))
+    }
+
+    private fun stageMergeCarry(name: String, previous: ByteArray, successor: ByteArray) {
+        val stamp = BucketStamp.of(previous)
+        val active = mergeEvidence(name, stamp).evidence ?: return
+        stageMerge(name, active, active.boundTo(BucketStamp.of(successor)))
+    }
+
+    private fun stageMergeAdoption(name: String, previous: ByteArray?, successor: ByteArray) {
+        if (!hasMergeFile(name)) return
         val stamp = previous?.let { runCatching { BucketStamp.of(it) }.getOrNull() }
         val read = mergeEvidence(name, stamp)
-        if (read.damaged) return
-        val active = read.evidence
-        if (active == null) mergeFile(name).delete()
-        else {
-            val current = checkNotNull(stamp)
-            val records = bucketRecords(name)
-            val detached = records.mapValues { (profile, record) ->
-                if (record.verified == current.digest || record.verified in active.inputs ||
-                    active.predecessors[profile]?.digest == record.verified ||
-                    record.rekeySalt == current.salt && record.predecessor != null)
-                    BucketRecord("new", BucketStatus.Conflict, "choose a copy", mergeHold = record.mergeHold)
-                else record
-            }
-            if (records != detached) writeBucketRecords(name, detached)
-            writeMergeEvidence(name, listOf(active.copy(installedDigest = current.digest)))
+        val active = read.evidence ?: stamp?.takeIf { read.damaged }?.let { MergeEvidence.forCopy(it, guard = true) }
+        if (active == null && !read.damaged) {
+            if (stamp != null) discardStagedEmpty(name, stamp)
+            return
+        }
+        val records = bucketRecords(name)
+        val detached = records.mapValues { (profile, record) ->
+            if (record.verified == stamp?.digest || record.verified in active?.inputs.orEmpty() ||
+                active?.predecessors?.get(profile)?.digest == record.verified ||
+                record.rekeySalt != null && record.predecessor != null && (read.damaged || record.rekeySalt == stamp?.salt))
+                BucketRecord("new", BucketStatus.Conflict, "choose a copy", mergeHold = record.mergeHold)
+            else record
+        }
+        stageMerge(name, active, MergeEvidence.forCopy(BucketStamp.of(successor), guard = true))
+        unpersistedGuards.remove(name)
+        if (records != detached) writeBucketRecords(name, detached)
+    }
+
+    // A first merge can stop before installing anything. Finish retiring
+    // its empty entry before an unrelated write can replace those bytes.
+    private fun discardStagedEmpty(name: String, stamp: BucketStamp) {
+        if (hasMergeFile(name) && mergeEvidence(name, stamp) == MergeEvidenceRead()) {
+            mergeFile(name).delete()
+            check(!hasMergeFile(name)) { "Could not clear staged merge evidence." }
+            syncMergeDirectory()
         }
     }
 
     /** Reconcile only from the readable bytes installed in the local vault. */
-    internal fun reconcileMerge(name: String, committed: ByteArray) = synchronized(revisionLock) {
-        if (!mergeFile(name).present()) return@synchronized
-        val installed = observed(name)?.takeUnless { it.repaired || it.damaged }?.candidate ?: return@synchronized
-        if (!installed.contentEquals(committed)) return@synchronized
-        val stamp = runCatching { BucketStamp.of(installed) }.getOrNull() ?: return@synchronized
-        val rows = runCatching { evidenceRows(name) }.getOrNull() ?: return@synchronized
-        val active = rows.filter { it.covers(stamp) }.maxByOrNull { it.revision }
-        if (active == null) mergeFile(name).delete()
-        else if (rows.size > 1 || active.installedDigest != null) writeMergeEvidence(name, listOf(active.copy(installedDigest = null)))
+    internal fun reconcileMerge(name: String, committed: ByteArray): String? = synchronized(revisionLock) {
+        if (!hasMergeFile(name)) return@synchronized null
+        val installed = observed(name)?.takeUnless { it.repaired || it.damaged }?.candidate ?: return@synchronized null
+        if (!installed.contentEquals(committed)) return@synchronized null
+        val stamp = BucketStamp.of(installed)
+        if (mergeEvidence(name, stamp).damaged) {
+            return@synchronized try {
+                writeMergeEvidence(name, listOf(MergeEvidence.forCopy(stamp, guard = true)))
+                unpersistedGuards.remove(name)
+                RECOVERED_MERGE_EVIDENCE
+            } catch (_: Exception) {
+                unpersistedGuards.add(name)
+                DAMAGED_MERGE_EVIDENCE
+            }
+        }
+        compactMerge(name, committed)
+        null
     }
 
-    internal fun settleMerge(name: String, committed: ByteArray, enabled: Set<String>) = synchronized(revisionLock) {
-        if (!mergeFile(name).present()) return@synchronized
+    private fun compactMerge(name: String, committed: ByteArray) {
+        if (!hasMergeFile(name) || name in unpersistedGuards) return
         val stamp = BucketStamp.of(committed)
-        if (mergeEvidence(name, stamp).evidence == null) return@synchronized
-        val records = bucketRecords(name)
-        if (enabled.any { records[it]?.let { row -> row.status == BucketStatus.Synced && row.verified == stamp.digest } != true } ||
-            records.values.any { it.verified.length == 64 && it.verified != stamp.digest }) return@synchronized
         val local = observed(name)?.takeUnless { it.repaired || it.damaged }?.candidate
-        if (local.contentEquals(committed)) mergeFile(name).delete()
+        if (!local.contentEquals(committed)) return
+        val rows = runCatching { evidenceRows(name) }.getOrNull() ?: return
+        val active = rows.firstOrNull { it.covers(stamp) }?.boundTo(stamp) ?: return
+        if (active.empty) mergeFile(name).delete()
+        else runCatching { writeMergeEvidence(name, listOf(active)) }
+    }
+
+    internal fun canSettleMerge(name: String, stamp: BucketStamp, enabled: Set<String>): Boolean = synchronized(revisionLock) {
+        enabled.isNotEmpty() && mergeEvidence(name, stamp).evidence != null &&
+            bucketRecords(name).keys.all { it in enabled }
+    }
+
+    internal fun settleMerge(name: String, committed: ByteArray, freshEtags: Map<String, String?>,
+                             current: () -> Boolean, record: (Map<String, BucketRecord>) -> Unit) =
+        synchronized(revisionLock) {
+            val stamp = BucketStamp.of(committed)
+            if (!current() || !canSettleMerge(name, stamp, freshEtags.keys)) return@synchronized
+            val local = observed(name)?.takeUnless { it.repaired || it.damaged }?.candidate
+            if (local.contentEquals(committed)) {
+                val synced = freshEtags.mapValues { (_, etag) ->
+                    BucketRecord(stamp.digest, BucketStatus.Synced, "revision ${stamp.revision}", etag)
+                }
+                if (bucketRecords(name) != synced) writeBucketRecords(name, synced)
+                record(synced)
+                mergeFile(name).delete()
+            }
     }
 
     internal fun markers(name: String): List<RekeyMarker> = synchronized(revisionLock) {
@@ -759,10 +859,12 @@ class VaultStorage internal constructor(
             writeAtomic(generation, expected)
             verify(generation, expected)
         }
-        stageMergeAdoption(name, expected)
+        stageMergeAdoption(name, expected, downloaded)
+        mergeCheckpoint(MergeCheckpoint.BeforeInstall)
         write(name, downloaded)
+        mergeCheckpoint(MergeCheckpoint.BeforeReadback)
         marker(name).delete()
-        reconcileMerge(name, downloaded)
+        compactMerge(name, downloaded)
     }
 
     private fun writeAtomic(file: AtomicFile, bytes: ByteArray) {

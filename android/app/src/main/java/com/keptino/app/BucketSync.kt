@@ -141,13 +141,15 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
     private inner class MergePolicy(val local: BucketStamp?, val protection: String?, read: MergeEvidenceRead) {
         private val evidence = read.evidence
         val damaged = read.damaged
-        val hasEvidence get() = evidence != null
+        val hasEvidence get() = damaged || evidence != null
+        val guard get() = damaged || evidence?.guard == true
         val inputs get() = evidence?.inputs.orEmpty()
 
         fun predecessor(profile: BucketProfile, found: BucketStamp?): String? {
             if (found == null || damaged) return null
             val remapped = evidence?.predecessors?.get(profile.name)
             if (remapped?.matches(found) == true) return found.digest
+            if (evidence?.guard == true) return null
             return this@BucketSync.predecessor(profile, local, found)
         }
 
@@ -158,7 +160,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
             val other = found.stamp ?: return null
             if (other == local || protection != null && found.protection == protection) return null
             if (damaged) return DAMAGED_MERGE_EVIDENCE
-            if (other.salt !in evidence?.guardedSalts.orEmpty() || exact(profile, other)) return null
+            if (evidence?.guard != true && other.salt !in evidence?.guardedSalts.orEmpty() || exact(profile, other)) return null
             return if (other.salt == local?.salt) "different vault protection" else "different vault"
         }
     }
@@ -166,8 +168,8 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
     private fun mergePolicy(bytes: ByteArray?, stamp: BucketStamp? = bytes?.let { runCatching { BucketStamp.of(it) }.getOrNull() }): MergePolicy =
         MergePolicy(stamp, bytes?.let { runCatching { Core.protection(it) }.getOrNull() }, storage.mergeEvidence(name, stamp))
 
-    private fun heldLine(profile: BucketProfile, digest: String): String =
-        verified(profile).let { if (it == digest || it == "legacy") "new" else it }
+    private fun heldLine(profile: BucketProfile, digest: String, guard: Boolean = false): String =
+        verified(profile).let { if (it == "legacy" || !guard && it == digest) "new" else it }
 
     suspend fun inspect(local: ByteArray?, floor: ULong, offline: Boolean, active: () -> Boolean): BucketDecision {
         val policy = mergePolicy(local)
@@ -179,6 +181,16 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
                 check(active()) { "Unlock canceled" }
                 if (offline) BucketObservation(null, false, null) else fetch(profile, persist = false)
             } }.awaitAll()
+        }
+        if (localStamp == null && policy.damaged) {
+            val offered = profiles.mapIndexedNotNull { index, profile ->
+                found[index].stamp?.takeIf { it.revision >= floor }?.let { BucketChoice(profile, it) }
+            }.distinctBy { it.stamp.digest }
+            val guarded = profiles.mapIndexedNotNull { index, profile ->
+                found[index].stamp?.let { profile.name to DAMAGED_MERGE_EVIDENCE }
+            }.toMap()
+            return BucketDecision(offered.isNotEmpty(), emptyList(), offered, false, emptyList(),
+                null, true, emptySet(), guarded) { profiles.map { "pending:" } }
         }
         val lines = profiles.map(::verified).toTypedArray()
         val guarded = profiles.mapIndexedNotNull { index, profile -> policy.hold(profile, found[index])?.let { profile.name to it } }.toMap()
@@ -197,7 +209,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
         }
         fun states(answer: Array<String>) = answer.drop(2).mapIndexed { index, state ->
             val other = found[index].stamp
-            if (profiles[index].name in guarded && other != null) "conflict:${heldLine(profiles[index], other.digest)}"
+            if (profiles[index].name in guarded && other != null) "conflict:${heldLine(profiles[index], other.digest, policy.guard)}"
             else if (localStamp != null && other != null && localStamp.salt != other.salt &&
                 !policy.exact(profiles[index], other) && policy.predecessor(profiles[index], other) == null) "other:" else state
         }
@@ -475,7 +487,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
             val held = policy.hold(profile, found)
             if (held != null && prior != null) {
                 paused.add(profile.name)
-                record(profile, BucketStatus.Conflict, held, heldLine(profile, prior.digest))
+                record(profile, BucketStatus.Conflict, held, heldLine(profile, prior.digest, policy.guard))
                 return
             }
             val predecessor = policy.predecessor(profile, prior)
@@ -561,7 +573,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
             val held = policy.hold(profile, found)
             val foreign = local.salt != other.salt && policy.predecessor(profile, other) == null
             record(profile, BucketStatus.Conflict, held ?: if (foreign) "different vault" else "remote copy changed",
-                if (held == null) verified(profile) else heldLine(profile, other.digest))
+                if (held == null) verified(profile) else heldLine(profile, other.digest, policy.guard))
         }
         return found
     }
@@ -597,7 +609,26 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
     }
 
     fun settleMerge(bytes: ByteArray, active: () -> Boolean) {
-        if (active() && current() && !uploadsPaused) storage.settleMerge(name, bytes, enabled)
+        val selection = settings
+        fun currentAttempt() = active() && current() && !uploadsPaused && settings === selection
+        if (!currentAttempt() || !storage.hasMergeFile(name)) return
+        val stamp = BucketStamp.of(bytes)
+        val enabled = selection.enabled(name)
+        if (!storage.canSettleMerge(name, stamp, enabled)) return
+        val selected = selection.profiles.filter { it.name in enabled }
+        if (selected.size != enabled.size) return
+        val freshEtags = mutableMapOf<String, String?>()
+        for (profile in selected) {
+            if (!currentAttempt()) return
+            val fetched = runCatching { connect(profile).fetch(name) }.getOrNull() ?: return
+            if (!fetched.bytes.contentEquals(bytes)) return
+            freshEtags[profile.name] = fetched.etag
+        }
+        storage.settleMerge(name, bytes, freshEtags, ::currentAttempt) { synced ->
+            records.putAll(synced)
+            unwritten.removeAll(synced.keys)
+            paused.removeAll(synced.keys)
+        }
     }
 
     fun refreshAfterProtectionMerge(bytes: ByteArray) {
@@ -610,7 +641,7 @@ internal class BucketSync(val name: String, settings: Settings, private val stor
             when {
                 held != null -> {
                     paused.add(profile.name)
-                    record(profile, BucketStatus.Conflict, held, heldLine(profile, stamp.digest), persist = false)
+                    record(profile, BucketStatus.Conflict, held, heldLine(profile, stamp.digest, policy.guard), persist = false)
                 }
                 policy.exact(profile, stamp) -> {
                     paused.remove(profile.name)

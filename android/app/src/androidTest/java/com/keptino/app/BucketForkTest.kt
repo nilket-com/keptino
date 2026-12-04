@@ -46,6 +46,47 @@ class BucketForkTest {
     private fun waitFor(text: String) = compose.waitUntil(45_000) {
         compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
+
+    @Test fun rustFsKeepsTheRecoveredGuardUntilTheSavedCopyIsReadFresh() = kotlinx.coroutines.runBlocking {
+        val settings = S3Fixture.settings(pepper)
+        val profile = checkNotNull(settings.default)
+        val remote = S3Remote(profile)
+        val local = save(null, "local")
+        val other = rekeyFixturePassword(name, save(local, "bucket"), password.toByteArray(), "different password".toByteArray(), pepper)
+        assertTrue(remote.put(name, other, remote.fetch(name)))
+        storage.acceptRevision(name, BucketStamp.of(local).revision) { storage.write(name, local) }
+        val evidenceFile = File(storage.file(name).path + ".merge")
+        evidenceFile.writeText("damaged")
+        val offline = settings.copy(selections = mapOf(name to emptySet()))
+        val group = BucketSync(name, offline, storage)
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(name, local))
+        group.settleMerge(local) { true }
+        assertTrue(evidenceFile.exists())
+
+        group.update(settings.copy(selections = mapOf(name to setOf(profile.name))))
+        val decision = group.inspect(local, BucketStamp.of(local).revision, false) { true }
+        assertEquals(listOf(BucketStamp.of(local)), decision.choices.map(BucketChoice::stamp))
+        group.opened(decision.choices.single(), decision, false, false)
+        group.publishAll(local) { true }
+        assertArrayEquals(other, remote.fetch(name).bytes)
+        group.settleMerge(local) { true }
+        assertTrue(evidenceFile.exists())
+
+        // Simulate restoring the bucket from the device copy before continuing.
+        assertTrue(remote.put(name, local, remote.fetch(name)))
+        group.enable(profile, local) { true }
+        assertFalse(evidenceFile.exists())
+        evidenceFile.writeText("damaged again")
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(name, local))
+        val handle = Core.open(name, password.toByteArray(), pepper, local, null, 4096)
+        val successor = try { storage.save(name, handle, BucketStamp.of(local).revision) }
+            finally { Core.close(handle) }
+        group.publishAll(successor) { true }
+        assertArrayEquals(successor, remote.fetch(name).bytes)
+        assertTrue(evidenceFile.exists())
+        group.settleMerge(successor) { true }
+        assertFalse(evidenceFile.exists())
+    }
     private fun fork(foreign: Boolean, secondVault: Boolean = false, nameClash: Boolean = false,
                      check: (ByteArray, BucketProfile, ByteArray, VaultViewModel) -> Unit) {
         val settings = S3Fixture.settings(pepper)

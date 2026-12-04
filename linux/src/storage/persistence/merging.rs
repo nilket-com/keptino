@@ -85,18 +85,100 @@ fn same_local(dir: &Path, name: &str, expected: Digest) -> bool {
 		.is_ok_and(|bytes| sync::digest(&bytes) == expected)
 }
 
+enum EvidenceChange {
+	Carry,
+	Adopt,
+	Across(merge_evidence::Entry),
+}
+
 fn write_database(
 	db: &Database,
 	dir: &Path,
 	name: &str,
 	marker: Option<&RekeyMarker>,
 	merged: bool,
+	change: EvidenceChange,
+	evidence_write_failed: bool,
 ) -> Result<Committed, SaveFailure> {
+	let may_have_evidence = !matches!(
+		merge_evidence::read(dir, name, None),
+		merge_evidence::Read::None
+	);
+	let old = if may_have_evidence || matches!(change, EvidenceChange::Across(_)) {
+		read_bounded(&dir.join(format!("{name}.keptino")))
+			.ok()
+			.and_then(|bytes| {
+				Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT)
+					.ok()
+					.map(|envelope| Summary::of(&bytes, &envelope))
+			})
+	} else {
+		None
+	};
+	let evidence = if evidence_write_failed {
+		merge_evidence::Read::Damaged
+	} else if may_have_evidence {
+		merge_evidence::read(dir, name, old)
+	} else {
+		merge_evidence::Read::None
+	};
 	let bytes = db.save_with(
 		WRITE_AAD_FORMAT,
 		KdfParams::BUILD_DEFAULT,
 		read_writer(dir, name),
 		|bytes, writer, revision| {
+			let envelope = Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
+				.map_err(|err| SaveFailure::Refused(err.to_string()))?;
+			let next = Summary::of(bytes, &envelope);
+			let changing_salt = old.is_some_and(|copy| copy.salt != next.salt);
+			let rekeying = changing_salt || old.is_none() && marker.is_some();
+			let refused = || SaveFailure::Refused(merge_evidence::DAMAGED.into());
+			match change {
+				EvidenceChange::Carry => match evidence {
+					merge_evidence::Read::None => {
+						if let Some(old) = old {
+							merge_evidence::discard_staged_empty(dir, name, old)?;
+						}
+					}
+					merge_evidence::Read::Active(ref standing) => {
+						let mut successor = standing.clone().bind(next);
+						if let Some(old) = old.filter(|_| changing_salt) {
+							successor.authorize(old.digest, old.salt);
+						}
+						merge_evidence::stage(dir, name, Some(standing.clone()), successor)
+							.map_err(|_| refused())?;
+					}
+					merge_evidence::Read::Damaged => {
+						if rekeying {
+							return Err(refused());
+						}
+						if !evidence_write_failed {
+							let previous =
+								old.map(|copy| merge_evidence::Entry::for_copy(copy, true));
+							let _ = merge_evidence::stage(
+								dir,
+								name,
+								previous,
+								merge_evidence::Entry::for_copy(next, true),
+							);
+						}
+					}
+				},
+				EvidenceChange::Adopt => {
+					merge_evidence::adopt(dir, name, old, next).map_err(|err| {
+						SaveFailure::Refused(format!("Cannot record merge evidence: {err}"))
+					})?;
+				}
+				EvidenceChange::Across(successor) => {
+					let before = old.ok_or_else(refused)?;
+					let previous = evidence
+						.active()
+						.cloned()
+						.unwrap_or_else(|| merge_evidence::Entry::for_copy(before, false));
+					merge_evidence::stage(dir, name, Some(previous), successor.bind(next))
+						.map_err(|_| refused())?;
+				}
+			}
 			if let Some(marker) = marker {
 				let marker = RekeyMarker {
 					revision,
@@ -110,9 +192,12 @@ fn write_database(
 				write_writer(dir, name, &writer)?;
 			}
 			commit_local(dir, name, bytes)?;
-			if merged && !same_local(dir, name, sync::digest(bytes)) {
+			if (merged || !matches!(evidence, merge_evidence::Read::None))
+				&& !merge_evidence::installed(dir, name, bytes)
+			{
 				return Err(SaveFailure::Unverified);
 			}
+			merge_evidence::compact(dir, name, next);
 			Ok(())
 		},
 	)?;
@@ -135,7 +220,16 @@ impl OpenedVault {
 		let token = SaveToken(Arc::clone(&sync));
 		let rekey = Arc::clone(&self.rekey);
 		let marker = rekey.lock().unwrap_or_else(|e| e.into_inner()).clone();
-		let (dir, name) = self.lock_sync().place();
+		let (dir, name, evidence_write_failed, base) = {
+			let session = self.lock_sync();
+			let (dir, name) = session.place();
+			(
+				dir,
+				name,
+				session.evidence_write_failed,
+				session.base.as_ref().map(|(_, copy)| *copy),
+			)
+		};
 		let local = (|| {
 			let _writes = local_writes(&dir)?;
 			if self.write_unverified.load(Ordering::Acquire) {
@@ -146,7 +240,37 @@ impl OpenedVault {
 					"Another session saved this vault. Reopen before saving.".into(),
 				)
 			})?;
-			write_database(&self.database, &dir, &name, marker.as_ref(), false)
+			if let Some(base) = base
+				&& (evidence_write_failed
+					|| !matches!(
+						merge_evidence::read(&dir, &name, Some(base)),
+						merge_evidence::Read::None
+					))
+				&& !same_local(&dir, &name, base.digest)
+			{
+				let path = dir.join(format!("{name}.keptino"));
+				let same_repaired = repair_file::open(&path)
+					.and_then(|file| vault_file::snapshot(&file))
+					.is_ok_and(|snapshot| {
+						snapshot.classify().is_ok_and(|local| {
+							local.repaired && sync::digest(&local.bytes) == base.digest
+						})
+					});
+				if !same_repaired {
+					return Err(SaveFailure::Refused(
+						"The local vault changed. Reopen before saving.".into(),
+					));
+				}
+			}
+			write_database(
+				&self.database,
+				&dir,
+				&name,
+				marker.as_ref(),
+				false,
+				EvidenceChange::Carry,
+				evidence_write_failed,
+			)
 		})();
 		if matches!(local, Err(SaveFailure::Unverified)) {
 			self.pause_unverified();
@@ -165,8 +289,17 @@ impl OpenedVault {
 			if let Some(reason) = paused {
 				return SaveStage::Done(format!("Saved locally only. {reason}"), false);
 			}
-			let batch =
-				buckets::probe_save(&sync, &first.bytes, &Lineage::of(marker.as_ref()), true).await;
+			let lineage = if evidence_write_failed {
+				merge_evidence::Read::Damaged
+			} else {
+				let (dir, name) = sync.lock().unwrap_or_else(|e| e.into_inner()).place();
+				let summary = Envelope::parse(&first.bytes, KdfParams::BUILD_DEFAULT)
+					.ok()
+					.map(|envelope| Summary::of(&first.bytes, &envelope));
+				merge_evidence::read(&dir, &name, summary)
+			}
+			.lineage(marker.as_ref());
+			let batch = buckets::probe_save(&sync, &first.bytes, &lineage, true).await;
 			if batch.needs_merge() {
 				SaveStage::Merge(Box::new(PendingSave {
 					first,
@@ -296,7 +429,15 @@ impl OpenedVault {
 					"This device's copy changed. Reopen before merging.".into(),
 				));
 			}
-			let saved = write_merged(&staged.0, &dir, &name)?;
+			let saved = write_database(
+				&staged.0,
+				&dir,
+				&name,
+				None,
+				true,
+				EvidenceChange::Carry,
+				self.lock_sync().evidence_write_failed,
+			)?;
 			match record_peers(&dir, &name, &verified) {
 				Ok(()) => {
 					for (profile, _) in &verified {
@@ -436,7 +577,7 @@ impl OpenedVault {
 		let input = candidate.source.digest();
 		let inputs = [candidate.base.digest, input];
 		let (dir, name) = self.lock_sync().place();
-		let (saved, marker) = {
+		let saved = {
 			let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
 			self.merge_source(&candidate.source)?;
 			if !same_local(&dir, &name, candidate.base.digest)
@@ -446,59 +587,57 @@ impl OpenedVault {
 					"Not merged: this device's copy changed. Reopen before merging.".into(),
 				);
 			}
-			let previous = RekeyMarker::read_in(&dir, &name);
-			let base = self
-				.lock_sync()
-				.base
-				.as_ref()
-				.map(|(bytes, _)| Arc::clone(bytes))
-				.expect("checked session base");
-			let envelope = parse_envelope(&base, "Local")?;
-			if !self.same_protection(&envelope) {
-				return Err("Not merged: the vault changed while merging. Try again.".into());
+			let evidence = merge_evidence::read(&dir, &name, Some(candidate.base));
+			if self.lock_sync().evidence_write_failed
+				|| matches!(evidence, merge_evidence::Read::Damaged)
+			{
+				return Err(merge_evidence::DAMAGED.into());
 			}
-			let active = previous.as_ref().filter(|marker| marker.covers(&envelope));
-			let mut marker = RekeyMarker {
-				predecessor: active.and_then(|m| m.predecessor),
-				salt: merged.salt().expect("kept protection has a salt"),
-				revision: 0,
-				earlier_salts: active.map(|m| m.earlier_salts.clone()).unwrap_or_default(),
-				merge_inputs: active.map(|m| m.merge_inputs.clone()).unwrap_or_default(),
-				merge_salts: active.map(|m| m.merge_salts.clone()).unwrap_or_default(),
-			};
-			for digest in inputs {
-				if !marker.merge_inputs.contains(&digest) {
-					marker.merge_inputs.push(digest);
-				}
-			}
-			for salt in [candidate.base.salt, candidate.envelope.salt] {
-				if !marker.merge_salts.contains(&salt) {
-					marker.merge_salts.push(salt);
-				}
-			}
+			let previous_marker = RekeyMarker::read_in(&dir, &name).filter(|marker| {
+				marker.salt == candidate.base.salt
+					&& candidate
+						.base
+						.revision
+						.is_some_and(|revision| revision >= marker.revision)
+			});
+			let mut successor = evidence
+				.active()
+				.cloned()
+				.unwrap_or_else(|| merge_evidence::Entry::for_copy(candidate.base, false));
+			successor.authorize(candidate.base.digest, candidate.base.salt);
+			successor.authorize(input, candidate.envelope.salt);
 			let peers = self.lock_sync().merged_buckets(&inputs)?;
 			merged.set_meta_entry(MetaEntry::new("db_name", &name));
-			let saved = match write_database(&merged, &dir, &name, Some(&marker), true) {
+			let saved = match write_database(
+				&merged,
+				&dir,
+				&name,
+				None,
+				true,
+				EvidenceChange::Across(successor),
+				false,
+			) {
 				Ok(saved) => saved,
 				Err(err) => {
-					if same_local(&dir, &name, candidate.base.digest) {
-						if let Some(previous) = previous {
-							if let Err(restore) = previous.write_in(&dir, &name) {
-								self.pause_unverified();
-								return Err(format!(
-									"Not merged: {err} Cannot restore the rekey marker: {restore}"
-								));
-							}
-						} else {
-							RekeyMarker::remove_in(&dir, &name);
-						}
-					} else {
+					if !same_local(&dir, &name, candidate.base.digest) {
 						self.pause_unverified();
 					}
 					return Err(format!("Not merged: {err}"));
 				}
 			};
-			marker.revision = saved.revision;
+			let envelope = parse_envelope(&saved.bytes, "Merged")?;
+			if let Some(mut marker) = previous_marker
+				&& marker.salt != envelope.salt
+				&& !evidence.lineage(None).guard
+			{
+				marker.salt = envelope.salt;
+				marker.revision = saved.revision;
+				if let Err(err) = marker.write_in(&dir, &name) {
+					line.push_str(&format!(" Cannot record the rekey: {err}"));
+				}
+			}
+			*self.rekey.lock().unwrap_or_else(|e| e.into_inner()) =
+				keys::reconcile_marker_in(&dir, &name, Some(&envelope));
 			if let Err(err) = record_peers(&dir, &name, &peers) {
 				line.push(' ');
 				line.push_str(&err);
@@ -510,11 +649,10 @@ impl OpenedVault {
 				line.push(' ');
 				line.push_str(&err);
 			}
-			(saved, marker)
+			saved
 		};
-		let lineage = Lineage::of(Some(&marker));
-		*self.rekey.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
 		self.adopt_merge(merged, &saved);
+		let lineage = self.lineage();
 		self.lock_sync()
 			.protection_merged(&lineage, keep == Keep::There);
 		let protection = if keep == Keep::Here {
@@ -562,7 +700,15 @@ impl OpenedVault {
 			{
 				return Err("This device's copy changed. Reopen before merging.".into());
 			}
-			let saved = match write_merged(&staged, &dir, &name) {
+			let saved = match write_database(
+				&staged,
+				&dir,
+				&name,
+				None,
+				true,
+				EvidenceChange::Carry,
+				self.lock_sync().evidence_write_failed,
+			) {
 				Ok(saved) => saved,
 				Err(err) => {
 					if matches!(err, SaveFailure::Unverified) {
@@ -689,6 +835,8 @@ async fn send_save(
 		return SaveStage::Done(SaveFailure::Unverified.to_string(), false);
 	}
 	let report = batch.upload(&sync, Arc::clone(&bytes)).await;
+	let settlement = buckets::settle_evidence(&sync.lock().unwrap_or_else(|e| e.into_inner()));
+	settlement.await;
 	if marker.is_some() && report.settled {
 		let (dir, _) = sync.lock().unwrap_or_else(|err| err.into_inner()).place();
 		if let Ok(_writes) = local_writes(&dir) {
@@ -736,11 +884,6 @@ pub(super) fn combine<'a>(
 	let staged = staged.expect("at least one peer");
 	let report = report_between(here, &staged)?;
 	Ok((staged, report))
-}
-
-fn write_merged(db: &Database, dir: &Path, name: &str) -> Result<Committed, SaveFailure> {
-	db.set_meta_entry(MetaEntry::new("db_name", name));
-	write_database(db, dir, name, None, true)
 }
 
 fn record_peers(dir: &Path, name: &str, verified: &[(String, Digest)]) -> Result<(), String> {
@@ -991,7 +1134,7 @@ pub(super) async fn unlock(
 		recheck_bucket(&gathered, &dir, name, profile, *digest).await?;
 	}
 	let note = merge_line(&names, report, &staged);
-	let (saved, rekey) = {
+	let (saved, rekey, installed) = {
 		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
 		let path = dir.join(format!("{name}.keptino"));
 		let unchanged = if let Some(observed) = observed {
@@ -1009,8 +1152,32 @@ pub(super) async fn unlock(
 			repair_file::preserve_damaged(&path)
 				.map_err(|err| format!("Cannot keep the damaged copy: {err}"))?;
 		}
-		let saved = write_merged(&staged, &dir, name).map_err(|err| err.to_string())?;
+		let change = if local.is_some_and(|(_, copy)| authenticated.contains(&copy.digest)) {
+			EvidenceChange::Carry
+		} else {
+			EvidenceChange::Adopt
+		};
+		let damaged_evidence = matches!(
+			merge_evidence::read(&dir, name, local.map(|(_, copy)| *copy)),
+			merge_evidence::Read::Damaged
+		);
+		let saved = write_database(&staged, &dir, name, None, true, change, false)
+			.map_err(|err| err.to_string())?;
 		let envelope = parse_envelope(&saved.bytes, "Merged")?;
+		let mut installed = Installed {
+			repair_note: (observed.is_some() && local.is_none())
+				.then(|| "The damaged copy was kept beside the vault.".into()),
+			evidence_write_failed: false,
+			displaced: None,
+			not_kept: None,
+		};
+		installed.finish_evidence(
+			&dir,
+			name,
+			&saved.bytes,
+			Summary::of(&saved.bytes, &envelope),
+			damaged_evidence,
+		);
 		let rekey = keys::reconcile_marker_in(&dir, name, Some(&envelope));
 		match record_peers(&dir, name, &recorded) {
 			Ok(()) => {
@@ -1030,18 +1197,19 @@ pub(super) async fn unlock(
 				}
 			}
 		}
-		(saved, rekey)
+		(saved, rekey, installed)
 	};
 	let mut session = Session::new(dir, name, connect, gathered, &plan.states);
 	session.mark_merge_holds(failures);
 	session.set_base(saved.bytes);
+	session.evidence_write_failed = installed.evidence_write_failed;
+	buckets::settle_evidence(&session).await;
 	Ok(OpenedVault {
 		database: staged.take(),
 		sync: Arc::new(Mutex::new(session)),
 		rekey: Arc::new(Mutex::new(rekey)),
 		newest: None,
-		repair_note: (observed.is_some() && local.is_none())
-			.then(|| "The damaged copy was kept beside the vault.".into()),
+		repair_note: installed.repair_note,
 		write_unverified: Arc::default(),
 		merge_note: Some(note),
 	})
@@ -1127,6 +1295,8 @@ async fn keep_one_at_unlock(
 	}
 	session.mark_merge_holds(failures);
 	session.set_base(bytes);
+	session.evidence_write_failed = installed.evidence_write_failed;
+	buckets::settle_evidence(&session).await;
 	let newest = ranked.then(|| Newest {
 		first: index == 0,
 		from: match at {

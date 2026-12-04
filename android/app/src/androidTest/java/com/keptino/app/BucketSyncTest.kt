@@ -150,7 +150,7 @@ class BucketSyncTest {
         assertArrayEquals(after, remotes.getValue(b2).bytes)
     }
 
-    @Test fun adoptingADifferentCopyUnderTheSameSaltDiscardsLocalMergeEvidence() = kotlinx.coroutines.runBlocking {
+    @Test fun adoptingADifferentCopyUnderTheSameSaltKeepsOnlyAGuard() = kotlinx.coroutines.runBlocking {
         val local = edit()
         storage.write(vault, local)
         val peerPassword = "other password".toByteArray()
@@ -174,8 +174,9 @@ class BucketSyncTest {
         storage.adoptRanked(vault, merged, replacement)
         group.opened(chosen, decision, false, false)
         assertArrayEquals(merged, storage.displacedForMerge(vault, mergedStamp.digest))
-        assertNull(storage.mergeEvidence(vault, replacementStamp).evidence)
-        assertFalse(java.io.File(storage.file(vault).path + ".merge").exists())
+        val guard = checkNotNull(storage.mergeEvidence(vault, replacementStamp).evidence)
+        assertTrue(guard.guard)
+        assertTrue(guard.inputs.isEmpty())
         assertEquals(BucketStatus.Conflict, group.rows.first { it.profile == b2 }.status)
         assertEquals("new", storage.bucketRecords(vault).getValue(b2.name).verified)
         group.publishAll(replacement) { true }
@@ -186,6 +187,103 @@ class BucketSyncTest {
         assertEquals(BucketStatus.Conflict, group.rows.first { it.profile == aws }.status)
         assertArrayEquals(local, disabled.bytes)
         assertEquals(0, disabled.writes)
+    }
+
+    @Test fun damagedEvidenceHoldsUnjustifiedPredecessorsThroughSaveRekeyAndRecovery() = kotlinx.coroutines.runBlocking {
+        val local = edit()
+        val other = changePassword(edit(local), password, "other password".toByteArray())
+        val otherStamp = BucketStamp.of(other)
+        val stamp = BucketStamp.of(local)
+        val metadata = java.io.File(storage.file(vault).path + ".merge")
+        storage.write(vault, local)
+        metadata.writeText("broken")
+        storage.writeBucketRecord(vault, b2.name, BucketRecord(otherStamp.digest, BucketStatus.Synced, "",
+            rekeySalt = stamp.salt, predecessor = otherStamp.digest, predecessorSalt = otherStamp.salt))
+        val bucket = remotes.getValue(b2)
+        bucket.bytes = other
+        remotes.getValue(r2).bytes = local
+        val group = session()
+        val decision = group.inspect(local, stamp.revision, false) { true }
+        assertEquals(listOf(stamp), decision.choices.map(BucketChoice::stamp))
+        group.opened(decision.choices.first(), decision, false, false)
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(vault, local))
+        assertNull(storage.reconcileMerge(vault, local))
+        val next = changePassword(local, password, "new password".toByteArray())
+        assertTrue(storage.stageMergeRekey(vault, local, next))
+        storage.write(vault, next)
+        storage.reconcileMerge(vault, next)
+        val evidence = checkNotNull(storage.mergeEvidence(vault, BucketStamp.of(next)).evidence)
+        assertTrue(evidence.guard)
+        assertNull(evidence.predecessors[b2.name])
+        assertThrows(org.json.JSONException::class.java) { org.json.JSONArray(metadata.readText()) }
+        group.publishAll(next) { true }
+        assertArrayEquals(other, bucket.bytes)
+        assertEquals(0, bucket.writes)
+
+        bucket.bytes = null
+        group.publishAll(next) { true }
+        assertEquals(BucketStatus.Missing, group.rows.first { it.profile == b2 }.status)
+        group.recover(b2, next) { true }
+        assertArrayEquals(next, bucket.bytes)
+        assertNull(storage.mergeEvidence(vault, BucketStamp.of(next)).evidence)
+    }
+
+    @Test fun retirementReadsEveryEnabledBucketAgainAndSkipsOffBuckets() {
+        val bytes = edit()
+        val stamp = BucketStamp.of(bytes)
+        storage.write(vault, bytes)
+        java.io.File(storage.file(vault).path + ".merge").writeText("broken")
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(vault, bytes))
+        storage.writeBucketRecord(vault, b2.name, BucketRecord(stamp.digest, BucketStatus.Synced, ""))
+        val first = remotes.getValue(b2)
+        val second = remotes.getValue(r2)
+        first.bytes = bytes
+        second.bytes = bytes
+        val group = session(settings.copy(selections = mapOf(vault to emptySet())))
+        group.settleMerge(bytes) { true }
+        assertEquals(0, first.reads)
+        group.update(settings.copy(selections = mapOf(vault to setOf(r2.name))))
+        group.settleMerge(bytes) { true }
+        assertEquals(0, first.reads)
+        assertEquals(0, second.reads)
+        group.update(settings)
+        second.online = false
+        group.settleMerge(bytes) { true }
+        assertNotNull(storage.mergeEvidence(vault, stamp).evidence)
+        second.online = true
+        second.bytes = edit(bytes)
+        group.settleMerge(bytes) { true }
+        assertNotNull(storage.mergeEvidence(vault, stamp).evidence)
+        first.bytes = edit(bytes)
+        second.bytes = bytes
+        group.settleMerge(bytes) { true }
+        assertNotNull(storage.mergeEvidence(vault, stamp).evidence)
+        first.bytes = bytes
+        val stale = BucketStamp.of(edit(bytes))
+        storage.writeBucketRecord(vault, b2.name, BucketRecord(stale.digest, BucketStatus.Synced, "",
+            rekeySalt = stamp.salt, predecessor = stale.digest, predecessorSalt = stale.salt))
+        group.settleMerge(bytes) { true }
+        assertNull(storage.mergeEvidence(vault, stamp).evidence)
+        assertEquals(stamp.digest, storage.bucketRecords(vault).getValue(b2.name).verified)
+        assertNull(storage.bucketRecords(vault).getValue(b2.name).predecessor)
+    }
+
+    @Test fun damagedEvidenceWithoutAReadableLocalFileRequiresAnExplicitCopy() = kotlinx.coroutines.runBlocking {
+        val first = edit()
+        val second = edit(first)
+        remotes.getValue(b2).bytes = first
+        remotes.getValue(r2).bytes = second
+        val metadata = java.io.File(storage.file(vault).path + ".merge")
+        metadata.writeText("broken")
+        val group = session()
+        val decision = group.inspect(null, 0uL, false) { true }
+        assertTrue(decision.fork)
+        assertTrue(decision.choices.isEmpty())
+        assertTrue(decision.mergeCandidates.isEmpty())
+        assertEquals(setOf(BucketStamp.of(first), BucketStamp.of(second)), decision.offered.map(BucketChoice::stamp).toSet())
+        assertNull(storage.read(vault))
+        storage.adopt(vault, null, first)
+        assertTrue(checkNotNull(storage.mergeEvidence(vault, BucketStamp.of(first)).evidence).guard)
     }
 
     @Test fun recordingMergedPeersAndLaterFailuresPreserveRemappedPredecessors() = kotlinx.coroutines.runBlocking {
@@ -767,7 +865,7 @@ class BucketSyncTest {
     }
 }
 
-internal fun rekeyFixturePassword(name: String, file: ByteArray, old: ByteArray, replacement: ByteArray, pepper: ByteArray): ByteArray {
+internal fun prepareFixturePassword(handle: Long, file: ByteArray, old: ByteArray, replacement: ByteArray, pepper: ByteArray): Long {
     val noKey = object : SecurityKeyIo {
         override fun begin() = error("Password-only vault asked for a key")
         override fun read() = error("Unexpected key read")
@@ -775,9 +873,13 @@ internal fun rekeyFixturePassword(name: String, file: ByteArray, old: ByteArray,
         override fun apdu(request: ByteArray) = error("Unexpected key command")
         override fun pin() = error("Unexpected key PIN")
     }
+    return Core.preparePassword(handle, file, old, pepper, replacement, noKey)
+}
+
+internal fun rekeyFixturePassword(name: String, file: ByteArray, old: ByteArray, replacement: ByteArray, pepper: ByteArray): ByteArray {
     val h = Core.open(name, old, pepper, file, null, 4096)
     try {
-        val next = Core.preparePassword(h, file, old, pepper, replacement, noKey)
+        val next = prepareFixturePassword(h, file, old, replacement, pepper)
         try { return Core.save(next) } finally { Core.close(next) }
     } finally { Core.close(h) }
 }

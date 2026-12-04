@@ -112,7 +112,7 @@ class SecurityKeyTest {
         }
     }
 
-    @Test fun malformedMergeEvidenceHoldsASameSaltSlotFork() = kotlinx.coroutines.runBlocking {
+    @Test fun malformedMergeEvidenceHoldsASameSaltSlotForkThroughRecoveryAndRekey() = kotlinx.coroutines.runBlocking {
         val port = InstrumentationRegistry.getArguments().getString("port")
         org.junit.Assume.assumeNotNull(port)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -152,6 +152,32 @@ class SecurityKeyTest {
         group.publishProbed(base, group.probeSave(base) { true }) { true }
         assertEquals(0, writes)
         assertEquals(DAMAGED_MERGE_EVIDENCE, group.rows.single().detail)
+        assertEquals(RECOVERED_MERGE_EVIDENCE, storage.reconcileMerge(name, base))
+        val saved = Peer(port.toInt()).use { peer ->
+            peer.useKey("usb", 1)
+            val handle = Core.open(name, password, pepper, base, null, 4096, peer)
+            try { storage.save(name, handle, local.revision, expected = base) }
+            finally { Core.close(handle) }
+        }
+        assertEquals(local.salt, BucketStamp.of(saved).salt)
+        assertTrue(checkNotNull(storage.mergeEvidence(name, BucketStamp.of(saved)).evidence).guard)
+        group.publishAll(saved) { true }
+        assertEquals(0, writes)
+        val rekeyed = Peer(port.toInt()).use { peer ->
+            peer.useKey("usb", 1)
+            val handle = Core.open(name, password, pepper, saved, null, 4096, peer)
+            try {
+                peer.useKey("usb", 1)
+                val next = Core.preparePassword(handle, saved, password, pepper, "new password".toByteArray(), peer)
+                try { storage.save(name, next, BucketStamp.of(saved).revision, rekey = true, expected = saved) }
+                finally { Core.close(next) }
+            } finally { Core.close(handle) }
+        }
+        assertNotEquals(local.salt, BucketStamp.of(rekeyed).salt)
+        val reopen = group.inspect(rekeyed, BucketStamp.of(rekeyed).revision, false) { true }
+        assertEquals(listOf(BucketStamp.of(rekeyed)), reopen.choices.map(BucketChoice::stamp))
+        group.publishAll(rekeyed) { true }
+        assertEquals(0, writes)
     }
 
     @Test fun cancelDuringUsbReadSendsCancelAndEndsUnlock() {

@@ -619,15 +619,18 @@ class VaultViewModel internal constructor(
             refreshKeyProtection()
             val group = withContext(Dispatchers.IO) { BucketSync(name, openedSettings, storage, connectBucket) }
             // Existing SHA-256 password-change journals still finish through their original protocol.
-            val useProfiles = name in openedSettings.selections || !adopt && !openedSettings.legacyB2 &&
-                withContext(Dispatchers.IO) { storage.markers(name).isEmpty() }
+            val useProfiles = name in openedSettings.selections || withContext(Dispatchers.IO) {
+                storage.hasMergeFile(name) || !adopt && !openedSettings.legacyB2 && storage.markers(name).isEmpty()
+            }
             if (useProfiles) {
                 var message = ""
+                var damagedEvidence = false
                 var mergedOrHeld = false
                 var archiveFailure: Pair<BucketStamp, BucketStamp>? = null
                 val result = withContext(Dispatchers.IO + NonCancellable) {
                     val observed = storage.observed(name)
                     val local = observed?.candidate
+                    damagedEvidence = storage.mergeEvidence(name, local?.let { runCatching { BucketStamp.of(it) }.getOrNull() }).damaged
                     val decision = group.inspect(local, storage.revisionFloor(name), offline) { started == generation }
                     val offered = decision.offered
                     val autoMerge = choice == null && !adopt && decision.mergeCandidates.isNotEmpty() && storage.markers(name).isEmpty()
@@ -638,7 +641,8 @@ class VaultViewModel internal constructor(
                     } else decision.choices
                     check(candidates.isNotEmpty()) {
                         val problems = group.rows.filter { it.enabled && it.status in setOf(BucketStatus.Pending, BucketStatus.Conflict) }
-                        if (observed?.damaged == true) damageHelp
+                        if (damagedEvidence) DAMAGED_MERGE_EVIDENCE
+                        else if (observed?.damaged == true) damageHelp
                         else if (problems.isEmpty()) "No database found. Check the name, import a vault, or choose Create vault."
                         else problems.joinToString("\n") { "${it.profile.displayName} · ${it.message}" }
                     }
@@ -758,7 +762,9 @@ class VaultViewModel internal constructor(
                     choiceVault = name; bucketChoices = result.first
                     val salts = result.first.map { it.stamp.salt }.distinct()
                     val mergeHelp = if (salts.size > 1 && !adopt) "A bucket holds this vault under another password. To keep the edits of both, open this device's copy, then choose Merge with this copy in Storage." else ""
-                    status = listOf(message, "Enter the master password and choose a copy below.", mergeHelp).filter(String::isNotEmpty).joinToString(" ")
+                    val evidenceHelp = DAMAGED_MERGE_EVIDENCE.takeIf { damagedEvidence }.orEmpty()
+                    status = listOf(message, evidenceHelp, "Enter the master password and choose a copy below.", mergeHelp)
+                        .filter(String::isNotEmpty).joinToString(" ")
                     return@task
                 }
                 heldFile = selected
@@ -769,15 +775,17 @@ class VaultViewModel internal constructor(
                 unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
                 clearBucketChoices(); adoptName = null; confirmEmptyBucket = false
                 showBuckets(group)
-                status = listOfNotNull(message, repairNote).joinToString(" ")
                 Core.clear(handle); refresh()
-                val mergeEvidencePending = withContext(Dispatchers.IO) {
+                val (mergeEvidencePending, evidenceNote) = withContext(Dispatchers.IO) {
                     val bytes = checkNotNull(selected)
-                    runCatching { storage.reconcileMerge(name, bytes) }
+                    val note = storage.reconcileMerge(name, bytes)
                     val evidence = storage.mergeEvidence(name, BucketStamp.of(bytes))
-                    evidence.damaged || evidence.evidence != null
+                    if (!offline) group.settleMerge(bytes) { generation == started }
+                    (evidence.damaged || evidence.evidence != null) to
+                        (note ?: RECOVERED_MERGE_EVIDENCE.takeIf { damagedEvidence && evidence.evidence?.guard == true })
                 }
                 if (started != generation) return@task
+                status = listOfNotNull(message, repairNote, evidenceNote).joinToString(" ")
                 if (!mergeEvidencePending && !mergedOrHeld && !offline && !group.uploadsPaused && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
                     withContext(Dispatchers.IO) { group.publishAll(checkNotNull(selected), pendingOnly = true, reachableOnly = true) { generation == started } }
                     if (generation == started) showBuckets(group)
@@ -1266,13 +1274,16 @@ class VaultViewModel internal constructor(
                 password.fill(0)
                 if (change is ProtectionChange.Password) change.newPassword.fill(0)
                 authorized.pepper.fill(0)
-                storage.save(name, prepared, previous) { bytes ->
+                storage.save(name, prepared, previous, rekey = rekey, expected = original) { bytes ->
                     check(started == generation) { "Key change canceled" }
                     key.beginCommit()
-                    if (rekey && sync == null && !storage.stageMergeRekey(name, original, bytes)) buckets?.prepareRekey(original, bytes)
+                    if (rekey && sync == null &&
+                        storage.mergeEvidence(name, BucketStamp.of(original)) == MergeEvidenceRead()) {
+                        buckets?.prepareRekey(original, bytes)
+                    }
                     if (rekey && sync != null) storage.stageRekey(name, storage.read(name), bytes,
                         if (sync.paused) "?" else sync.predecessor)
-                }.also { if (rekey && sync == null) runCatching { storage.reconcileMerge(name, it) } }
+                }
             }
             if (started != generation) return@task
             handle = prepared
@@ -1309,7 +1320,8 @@ class VaultViewModel internal constructor(
         val name = dbName
         val previous = heldRevision
         val saving = handle
-        val encoded = pinnedSave(saving) { storage.save(name, saving, previous) }
+        val base = heldFile
+        val encoded = pinnedSave(saving) { storage.save(name, saving, previous, expected = base) }
         if (started != generation) return@task
         heldRevision = Core.revision(handle).toULong()
         heldFile = encoded

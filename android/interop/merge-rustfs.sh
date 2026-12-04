@@ -167,3 +167,39 @@ assert rows == read("android-list") and len(rows) == 6
 assert rows[0] == linux[0]["name"] and rows[5] == "1"
 print("Both heads merged the Linux rename and Android edit into one entry with two siblings.")
 PYTHON
+
+# Damage the Linux head's evidence before enabling a bucket with a fork.
+guard_home=$work/guard-linux
+guard_conf=$guard_home/.config/keptino
+mkdir -p "$guard_conf"
+cp "$conf/pepper.cred" "$conf/s3.cred" "$guard_conf/"
+cp "$work/linux.fork" "$guard_conf/vault.keptino"
+: >"$guard_conf/vault.storage"
+printf 'damaged\n' >"$guard_conf/vault.keptino.merge"
+base64 -w 0 "$local" | aws -X PUT --data-binary @- "$object"
+run_linux "$guard_home" read >"$work/guard-open.json" 2>"$work/guard-status"
+grep -F "This vault's merge evidence was damaged." "$work/guard-status"
+python3 - "$guard_conf/vault.keptino.merge" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+evidence = json.loads(Path(sys.argv[1]).read_text())
+assert evidence["version"] == 2
+entry, = evidence["entries"]
+assert entry["guard"] is True and entry["inputs"] == []
+assert len(entry["installedDigest"]) == 64
+PYTHON
+printf 's3\n' >"$guard_conf/vault.storage"
+run_linux "$guard_home" read >"$work/guard-held.json"
+test -f "$guard_conf/vault.keptino.merge"
+cmp "$work/guard-open.json" "$work/guard-held.json"
+aws "$object" | base64 -d | cmp "$local" -
+
+# The fixture has never verified the fork. Once the object is gone, a
+# Save can seed the empty bucket and retire the guard after a fresh read.
+aws -X DELETE "$object"
+printf '[{"name":"guarded save","password":"new secret"}]' | run_linux "$guard_home" write
+aws "$object" | base64 -d | cmp "$guard_conf/vault.keptino" -
+test ! -e "$guard_conf/vault.keptino.merge"
+echo "Linux held a RustFS fork after damage and retired its guard after saving and reading the bucket."
