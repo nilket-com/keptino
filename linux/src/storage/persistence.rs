@@ -6,9 +6,10 @@
 
 mod merging;
 mod repair_file;
+pub use libkeptino::vault::Keep;
 #[cfg(test)]
 pub use merging::tests::Fixture as MergeFixture;
-pub use merging::{SaveStage, SaveToken};
+pub use merging::{MergeCandidate, MergeSource, OpenMerge, SaveStage, SaveToken};
 #[path = "../../../platform/vault_file.rs"]
 mod vault_file;
 
@@ -27,7 +28,7 @@ use libkeptino::{
 	crypto::{self, KEY_SIZE, PEPPER_SIZE, SALT_SIZE},
 	format::{Envelope, FormatError, KdfParams, MAX_FILE_BYTES},
 	policy,
-	sync::{self, Choice, Digest, History, Origin, State, Summary, Verified},
+	sync::{self, Choice, Digest, Origin, State, Summary, Verified},
 	vault::{Candidate, Derived, KeyStore, Source, UnlockError, open_in_order, unlock},
 };
 use std::{
@@ -260,7 +261,13 @@ impl OpenedVault {
 
 	/// The Storage panel's rows for this vault.
 	pub fn storage_rows(&self) -> Vec<Row> {
-		self.lock_sync().rows()
+		let lineage = self.lineage();
+		let session = self.lock_sync();
+		let mut rows = session.rows();
+		for row in &mut rows {
+			row.replaceable &= !session.merge_guards(&row.profile, &lineage);
+		}
+		rows
 	}
 
 	/// The copy a pending rekey replaces, and the salts from before it,
@@ -335,7 +342,7 @@ impl OpenedVault {
 		if self.write_unverified.load(Ordering::Acquire) {
 			return Err(SaveFailure::Unverified.to_string());
 		}
-		buckets::replace(&self.sync, profile)
+		buckets::replace(&self.sync, profile, &self.lineage())
 	}
 
 	/// The database was rekeyed: the next save carries the marker naming
@@ -362,6 +369,14 @@ impl OpenedVault {
 			// The save about to happen writes this revision.
 			revision: self.database.revision().unwrap_or(0) + 1,
 			earlier_salts,
+			merge_inputs: rekey
+				.as_ref()
+				.map(|m| m.merge_inputs.clone())
+				.unwrap_or_default(),
+			merge_salts: rekey
+				.as_ref()
+				.map(|m| m.merge_salts.clone())
+				.unwrap_or_default(),
 		});
 	}
 
@@ -437,7 +452,7 @@ pub fn no_such_vault(db_name: &str) -> String {
 }
 
 /// The message for a bucket holding a copy under another salt.
-pub const DIFFERENT_VAULT_HELP: &str = "A bucket holds this name under another password: the vault was rekeyed on another device, or another vault uses the name. Open this device's copy, or the bucket's copy with its password; a bucket copy replaces this device's, which is kept as a generation.";
+pub const DIFFERENT_VAULT_HELP: &str = "A bucket holds this name under another password: the vault was rekeyed on another device, or another vault uses the name. Open this device's copy, or the bucket's copy with its password; a bucket copy replaces this device's, which is kept as a generation. To keep the edits of both, open this device's copy, then choose Merge with this copy in Storage.";
 
 /// The message for copies that changed separately.
 pub const FORK_HELP: &str = "These copies changed separately since they were last synced here, and neither holds the other's edits. Choose the copy to open; a bucket copy replaces this device's, which is kept as a generation.";
@@ -756,6 +771,33 @@ fn plan(
 	let (inputs, index) = gathered.inputs();
 	let name = |i: usize| gathered.buckets[index[i]].0.clone();
 	let fetch = |i: usize| &gathered.buckets[index[i]].2;
+	let local_protection = local
+		.filter(|_| !lineage.merge_salts.is_empty())
+		.and_then(|(bytes, _)| Envelope::parse(bytes, KdfParams::BUILD_DEFAULT).ok());
+	let decide = |reference: Option<Summary>, lineage: &Lineage| {
+		let mut candidates = inputs.clone();
+		let held: Vec<_> = candidates
+			.iter_mut()
+			.enumerate()
+			.map(|(i, bucket)| {
+				let state = lineage.held_protection(fetch(i), local_protection.as_ref());
+				if state.is_some() {
+					bucket.found = sync::Found::Unreachable;
+				}
+				state
+			})
+			.collect();
+		let mut decision = sync::decide(reference, lineage.history(floor), &candidates);
+		for (i, state) in held.iter().enumerate() {
+			if let Some(state) = state {
+				decision.states[i] = *state;
+				decision.records[i] = fetch(i)
+					.summary()
+					.and_then(|copy| sync::hold_line(inputs[i].verified, copy.digest));
+			}
+		}
+		(decision, held)
+	};
 	let copy = |origin: Origin| -> Option<(Arc<Vec<u8>>, Where, Summary)> {
 		match origin {
 			Origin::Local => {
@@ -851,11 +893,7 @@ fn plan(
 			Where::Local => lineage.clone(),
 			Where::Bucket(_) => Lineage::default(),
 		};
-		let history = History {
-			predecessor: lineage.predecessor,
-			floor,
-		};
-		let mut again = sync::decide(Some(chosen), history, &inputs);
+		let (mut again, held) = decide(Some(chosen), &lineage);
 		guard(&lineage, Some(&chosen), &mut again.states);
 		// A bucket holding another side at the chosen copy's revision or
 		// later is a conflict until resolved, and its line is held so no
@@ -868,7 +906,13 @@ fn plan(
 			if found.digest == chosen.digest {
 				*state = State::Synced;
 				records.insert(name(i), Verified::Object(chosen.digest));
-			} else if sync::not_behind(&found, &chosen) {
+			} else if held[i].is_some() {
+				if let Some(line) = again.records[i] {
+					records.insert(name(i), line);
+				}
+			} else if !lineage.merge_inputs.contains(&found.digest)
+				&& sync::not_behind(&found, &chosen)
+			{
 				*state = State::Conflict;
 				if let Some(line) = sync::hold_line(inputs[i].verified, found.digest) {
 					records.insert(name(i), line);
@@ -878,14 +922,7 @@ fn plan(
 		// The operator chose the copy the core ranks first, as from the
 		// prompt beside another vault: this device's copy, if it ranked, is
 		// set aside just as when it opens without a choice (ADR 0092).
-		let unpicked = sync::decide(
-			local.map(|(_, summary)| *summary),
-			History {
-				predecessor: lineage.predecessor,
-				floor,
-			},
-			&inputs,
-		);
+		let (unpicked, _) = decide(local.map(|(_, summary)| *summary), &lineage);
 		// Whether the copy chosen is the one the core ranks first, whatever
 		// else ranked: chosen, it opens under the same checks as without a
 		// choice.
@@ -939,18 +976,19 @@ fn plan(
 		});
 	}
 
-	let history = History {
-		predecessor: lineage.predecessor,
-		floor,
-	};
-	let mut decision = sync::decide(local.map(|(_, summary)| *summary), history, &inputs);
+	let (mut decision, held) = decide(local.map(|(_, summary)| *summary), lineage);
 	guard(
 		lineage,
 		local.map(|(_, summary)| summary),
 		&mut decision.states,
 	);
-	for (state, record) in decision.states.iter().zip(decision.records.iter_mut()) {
-		if *state == State::OtherVault {
+	for (i, (state, record)) in decision
+		.states
+		.iter()
+		.zip(decision.records.iter_mut())
+		.enumerate()
+	{
+		if *state == State::OtherVault && held[i].is_none() {
 			*record = None;
 		}
 	}
@@ -958,7 +996,7 @@ fn plan(
 	// under the floor could not open, so it is not offered; its bucket stays
 	// held as another vault.
 	let strangers: Vec<CopyChoice> = (0..inputs.len())
-		.filter(|i| decision.states[*i] == State::OtherVault)
+		.filter(|i| decision.states[*i] == State::OtherVault && held[*i].is_none())
 		.filter(|i| {
 			fetch(*i)
 				.summary()
@@ -978,7 +1016,12 @@ fn plan(
 				.and_then(|origin| copy(*origin))
 				.map(|(_, _, summary)| summary);
 			let sides: Vec<CopyChoice> = (0..inputs.len())
-				.filter(|i| decision.states[*i] == State::Behind)
+				.filter(|i| {
+					decision.states[*i] == State::Behind
+						&& !fetch(*i)
+							.summary()
+							.is_some_and(|copy| lineage.merge_inputs.contains(&copy.digest))
+				})
 				.filter(|i| {
 					fetch(*i)
 						.summary()
@@ -1056,7 +1099,7 @@ fn plan(
 				.map(|(_, _, opened)| {
 					let (states, records) = sync::settle(local_summary, &inputs, &decision, opened);
 					let records = (0..inputs.len())
-						.filter(|i| states[*i] != State::OtherVault)
+						.filter(|i| states[*i] != State::OtherVault || held[*i].is_some())
 						.filter_map(|i| Some((name(i), records[i]?)))
 						.collect();
 					(*opened, by_name(&states), records)
@@ -3631,6 +3674,8 @@ mod tests {
 			let lineage = Lineage {
 				predecessor: Some(sync::digest(&before)),
 				earlier_salts: vec![[1; SALT_SIZE]],
+				merge_inputs: Vec::new(),
+				merge_salts: Vec::new(),
 			};
 			let (reason, copies) = picks(
 				fixture

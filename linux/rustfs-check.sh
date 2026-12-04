@@ -366,6 +366,40 @@ else
 	echo "note: two buckets are checked only on a node this script starts"
 fi
 
+say 'Merge across a password change, keeping either protection (ADR 0099)'
+changed_password='still a correct horse after rekey'
+for keep in here there; do
+	cross=across-$keep-$$
+	printf '[{"name":"base","password":"ten"}]' | linux create "$cross" "$password"
+	linux2 read "$cross" "$password" >/dev/null
+	: >"$conf/$cross.storage"
+	printf '[{"name":"edited while apart","password":"here"}]' | linux write "$cross" "$password"
+	printf '[{"name":"other device edit","password":"there"}]' | linux2 write "$cross" "$password"
+	printf '%s' "$changed_password" | linux2 rotate "$cross" "$password"
+	aws_curl GET "$endpoint/$bucket/$cross.keptino" >/dev/null
+	cp "$work/curl.out" "$work/before-cross.b64"
+	printf 's3\n' >"$conf/$cross.storage"
+	if [[ -n $own_node ]]; then
+		aws_curl PUT "$endpoint/$spare/$cross.keptino" "$work/before-cross.b64" >/dev/null
+		printf 'spare\n' >>"$conf/$cross.storage"
+	fi
+	printf '%s' "$changed_password" | linux "merge-$keep" "$cross" "$password"
+	aws_curl GET "$endpoint/$bucket/$cross.keptino" >/dev/null
+	cmp -s "$work/curl.out" "$work/before-cross.b64"
+	kept_password=$password
+	[[ $keep != there ]] || kept_password=$changed_password
+	linux read "$cross" "$kept_password" >"$work/cross.out"
+	grep -q '"other device edit"' "$work/cross.out" && grep -q '"edited while apart"' "$work/cross.out"
+	printf '[]' | linux write "$cross" "$kept_password"
+	aws_curl GET "$endpoint/$bucket/$cross.keptino" >/dev/null
+	base64 -d "$work/curl.out" | cmp -s - "$conf/$cross.keptino"
+	if [[ -n $own_node ]]; then
+		aws_curl GET "$endpoint/$spare/$cross.keptino" >/dev/null
+		base64 -d "$work/curl.out" | cmp -s - "$conf/$cross.keptino"
+	fi
+done
+ok 'both protection choices merge both edits locally and catch up their buckets after reopening'
+
 say 'Unreadable object: a save leaves it in the bucket'
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
 cp "$work/curl.out" "$work/before.b64"

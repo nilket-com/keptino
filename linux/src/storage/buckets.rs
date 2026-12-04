@@ -11,7 +11,7 @@ use iced::futures::future::join_all;
 use libkeptino::{
 	crypto::SALT_SIZE,
 	format::{Envelope, KdfParams, MAX_FILE_BYTES},
-	sync::{self, Bucket, Digest, Found, State, Summary, Verified, Write},
+	sync::{self, Bucket, Digest, Found, History, State, Summary, Verified, Write},
 };
 use std::{
 	collections::BTreeMap,
@@ -138,6 +138,17 @@ impl Fetch {
 			_ => None,
 		}
 	}
+
+	fn protection_differs(&self, ours: &Envelope) -> bool {
+		match self {
+			Self::Object { summary, bytes } => {
+				summary.salt != ours.salt
+					|| Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
+						.is_ok_and(|found| !same_protection(ours, &found))
+			}
+			_ => false,
+		}
+	}
 }
 
 /// Where one profile stands for the open vault, as the panel shows it.
@@ -185,6 +196,8 @@ pub(super) async fn digest_now(
 pub(super) struct Lineage {
 	pub predecessor: Option<Digest>,
 	pub earlier_salts: Vec<[u8; SALT_SIZE]>,
+	pub merge_inputs: Vec<Digest>,
+	pub merge_salts: Vec<[u8; SALT_SIZE]>,
 }
 
 impl Lineage {
@@ -192,6 +205,8 @@ impl Lineage {
 		marker.map_or_else(Self::default, |marker| Self {
 			predecessor: marker.predecessor.map(|hash| *hash.as_bytes()),
 			earlier_salts: marker.earlier_salts.clone(),
+			merge_inputs: marker.merge_inputs.clone(),
+			merge_salts: marker.merge_salts.clone(),
 		})
 	}
 
@@ -204,11 +219,39 @@ impl Lineage {
 		match (found, ours) {
 			(Some(found), Some(ours)) => {
 				found.salt != ours.salt
-					&& self.predecessor != Some(found.digest)
+					&& !self.authorized(found.digest)
 					&& !self.earlier_salts.contains(&found.salt)
 			}
 			_ => false,
 		}
+	}
+
+	pub(super) fn history(&self, floor: Option<u64>) -> History<'_> {
+		History {
+			predecessor: self.predecessor,
+			merge_inputs: &self.merge_inputs,
+			floor,
+		}
+	}
+
+	fn authorized(&self, digest: Digest) -> bool {
+		self.predecessor == Some(digest) || self.merge_inputs.contains(&digest)
+	}
+
+	pub(super) fn held_protection(&self, found: &Fetch, ours: Option<&Envelope>) -> Option<State> {
+		let copy = found.summary()?;
+		let ours = ours?;
+		if !self.merge_salts.contains(&copy.salt)
+			|| self.authorized(copy.digest)
+			|| !found.protection_differs(ours)
+		{
+			return None;
+		}
+		Some(if copy.salt == ours.salt {
+			State::Conflict
+		} else {
+			State::OtherVault
+		})
 	}
 }
 
@@ -283,6 +326,7 @@ pub struct Row {
 	/// Whether the panel offers to replace the bucket's copy with this
 	/// device's: see `Session::replaceable`.
 	pub replaceable: bool,
+	pub merge_copy: Option<Digest>,
 }
 
 /// Every switched-on bucket of a vault, fetched at once for an unlock.
@@ -499,6 +543,7 @@ impl Session {
 		let switches = profiles::switches(&self.dir, &self.db_name);
 		let on = switches.as_ref().map(|s| s.on.clone()).unwrap_or_default();
 		let mut names = profiles::list(&self.dir);
+		let ours = self.base_envelope();
 		for name in &on {
 			if !names.contains(name) {
 				names.push(name.clone());
@@ -521,12 +566,82 @@ impl Session {
 				Row {
 					provider: self.stores.get(&profile).map(Store::provider),
 					replaceable: on && self.replaceable(&profile),
+					merge_copy: ours
+						.as_ref()
+						.and_then(|ours| self.other_protection(&profile, ours)),
 					profile,
 					on,
 					status,
 				}
 			})
 			.collect()
+	}
+
+	fn base_envelope(&self) -> Option<Envelope> {
+		Envelope::parse(&self.base.as_ref()?.0, KdfParams::BUILD_DEFAULT).ok()
+	}
+
+	pub(super) fn merge_guards(&self, profile: &str, lineage: &Lineage) -> bool {
+		!lineage.merge_salts.is_empty()
+			&& self.found.get(profile).is_some_and(|found| {
+				lineage
+					.held_protection(found, self.base_envelope().as_ref())
+					.is_some()
+			})
+	}
+
+	fn other_protection(&self, profile: &str, ours: &Envelope) -> Option<Digest> {
+		let found = self.found.get(profile)?;
+		found
+			.protection_differs(ours)
+			.then(|| found.summary().expect("vault object").digest)
+	}
+
+	pub(super) fn merge_bytes(&self, profile: &str, shown: Digest) -> Option<Arc<Vec<u8>>> {
+		if self.other_protection(profile, &self.base_envelope()?)? != shown {
+			return None;
+		}
+		self.found.get(profile)?.bytes()
+	}
+
+	pub(super) fn merged_buckets(
+		&self,
+		inputs: &[Digest],
+	) -> Result<Vec<(String, Digest)>, String> {
+		Ok(profiles::switches(&self.dir, &self.db_name)?
+			.on
+			.into_iter()
+			.filter_map(|name| {
+				let digest = self.found_digest(&name)?;
+				inputs.contains(&digest).then_some((name, digest))
+			})
+			.collect())
+	}
+
+	pub(super) fn protection_merged(&mut self, lineage: &Lineage, changed: bool) {
+		let ours = self.base_envelope();
+		if changed {
+			self.replaced.clear();
+		}
+		for (profile, fetch) in &self.found {
+			let Some(copy) = fetch.summary() else {
+				continue;
+			};
+			let status = if lineage.merge_inputs.contains(&copy.digest) {
+				Status::Behind
+			} else if let Some(state) = lineage.held_protection(fetch, ours.as_ref()) {
+				Status::of(state, fetch)
+			} else if self
+				.base
+				.as_ref()
+				.is_some_and(|(_, ours)| lineage.foreign(Some(&copy), Some(ours)))
+			{
+				Status::of(State::OtherVault, fetch)
+			} else {
+				continue;
+			};
+			self.status.insert(profile.clone(), status);
+		}
 	}
 
 	/// Whether a bucket's copy may be replaced with this session's: only a
@@ -808,6 +923,15 @@ impl SaveBatch {
 			match outcome {
 				Outcome::Written => {
 					lines.insert(name.clone(), Verified::Object(written));
+					if let Some(summary) = summary {
+						session.found.insert(
+							name.clone(),
+							Fetch::Object {
+								summary,
+								bytes: Arc::clone(&bytes),
+							},
+						);
+					}
 					session.status.insert(
 						name.clone(),
 						Status::Synced(summary.and_then(|copy| copy.revision)),
@@ -967,7 +1091,16 @@ pub(super) async fn probe_save(
 						&& consent != Some(summary.digest)
 					&& ours.as_ref().is_some_and(|ours| Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
 						.is_ok_and(|envelope| same_protection(ours, &envelope))));
-			let action = if eligible {
+			let action = if let Some(state) = lineage.held_protection(&fetch, ours.as_ref()) {
+				let line = fetch
+					.summary()
+					.and_then(|copy| sync::hold_line(verified, copy.digest));
+				SaveAction::Held(Outcome::Diverged(Status::of(state, &fetch), line))
+			} else if eligible
+				&& !fetch
+					.summary()
+					.is_some_and(|copy| lineage.merge_inputs.contains(&copy.digest))
+			{
 				SaveAction::Merge
 			} else {
 				classify_save(
@@ -1031,6 +1164,7 @@ fn classify_save(
 	if let (Some(copy), Some(ours)) = (fetch.summary(), ours)
 		&& sync::not_behind(&copy, ours)
 		&& replaced != Some(copy.digest)
+		&& !lineage.merge_inputs.contains(&copy.digest)
 	{
 		return SaveAction::Held(Outcome::Diverged(
 			Status::of(State::Conflict, fetch),
@@ -1041,7 +1175,7 @@ fn classify_save(
 		(Some(digest), Some(copy)) if digest == copy.digest => Verified::Object(digest),
 		_ => verified,
 	};
-	match sync::before_upload(verified, &found, lineage.predecessor) {
+	match sync::before_upload(verified, &found, lineage.history(None)) {
 		Write::Hold(State::Missing) => hold(missing(dir, db_name, verified)),
 		Write::Hold(state) => hold(Status::held(state, fetch, ours)),
 		Write::IfAbsent | Write::IfMatches(_) => SaveAction::Upload,
@@ -1216,6 +1350,20 @@ async fn check(
 		set(Status::Synced(summary.revision), Some(fetch), Some(store));
 		return Ok(After::Done);
 	}
+	if !lineage.merge_salts.is_empty() {
+		let ours = Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT).ok();
+		if let Some(state) = lineage.held_protection(&fetch, ours.as_ref()) {
+			if let Some(line) = fetch
+				.summary()
+				.and_then(|copy| sync::hold_line(seen, copy.digest))
+			{
+				lines.insert(name.to_owned(), line);
+				record(&lines)?;
+			}
+			set(Status::of(state, &fetch), Some(fetch), Some(store));
+			return Ok(After::Done);
+		}
+	}
 	if lineage.foreign(fetch.summary().as_ref(), Some(&summary)) {
 		set(
 			Status::of(State::OtherVault, &fetch),
@@ -1230,6 +1378,7 @@ async fn check(
 	// save's own check holds it.
 	if let Some(copy) = fetch.summary()
 		&& sync::not_behind(&copy, &summary)
+		&& !lineage.merge_inputs.contains(&copy.digest)
 	{
 		if why == Check::SwitchOn
 			&& let Some(line) = sync::hold_line(seen, copy.digest)
@@ -1254,7 +1403,7 @@ async fn check(
 	// operator may switch it off in another window meanwhile.
 	let still_on =
 		|| profiles::switches(&dir, &db_name).is_ok_and(|s| s.on.iter().any(|n| n == name));
-	let status = match sync::before_upload(check_as, &found, lineage.predecessor) {
+	let status = match sync::before_upload(check_as, &found, lineage.history(None)) {
 		// Never a second upload: the next save writes it.
 		Write::IfAbsent if why == Check::Observe => Status::Behind,
 		Write::IfAbsent if recovering && !still_on() => return Err(switched_off()),
@@ -1321,9 +1470,13 @@ pub(super) fn switch_off(session: &Arc<Mutex<Session>>, name: &str) -> Result<()
 /// After the operator confirmed it: the bucket's copy, as last fetched, is
 /// taken as verified, so the next save writes over it with `If-Match`.
 /// Never for another vault.
-pub(super) fn replace(session: &Arc<Mutex<Session>>, name: &str) -> Result<(), String> {
+pub(super) fn replace(
+	session: &Arc<Mutex<Session>>,
+	name: &str,
+	lineage: &Lineage,
+) -> Result<(), String> {
 	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-	if !session.replaceable(name) {
+	if !session.replaceable(name) || session.merge_guards(name, lineage) {
 		return Err("Only a bucket holding another copy of this vault, at another revision, can be replaced. Open its copy instead.".into());
 	}
 	let digest = session
@@ -1509,6 +1662,7 @@ pub(super) mod tests {
 		Lineage {
 			predecessor,
 			earlier_salts: vec![[1; SALT_SIZE]],
+			..Lineage::default()
 		}
 	}
 
@@ -1609,7 +1763,7 @@ pub(super) mod tests {
 		));
 		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&elsewhere[..]));
 		// Replace takes it as verified; the next save writes over it.
-		replace(&session, "r2").unwrap();
+		replace(&session, "r2", &Lineage::default()).unwrap();
 		assert_eq!(status(&session, "r2"), Status::Behind);
 		let next = encode(&db);
 		let report = block_on(save(&session, Arc::clone(&next), &Lineage::default()));
@@ -1631,7 +1785,7 @@ pub(super) mod tests {
 			status(&session, "r2"),
 			Status::OtherVault(Some(_))
 		));
-		assert!(replace(&session, "r2").is_err());
+		assert!(replace(&session, "r2", &Lineage::default()).is_err());
 		block_on(save(&session, encode(&db), &Lineage::default()));
 		assert_eq!(holds(&buckets["r2"]).as_deref(), Some(&stranger[..]));
 		std::fs::remove_dir_all(&dir).unwrap();
@@ -1814,7 +1968,7 @@ pub(super) mod tests {
 			Some(theirs.to_vec()),
 		);
 		*buckets["r2"].object.lock().unwrap() = Some(theirs.to_vec());
-		replace(&session, "r2").unwrap();
+		replace(&session, "r2", &Lineage::default()).unwrap();
 		let next = encode(&db);
 		let report = block_on(save(&session, Arc::clone(&next), &Lineage::default()));
 		assert_eq!(report.synced, ["r2"]);
@@ -1888,7 +2042,10 @@ pub(super) mod tests {
 				.set_status("r2", conflict, Some(theirs.to_vec()));
 			let rows = session.lock().unwrap().rows();
 			assert_eq!(rows[0].replaceable, allowed);
-			assert_eq!(replace(&session, "r2").is_ok(), allowed);
+			assert_eq!(
+				replace(&session, "r2", &Lineage::default()).is_ok(),
+				allowed
+			);
 		}
 		std::fs::remove_dir_all(&dir).unwrap();
 	}

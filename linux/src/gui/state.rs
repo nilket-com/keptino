@@ -8,7 +8,10 @@ use crate::storage::KdfParams;
 use crate::storage::{
 	PasswordEntry,
 	buckets::{self, Status},
-	persistence::{self, CopyChoice, Displaced, OpenedVault, Pick, Refusal, SaveStage, SaveToken},
+	persistence::{
+		self, CopyChoice, Displaced, MergeCandidate, OpenMerge, OpenedVault, Pick, Refusal,
+		SaveStage, SaveToken,
+	},
 	profiles, strength,
 };
 use iced::{
@@ -23,10 +26,13 @@ use iced::{
 use libkeptino::bitcoin::derive::{DescriptorMatch, PublicView, ViewError};
 use libkeptino::checklist::{Checklist, MAX_ITEMS};
 use libkeptino::generator::{self, Classes, Kind};
-use libkeptino::vault::{EntryKind, Replace, Sibling};
+use libkeptino::vault::{EntryKind, Keep, ProtectionSlot, Replace, Sibling};
 use libkeptino::{bitcoin, health};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+	Arc, Mutex,
+	atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -245,6 +251,8 @@ pub struct StorageScreen {
 	/// This device's copy set aside when another opened (ADR 0092).
 	pub displaced: Option<Displaced>,
 	pub merge_displaced: bool,
+	pub merge_across_displaced: bool,
+	pub merge: Option<MergePanel>,
 	/// The name typed for keeping the displaced copy as a new vault.
 	pub keep_name: String,
 	/// Discard was pressed on the displaced copy; the next press confirms.
@@ -263,10 +271,78 @@ impl StorageScreen {
 			displaced,
 			merge_displaced: displaced
 				.is_some_and(|copy| vault.has_mergeable_displaced(copy.digest)),
+			merge_across_displaced: displaced
+				.is_some_and(|copy| vault.has_different_displaced(copy.digest)),
+			merge: None,
 			keep_name: String::new(),
 			confirm_discard: false,
 		}
 	}
+}
+
+pub struct MergeCancel(Arc<AtomicBool>);
+
+impl Drop for MergeCancel {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::Release);
+	}
+}
+
+pub enum MergePanel {
+	Password {
+		candidate: Box<MergeCandidate>,
+		password: Zeroizing<String>,
+		pin: Zeroizing<String>,
+	},
+	Opening {
+		label: String,
+		cancel: MergeCancel,
+	},
+	Choose {
+		opened: Arc<OpenMerge>,
+		confirm: Option<Keep>,
+	},
+}
+
+pub fn merge_key_name(slot: &ProtectionSlot) -> String {
+	let short = hex::encode(&slot.credential_id[..slot.credential_id.len().min(4)]);
+	let mode = match slot.uv_mode {
+		libkeptino::roaming::UvMode::TouchOnly => "touch only",
+		libkeptino::roaming::UvMode::Verified => "PIN or fingerprint",
+	};
+	format!("Key {}, {mode}, {short}", slot.number)
+}
+
+fn merge_losses(opened: &OpenMerge, keep: Keep) -> Vec<String> {
+	let (kept, other) = match keep {
+		Keep::Here => (&opened.candidate.here, &opened.there),
+		Keep::There => (&opened.there, &opened.candidate.here),
+	};
+	let drops = kept.drops(other);
+	let mut losses = Vec::new();
+	if drops.lower_memory {
+		losses.push(format!(
+			"Memory falls to {} MiB from {} MiB.",
+			kept.cost.mib(),
+			other.cost.mib()
+		));
+	}
+	if drops.lower_passes {
+		losses.push(format!(
+			"The pass count falls to {} from {}.",
+			kept.cost.t_cost, other.cost.t_cost
+		));
+	}
+	for slot in &drops.removed_slots {
+		losses.push(format!("This drops {}.", merge_key_name(slot)));
+	}
+	for slot in &drops.downgraded_slots {
+		losses.push(format!(
+			"{} will only ask for a touch.",
+			merge_key_name(slot)
+		));
+	}
+	losses
 }
 
 /// The keys screen: the vault's slots and the inputs its ceremonies need.
@@ -574,6 +650,163 @@ impl UnlockedState {
 		if self.storage.is_some() {
 			self.storage = Some(Box::new(StorageScreen::new(&self.vault)));
 		}
+	}
+
+	fn update_protection_merge(&mut self, message: Message) -> Task<Message> {
+		let blocked = self.saving
+			|| self.draft
+			|| self.unsaved
+			|| self.keys.as_ref().is_some_and(|keys| keys.busy);
+		let Some(screen) = self.storage.as_mut() else {
+			return Task::none();
+		};
+		match message {
+			Message::StorageMergeAcross(source) => {
+				if blocked || screen.busy {
+					self.status = "Save or revert your edits and finish any running storage or security key action before merging.".into();
+					return Task::none();
+				}
+				screen.merge = None;
+				match self.vault.prepare_protection_merge(source) {
+					Ok(candidate) => {
+						self.status.clear();
+						screen.merge = Some(MergePanel::Password {
+							candidate: Box::new(candidate),
+							password: Zeroizing::default(),
+							pin: Zeroizing::default(),
+						});
+					}
+					Err(err) => self.status = err,
+				}
+			}
+			Message::MergePassword(value) => {
+				if let Some(MergePanel::Password { password, .. }) = &mut screen.merge {
+					*password = value;
+				}
+			}
+			Message::MergePin(value) => {
+				if let Some(MergePanel::Password { candidate, pin, .. }) = &mut screen.merge
+					&& candidate.has_slots()
+				{
+					*pin = value;
+				}
+			}
+			Message::MergeOpen => {
+				if blocked || screen.busy {
+					screen.merge = None;
+					self.status = "Not merged: the vault changed while merging. Try again.".into();
+					return Task::none();
+				}
+				if !matches!(&screen.merge, Some(MergePanel::Password { password, .. }) if !password.is_empty())
+				{
+					return Task::none();
+				}
+				let Some(MergePanel::Password {
+					candidate,
+					password,
+					pin,
+				}) = screen.merge.take()
+				else {
+					unreachable!()
+				};
+				let pin = (!pin.is_empty()).then_some(pin);
+				let cancel = Arc::new(AtomicBool::new(false));
+				screen.merge = Some(MergePanel::Opening {
+					label: candidate.source.label(),
+					cancel: MergeCancel(Arc::clone(&cancel)),
+				});
+				self.status = if candidate.has_slots() {
+					"Touch your security key when it blinks."
+				} else {
+					"Opening the copy…"
+				}
+				.into();
+				let (send, receive) = iced::futures::channel::oneshot::channel();
+				let worker = Arc::clone(&cancel);
+				let started = std::thread::Builder::new().spawn(move || {
+					let result = candidate.open(password, pin, &worker).map(Arc::new);
+					let _ = send.send(result);
+				});
+				if let Err(err) = started {
+					screen.merge = None;
+					self.status = format!("Could not start opening the copy: {err}");
+					return Task::none();
+				}
+				return Task::perform(
+					async move {
+						receive
+							.await
+							.unwrap_or_else(|_| Err("Opening the copy stopped.".into()))
+					},
+					move |result| Message::MergeOpened(Arc::clone(&cancel), result),
+				);
+			}
+			Message::MergeOpened(token, result) => {
+				if !matches!(&screen.merge, Some(MergePanel::Opening { cancel, .. }) if Arc::ptr_eq(&token, &cancel.0))
+				{
+					return Task::none();
+				}
+				screen.merge = None;
+				self.status.clear();
+				if blocked || screen.busy {
+					self.status = "Not merged: the vault changed while merging. Try again.".into();
+				} else {
+					match result {
+						Ok(opened) => {
+							screen.merge = Some(MergePanel::Choose {
+								opened,
+								confirm: None,
+							})
+						}
+						Err(err) => self.status = err,
+					}
+				}
+			}
+			Message::MergeKeep(_) | Message::MergeConfirm => {
+				let Some(MergePanel::Choose { opened, confirm }) = &mut screen.merge else {
+					return Task::none();
+				};
+				if blocked || screen.busy {
+					screen.merge = None;
+					self.status = "Not merged: the vault changed while merging. Try again.".into();
+					return Task::none();
+				}
+				let keep = match message {
+					Message::MergeKeep(keep) if confirm.is_none() => {
+						let losses = merge_losses(opened, keep);
+						if !losses.is_empty() {
+							self.status = losses.join(" ");
+							*confirm = Some(keep);
+							return Task::none();
+						}
+						keep
+					}
+					Message::MergeConfirm => match *confirm {
+						Some(keep) => keep,
+						None => return Task::none(),
+					},
+					_ => return Task::none(),
+				};
+				let result = self.vault.finish_protection_merge(opened, keep);
+				screen.merge = None;
+				self.status = match result {
+					Ok(line) => {
+						if self.keys.is_some() {
+							self.keys = Some(Box::new(KeysScreen::new(&self.vault.database)));
+						}
+						self.refresh_after_merge();
+						line
+					}
+					Err(err) => err,
+				};
+			}
+			Message::MergeCancel => {
+				screen.merge = None;
+				self.status.clear();
+			}
+			_ => unreachable!("not a protection merge action"),
+		}
+		Task::none()
 	}
 
 	fn update_versions(&mut self, message: &Message) -> bool {
@@ -2011,6 +2244,14 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		unreachable!("update_unlocked called with locked state")
 	};
 	let message = match message {
+		Message::StorageMergeAcross(_)
+		| Message::MergePassword(_)
+		| Message::MergePin(_)
+		| Message::MergeOpen
+		| Message::MergeOpened(..)
+		| Message::MergeKeep(_)
+		| Message::MergeConfirm
+		| Message::MergeCancel => return state.update_protection_merge(message),
 		Message::SaveStage(token, stage) => {
 			if !state.vault.owns_save(&token) {
 				return Task::none();
@@ -2256,10 +2497,15 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			*status = String::new();
 		}
 		Message::ShowStorage => {
-			*storage = Some(Box::new(StorageScreen::new(vault)));
+			if storage.is_none() {
+				*storage = Some(Box::new(StorageScreen::new(vault)));
+			}
 			*status = String::new();
 		}
 		Message::HideStorage => {
+			if storage.as_ref().is_some_and(|screen| screen.busy) {
+				return Task::none();
+			}
 			*storage = None;
 			*status = String::new();
 		}
@@ -2358,6 +2604,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			screen.merge_displaced = screen
 				.displaced
 				.is_some_and(|copy| vault.has_mergeable_displaced(copy.digest));
+			screen.merge_across_displaced = screen
+				.displaced
+				.is_some_and(|copy| vault.has_different_displaced(copy.digest));
 		}
 		Message::StorageDiscard => {
 			if let Some(screen) = storage.as_mut()
@@ -2388,6 +2637,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			screen.merge_displaced = screen
 				.displaced
 				.is_some_and(|copy| vault.has_mergeable_displaced(copy.digest));
+			screen.merge_across_displaced = screen
+				.displaced
+				.is_some_and(|copy| vault.has_different_displaced(copy.digest));
 		}
 		Message::StorageReplaceConfirmed => {
 			let Some(screen) = storage.as_mut() else {
@@ -2441,6 +2693,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			*app_state = AppState::Locked(Box::new(locked));
 		}
 		Message::ShowKeys => {
+			if let Some(screen) = storage.as_mut() {
+				screen.merge = None;
+			}
 			let screen = KeysScreen::new(db);
 			let calibrate = screen.strength.calibrate();
 			*keys = Some(Box::new(screen));
@@ -2760,6 +3015,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		Message::Save => {
 			if *saving {
 				return Task::none();
+			}
+			if let Some(screen) = storage.as_mut() {
+				screen.merge = None;
 			}
 			*saving = true;
 			*protection_changed_during_save = false;
@@ -4413,6 +4671,79 @@ mod tests {
 		let _ = update(&mut app, Message::AttemptUnlock);
 		// Dropping the unexecuted task also drops its wiping password buffer.
 		drop(task);
+	}
+
+	#[test]
+	fn the_protection_merge_checks_drafts_and_confirms_key_loss_before_saving() {
+		let fixture = persistence::MergeFixture::new("protection-dialog");
+		let (vault, source, opened) = fixture.for_protection_dialog();
+		let revision = vault.database.revision();
+		let mut app = AppState::Unlocked(Box::new(UnlockedState::new(vault)));
+		let _ = update(&mut app, Message::ShowStorage);
+		for (saving, unsaved, draft, key_busy) in [
+			(true, false, false, false),
+			(false, true, false, false),
+			(false, false, true, false),
+			(false, false, false, true),
+		] {
+			let AppState::Unlocked(ready) = &mut app else {
+				unreachable!()
+			};
+			ready.saving = saving;
+			ready.unsaved = unsaved;
+			ready.draft = draft;
+			ready.keys = key_busy.then(|| {
+				let mut keys = KeysScreen::new(&ready.vault.database);
+				keys.busy = true;
+				Box::new(keys)
+			});
+			let _ = update(&mut app, Message::StorageMergeAcross(source.clone()));
+			assert!(state(&app).storage.as_ref().unwrap().merge.is_none());
+		}
+		let AppState::Unlocked(ready) = &mut app else {
+			unreachable!()
+		};
+		ready.keys = None;
+		let _ = update(&mut app, Message::StorageMergeAcross(source));
+		assert!(
+			matches!(&state(&app).storage.as_ref().unwrap().merge, Some(MergePanel::Password { candidate, .. }) if candidate.has_slots())
+		);
+		let token = Arc::new(AtomicBool::new(false));
+		let AppState::Unlocked(ready) = &mut app else {
+			unreachable!()
+		};
+		ready.storage.as_mut().unwrap().merge = Some(MergePanel::Opening {
+			label: "R2".into(),
+			cancel: MergeCancel(Arc::clone(&token)),
+		});
+		let _ = update(
+			&mut app,
+			Message::MergeOpened(Arc::clone(&token), Ok(Arc::clone(&opened))),
+		);
+		assert!(token.load(Ordering::Acquire));
+		let _ = update(&mut app, Message::MergeKeep(Keep::Here));
+		assert!(
+			state(&app)
+				.status
+				.contains("drops Key 1, PIN or fingerprint, 01")
+		);
+		assert_eq!(state(&app).vault.database.revision(), revision);
+		let _ = update(&mut app, Message::MergeCancel);
+		let _ = update(&mut app, Message::MergeConfirm);
+		assert_eq!(state(&app).vault.database.revision(), revision);
+		let AppState::Unlocked(ready) = &mut app else {
+			unreachable!()
+		};
+		ready.storage.as_mut().unwrap().merge = Some(MergePanel::Choose {
+			opened,
+			confirm: None,
+		});
+		let _ = update(&mut app, Message::MergeKeep(Keep::There));
+		assert!(state(&app).vault.database.revision() > revision);
+		assert_eq!(
+			crate::storage::keys::slots_of(&state(&app).vault.database).len(),
+			1
+		);
 	}
 
 	fn state(app: &AppState) -> &UnlockedState {

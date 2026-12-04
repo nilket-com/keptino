@@ -98,11 +98,13 @@ pub struct Bucket {
 
 /// What the device remembers apart from the buckets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct History {
+pub struct History<'a> {
 	/// The copy a password change not yet uploaded replaces. While it is
 	/// set, a bucket holding it, or holding the copy last verified there, is
 	/// behind, though its salt is the old one.
 	pub predecessor: Option<Digest>,
+	/// Authenticated inputs of a committed explicit merge.
+	pub merge_inputs: &'a [Digest],
 	/// The highest revision opened or saved on this device.
 	pub floor: Option<u64>,
 }
@@ -217,7 +219,7 @@ fn below_floor(copy: &Summary, floor: Option<u64>) -> bool {
 	policy::check_revision(copy.revision, floor).is_err()
 }
 
-fn classify(local: Option<Summary>, history: History, bucket: &Bucket) -> Class {
+fn classify(local: Option<Summary>, history: History<'_>, bucket: &Bucket) -> Class {
 	let copy = match bucket.found {
 		Found::Unreachable => return Class::Pending,
 		Found::Absent => {
@@ -230,9 +232,10 @@ fn classify(local: Option<Summary>, history: History, bucket: &Bucket) -> Class 
 	};
 	// While a password change waits to be uploaded, a copy from before it
 	// carries the old salt and is this vault, not another one.
-	if history.predecessor.is_some()
-		&& (history.predecessor == Some(copy.digest)
-			|| bucket.verified == Verified::Object(copy.digest))
+	if history.merge_inputs.contains(&copy.digest)
+		|| (history.predecessor.is_some()
+			&& (history.predecessor == Some(copy.digest)
+				|| bucket.verified == Verified::Object(copy.digest)))
 	{
 		return Class::Predecessor;
 	}
@@ -380,7 +383,7 @@ fn prefer_local(local: &Summary, remote: &Summary) -> bool {
 }
 
 /// Which copy to open at unlock and where each bucket stands (ADR 0087).
-pub fn decide(local: Option<Summary>, history: History, buckets: &[Bucket]) -> Decision {
+pub fn decide(local: Option<Summary>, history: History<'_>, buckets: &[Bucket]) -> Decision {
 	let classes: Vec<Class> = buckets
 		.iter()
 		.map(|bucket| classify(local, history, bucket))
@@ -619,10 +622,13 @@ fn standing(class: &Class, local: Option<Digest>) -> State {
 /// Whether a save may write to one switched-on bucket, from its record and
 /// what a fetch found just before (ADR 0087). After a write succeeds the
 /// head records `Verified::Object(digest(written))`.
-pub fn before_upload(verified: Verified, found: &Found, predecessor: Option<Digest>) -> Write {
+pub fn before_upload(verified: Verified, found: &Found, history: History<'_>) -> Write {
 	match (verified, found) {
 		(_, Found::Unreachable) => Write::Hold(State::Pending),
-		(_, Found::Object(copy)) if predecessor == Some(copy.digest) => {
+		(_, Found::Object(copy))
+			if history.predecessor == Some(copy.digest)
+				|| history.merge_inputs.contains(&copy.digest) =>
+		{
 			Write::IfMatches(copy.digest)
 		}
 		(Verified::Object(seen), Found::Object(copy)) if seen == copy.digest => {
@@ -664,9 +670,10 @@ mod tests {
 		Found::Object(c)
 	}
 
-	fn floor(revision: u64) -> History {
+	fn floor(revision: u64) -> History<'static> {
 		History {
 			predecessor: None,
+			merge_inputs: &[],
 			floor: Some(revision),
 		}
 	}
@@ -1035,6 +1042,7 @@ mod tests {
 	fn copies_without_a_revision_still_fork() {
 		let no_floor = History {
 			predecessor: None,
+			merge_inputs: &[],
 			floor: None,
 		};
 		let ours = Summary {
@@ -1187,23 +1195,23 @@ mod tests {
 		// `Missing` once emptied; one under `Absent` is not (left to the
 		// follow-up on diverged lines).
 		assert_eq!(
-			before_upload(seen(base), &has(theirs), None),
+			before_upload(seen(base), &has(theirs), History::default()),
 			Write::Hold(State::Conflict)
 		);
 		assert_eq!(
-			before_upload(seen(base), &Found::Absent, None),
+			before_upload(seen(base), &Found::Absent, History::default()),
 			Write::Hold(State::Missing)
 		);
 		assert_eq!(
-			before_upload(Verified::Never, &has(ours), None),
+			before_upload(Verified::Never, &has(ours), History::default()),
 			Write::Hold(State::Conflict)
 		);
 		assert_eq!(
-			before_upload(Verified::Absent, &has(other), None),
+			before_upload(Verified::Absent, &has(other), History::default()),
 			Write::Hold(State::Conflict)
 		);
 		assert_eq!(
-			before_upload(Verified::Absent, &Found::Absent, None),
+			before_upload(Verified::Absent, &Found::Absent, History::default()),
 			Write::IfAbsent
 		);
 	}
@@ -1229,7 +1237,7 @@ mod tests {
 			(vec![State::Conflict], vec![Some(Verified::Never)])
 		);
 		assert_eq!(
-			before_upload(Verified::Never, &has(theirs), None),
+			before_upload(Verified::Never, &has(theirs), History::default()),
 			Write::Hold(State::Conflict)
 		);
 	}
@@ -1266,12 +1274,46 @@ mod tests {
 		let rekeyed = copy(4, 2, 0);
 		let history = History {
 			predecessor: Some(before.digest),
+			merge_inputs: &[],
 			floor: Some(4),
 		};
 		let d = decide(Some(rekeyed), history, &[bucket(seen(before), has(before))]);
 		assert_eq!(d.choice, Choice::Open(vec![Origin::Local]));
 		assert_eq!(d.states, vec![State::Behind]);
 		assert_eq!(d.records, vec![Some(seen(before))]);
+	}
+
+	#[test]
+	fn an_exact_merge_input_catches_up_even_without_a_bucket_record() {
+		let ours = copy(5, 1, 0);
+		let merged = copy(4, 2, 0);
+		let unmerged = copy(4, 2, 1);
+		for predecessor in [None, Some(copy(1, 3, 0).digest)] {
+			let history = History {
+				predecessor,
+				merge_inputs: &[merged.digest],
+				floor: Some(5),
+			};
+			let result = decide(Some(ours), history, &[bucket(Verified::Never, has(merged))]);
+			assert_eq!(result.choice, Choice::Open(vec![Origin::Local]));
+			assert_eq!(result.states, [State::Behind]);
+			assert_eq!(
+				before_upload(Verified::Never, &has(merged), history),
+				Write::IfMatches(merged.digest)
+			);
+			assert_eq!(
+				before_upload(Verified::Never, &has(unmerged), history),
+				Write::Hold(State::Conflict)
+			);
+			if predecessor.is_none() {
+				let result = decide(
+					Some(ours),
+					history,
+					&[bucket(seen(unmerged), has(unmerged))],
+				);
+				assert_eq!(result.states, [State::OtherVault]);
+			}
+		}
 	}
 
 	#[test]
@@ -1284,6 +1326,7 @@ mod tests {
 		let rekeyed = copy(4, 2, 0);
 		let history = History {
 			predecessor: Some(before.digest),
+			merge_inputs: &[],
 			floor: Some(4),
 		};
 		let d = decide(
@@ -1297,7 +1340,7 @@ mod tests {
 		assert_eq!(d.choice, Choice::Open(vec![Origin::Local]));
 		assert_eq!(d.states, vec![State::Behind, State::Behind]);
 		assert_eq!(
-			before_upload(seen(missed), &has(missed), history.predecessor),
+			before_upload(seen(missed), &has(missed), history),
 			Write::IfMatches(missed.digest)
 		);
 		// Changed since, it is not caught up: another device wrote there.
@@ -1502,7 +1545,14 @@ mod tests {
 		];
 		for (verified, now, predecessor, expected) in cases {
 			assert_eq!(
-				before_upload(verified, &now, predecessor),
+				before_upload(
+					verified,
+					&now,
+					History {
+						predecessor,
+						..History::default()
+					}
+				),
 				expected,
 				"{verified:?} then {now:?}"
 			);

@@ -10,11 +10,14 @@ use crate::gui::paste_lines::paste_lines;
 use crate::gui::timed_copy::timed_copy;
 use crate::gui::{
 	messages::{InspectField, ListFilter, Message},
-	state::{GeneratorChoice, Inspect, KeysScreen, StorageScreen, StoredFingerprint, StrengthForm},
+	state::{
+		GeneratorChoice, Inspect, KeysScreen, MergePanel, StorageScreen, StoredFingerprint,
+		StrengthForm, merge_key_name,
+	},
 };
 use crate::storage::KdfParams;
 use crate::storage::buckets::Status;
-use crate::storage::persistence::{CopyChoice, Displaced, Newest, Pick};
+use crate::storage::persistence::{CopyChoice, Displaced, MergeSource, Newest, Pick};
 use crate::storage::profiles;
 use crate::{gui::colors, storage::PasswordEntry};
 use iced::{
@@ -31,7 +34,7 @@ use iced::{
 use libkeptino::bitcoin::derive::{DescriptorMatch, Network, Script};
 use libkeptino::checklist::{Checklist, MAX_ITEMS};
 use libkeptino::roaming::UvMode;
-use libkeptino::vault::EntryKind;
+use libkeptino::vault::{EntryKind, Keep, Protection};
 use libkeptino::{bitcoin, generator, health};
 use zeroize::Zeroizing;
 
@@ -2689,6 +2692,14 @@ fn displaced_section<'a>(screen: &'a StorageScreen, displaced: &Displaced) -> El
 			colors::TEXT,
 		));
 	}
+	if screen.merge_across_displaced {
+		actions = actions.push(outline_button(
+			"Merge with this copy",
+			Message::StorageMergeAcross(MergeSource::Displaced(displaced.digest)),
+			colors::COBALT,
+			colors::TEXT,
+		));
+	}
 	if !screen.keep_name.is_empty() {
 		actions = actions.push(outline_button(
 			"Keep as a new vault",
@@ -2770,6 +2781,9 @@ pub fn storage_line(status: &Status) -> String {
 /// The Storage panel: a switch and a status line for each profile, for
 /// the open vault (ADR 0088).
 pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element<'a, Message> {
+	if let Some(merge) = &screen.merge {
+		return merge_protection_screen(merge, status);
+	}
 	let mut body = column![
 		text("Storage").size(22).font(BOLD).color(colors::TEXT),
 		text("Choose the buckets this vault syncs with. Keys stay in setup.sh.")
@@ -2809,6 +2823,14 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 			| Status::MergeHeld(..) => colors::AMBER,
 		};
 		let mut actions = row![].spacing(10);
+		if let Some(digest) = row.merge_copy {
+			actions = actions.push(outline_button(
+				"Merge with this copy",
+				Message::StorageMergeAcross(MergeSource::Bucket(row.profile.clone(), digest)),
+				colors::COBALT,
+				colors::TEXT,
+			));
+		}
 		if matches!(
 			row.status,
 			Status::Conflict(Some(_)) | Status::OtherVault(Some(_)) | Status::MergeHeld(Some(_), _)
@@ -2882,6 +2904,134 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 		.width(Fill)
 		.height(Fill);
 	column![title_bar(None), body, button_bar, status_line(status, &[])].into()
+}
+
+fn merge_protection_screen<'a>(merge: &'a MergePanel, status: &'a str) -> Element<'a, Message> {
+	let mut body = column![
+		text("Merge with this copy")
+			.size(22)
+			.font(BOLD)
+			.color(colors::TEXT)
+	]
+	.spacing(12);
+	let mut actions = row![].spacing(10);
+	match merge {
+		MergePanel::Password {
+			candidate,
+			password,
+			pin,
+		} => {
+			body = body
+				.push(text(format!("Open {}", candidate.source.label())))
+				.push(
+					styled_text_input("password for this copy", password)
+						.secure(true)
+						.on_input(|value| Message::MergePassword(Zeroizing::new(value)))
+						.on_submit(Message::MergeOpen),
+				);
+			if candidate.has_slots() {
+				body = body
+					.push(
+						styled_text_input("security key PIN, if the key has one", pin)
+							.secure(true)
+							.on_input(|value| Message::MergePin(Zeroizing::new(value)))
+							.on_submit(Message::MergeOpen),
+					)
+					.push(text("Touch your security key when it blinks.").color(colors::MUTED));
+			}
+			if !password.is_empty() {
+				actions = actions.push(outline_button(
+					"Open",
+					Message::MergeOpen,
+					colors::COBALT,
+					colors::TEXT,
+				));
+			}
+		}
+		MergePanel::Opening { label, .. } => body = body.push(text(format!("Opening {label}…"))),
+		MergePanel::Choose { opened, confirm } => {
+			body = body.push(
+				row![
+					protection_column(
+						"This device's copy".into(),
+						"The password this vault opened with",
+						&opened.candidate.here
+					),
+					protection_column(
+						opened.candidate.source.label(),
+						"The password you just entered",
+						&opened.there
+					),
+				]
+				.spacing(24),
+			);
+			if confirm.is_some() {
+				actions = actions.push(outline_button(
+					"Merge, dropping these",
+					Message::MergeConfirm,
+					colors::AMBER,
+					colors::AMBER,
+				));
+			} else {
+				actions = actions
+					.push(outline_button(
+						"Keep this device's",
+						Message::MergeKeep(Keep::Here),
+						colors::COBALT,
+						colors::TEXT,
+					))
+					.push(outline_button(
+						"Keep this copy's",
+						Message::MergeKeep(Keep::There),
+						colors::COBALT,
+						colors::TEXT,
+					));
+			}
+		}
+	}
+	actions = actions.push(outline_button(
+		"Cancel",
+		Message::MergeCancel,
+		colors::COBALT,
+		colors::TEXT,
+	));
+	let body = container(scrollable(body.padding(Padding::ZERO.right(12))).height(Fill))
+		.padding([16, 16])
+		.width(Fill)
+		.height(Fill);
+	column![
+		title_bar(None),
+		body,
+		actions.padding([12, 16]),
+		status_line(status, &[])
+	]
+	.into()
+}
+
+fn protection_column<'a>(
+	label: String,
+	password: &'a str,
+	protection: &Protection,
+) -> Element<'a, Message> {
+	let mut column = column![
+		text(label).font(BOLD),
+		text(password),
+		text(format!(
+			"{} MiB and {} passes",
+			protection.cost.mib(),
+			protection.cost.t_cost
+		)),
+	]
+	.spacing(6)
+	.width(Fill);
+	if protection.slots.is_empty() {
+		column = column.push(text("No security keys"));
+	} else {
+		for slot in &protection.slots {
+			column = column.push(text(merge_key_name(slot)));
+		}
+	}
+	column.into()
 }
 
 pub fn health_screen<'a>(report: &'a health::Report, status: &'a str) -> Element<'a, Message> {

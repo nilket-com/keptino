@@ -337,6 +337,10 @@ pub struct RekeyMarker {
 	/// and may be caught up; under any other salt it is another vault, never
 	/// written over (ADR 0088). A marker from before ADR 0088 has none.
 	pub earlier_salts: Vec<[u8; SALT_SIZE]>,
+	/// Exact copies authenticated and included in an explicit merge.
+	pub merge_inputs: Vec<libkeptino::sync::Digest>,
+	/// Salts whose copies under other protection require an exact digest.
+	pub merge_salts: Vec<[u8; SALT_SIZE]>,
 }
 
 fn marker_path(dir: &std::path::Path, db_name: &str) -> PathBuf {
@@ -363,11 +367,27 @@ impl RekeyMarker {
 			.split_whitespace()
 			.map(|hex| hex::decode(hex).ok()?.try_into().ok())
 			.collect::<Option<Vec<_>>>()?;
+		fn list(line: &str) -> Option<Vec<[u8; 32]>> {
+			let values = line
+				.split_whitespace()
+				.map(|hex| hex::decode(hex).ok()?.try_into().ok())
+				.collect::<Option<Vec<_>>>()?;
+			(!values.is_empty()).then_some(values)
+		}
+		let (merge_inputs, merge_salts) = match (lines.next(), lines.next()) {
+			(None, None) => (Vec::new(), Vec::new()),
+			(Some(digests), Some(salts)) if lines.next().is_none() => {
+				(list(digests)?, list(salts)?)
+			}
+			_ => return None,
+		};
 		Some(Self {
 			predecessor,
 			salt,
 			revision,
 			earlier_salts,
+			merge_inputs,
+			merge_salts,
 		})
 	}
 
@@ -382,12 +402,19 @@ impl RekeyMarker {
 			.map(|hash| hash.to_hex().to_string())
 			.unwrap_or_else(|| "none".into());
 		let earlier: Vec<String> = self.earlier_salts.iter().map(hex::encode).collect();
-		let text = format!(
+		let mut text = format!(
 			"{predecessor}\n{}\n{}\n{}\n",
 			hex::encode(self.salt),
 			self.revision,
 			earlier.join(" ")
 		);
+		if !self.merge_inputs.is_empty() || !self.merge_salts.is_empty() {
+			for values in [&self.merge_inputs, &self.merge_salts] {
+				let encoded: Vec<_> = values.iter().map(hex::encode).collect();
+				text.push_str(&encoded.join(" "));
+				text.push('\n');
+			}
+		}
 		let path = marker_path(dir, db_name);
 		let temp = dir.join(format!(".{db_name}.keptino.rekey"));
 		{
@@ -737,6 +764,8 @@ mod tests {
 			salt: [7u8; SALT_SIZE],
 			revision: 12,
 			earlier_salts: vec![[6u8; SALT_SIZE], [5u8; SALT_SIZE]],
+			merge_inputs: Vec::new(),
+			merge_salts: Vec::new(),
 		};
 		marker.write(&db_name).unwrap();
 		assert_eq!(RekeyMarker::read(&db_name), Some(marker.clone()));
@@ -789,6 +818,8 @@ mod tests {
 			salt: [1u8; SALT_SIZE],
 			revision: 1,
 			earlier_salts: Vec::new(),
+			merge_inputs: Vec::new(),
+			merge_salts: Vec::new(),
 		};
 		first.write(&db_name).unwrap();
 		assert_eq!(RekeyMarker::read(&db_name), Some(first.clone()));
@@ -797,6 +828,33 @@ mod tests {
 			Some(first)
 		);
 		RekeyMarker::remove(&db_name);
+	}
+
+	#[test]
+	fn merge_evidence_requires_both_marker_lines() {
+		let name = format!("merge-marker-{}", std::process::id());
+		let marker = RekeyMarker {
+			predecessor: None,
+			salt: [7; 32],
+			revision: 12,
+			earlier_salts: Vec::new(),
+			merge_inputs: vec![[11; 32], [12; 32]],
+			merge_salts: vec![[7; 32], [9; 32]],
+		};
+		marker.write(&name).unwrap();
+		assert_eq!(RekeyMarker::read(&name), Some(marker));
+		let path = marker_path(&base_path(), &name);
+		let text = fs::read_to_string(&path).unwrap();
+		let lines: Vec<_> = text.lines().collect();
+		for bad in [
+			lines[..5].join("\n"),
+			format!("{}\nbad\n", lines[..5].join("\n")),
+			format!("{}\nbad\n{}\n", lines[..4].join("\n"), lines[5]),
+		] {
+			fs::write(&path, bad).unwrap();
+			assert_eq!(RekeyMarker::read(&name), None);
+		}
+		RekeyMarker::remove(&name);
 	}
 
 	fn test_envelope(salt: [u8; SALT_SIZE], revision: Option<u64>) -> libkeptino::format::Envelope {

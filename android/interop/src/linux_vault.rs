@@ -9,8 +9,10 @@
 //!   linux-vault write <db> <password> < json   set those entries, then save
 //!   linux-vault create <db> <password> < json  create the vault, then as write
 //!   linux-vault recover <db> <password>        upload to each bucket that lost its copy (ADR 0091)
+//!   linux-vault merge-here|merge-there <db> <password>  open the first different bucket copy with its password on stdin
 
 use keptino::storage::{Database, PasswordEntry, buckets::Status, keys, persistence};
+use persistence::Keep;
 use serde_json::{Map, Value, json};
 use std::io::Read;
 use zeroize::Zeroizing;
@@ -66,7 +68,9 @@ fn set(db: &Database, fields: &Map<String, Value>) {
 fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let [_, command, db_name, password] = args.as_slice() else {
-		eprintln!("Usage: linux-vault read|write|create|rotate|recover <db> <password>");
+		eprintln!(
+			"Usage: linux-vault read|write|create|rotate|recover|merge-here|merge-there <db> <password>"
+		);
 		std::process::exit(2);
 	};
 	let runtime = tokio::runtime::Builder::new_current_thread()
@@ -75,6 +79,11 @@ fn main() {
 		.unwrap();
 	// Unlock never creates (ADR 0018): a new vault is made by `create`,
 	// which then writes its entries as `write` does.
+	let input = || persistence::UnlockInput {
+		password: Zeroizing::new(password.clone()),
+		pin: None,
+	};
+	let crossing = matches!(command.as_str(), "merge-here" | "merge-there");
 	let opened = if command == "create" {
 		runtime
 			.block_on(persistence::create(
@@ -84,13 +93,17 @@ fn main() {
 			))
 			.map_err(persistence::Refusal::from)
 	} else {
-		runtime.block_on(persistence::load(
-			db_name,
-			persistence::UnlockInput {
-				password: Zeroizing::new(password.clone()),
-				pin: None,
-			},
-		))
+		match runtime.block_on(persistence::load(db_name, input())) {
+			Err(persistence::Refusal::Choose { copies, .. }) if crossing => {
+				let local = copies
+					.into_iter()
+					.map(|copy| copy.pick)
+					.find(|pick| matches!(pick, persistence::Pick::Local(_)))
+					.expect("a local copy to merge");
+				runtime.block_on(persistence::open_copy(db_name, input(), local))
+			}
+			opened => opened,
+		}
 	};
 	let mut vault = match opened {
 		Ok(vault) => vault,
@@ -117,6 +130,32 @@ fn main() {
 		}
 	};
 	match command.as_str() {
+		"merge-here" | "merge-there" => {
+			let source = vault
+				.storage_rows()
+				.into_iter()
+				.find_map(|row| {
+					row.merge_copy
+						.map(|digest| persistence::MergeSource::Bucket(row.profile, digest))
+				})
+				.expect("a bucket copy to merge");
+			let mut peer_password = Zeroizing::new(String::new());
+			std::io::stdin().read_to_string(&mut peer_password).unwrap();
+			let keep = if command == "merge-here" {
+				Keep::Here
+			} else {
+				Keep::There
+			};
+			let candidate = vault.prepare_protection_merge(source).unwrap();
+			let opened = candidate
+				.open(
+					peer_password,
+					None,
+					&std::sync::atomic::AtomicBool::new(false),
+				)
+				.unwrap();
+			println!("{}", vault.finish_protection_merge(&opened, keep).unwrap());
+		}
 		"read" => {
 			eprintln!("{}", vault.status());
 			println!("{}", read(&vault.database));

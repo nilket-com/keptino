@@ -1,7 +1,9 @@
 //! The local commit, key-free bucket probe, and second commit of a merge.
 use super::*;
 use crate::storage::buckets::{MergeFailure, SaveBatch};
-use libkeptino::vault::{MergeHold, MergeReport, OpenPeerError, merge, report_between};
+use libkeptino::vault::{
+	MergeHold, MergeReport, OpenPeerError, Protection, merge, merge_across, report_between,
+};
 
 #[derive(Clone)]
 pub struct SaveToken(Arc<Mutex<Session>>);
@@ -356,6 +358,182 @@ impl OpenedVault {
 			&& keys::slots_of(&self.database) == envelope.slots
 	}
 
+	pub fn has_different_displaced(&self, shown: Digest) -> bool {
+		let (dir, name) = self.lock_sync().place();
+		displaced_shown(&dir, &name, shown)
+			.and_then(|bytes| parse_envelope(&bytes, "Displaced"))
+			.is_ok_and(|envelope| !self.same_protection(&envelope))
+	}
+
+	fn same_protection(&self, envelope: &Envelope) -> bool {
+		self.database.salt() == Some(envelope.salt)
+			&& vault_cost(&self.database) == envelope.kdf
+			&& keys::slots_of(&self.database) == envelope.slots
+	}
+
+	fn merge_source(&self, source: &MergeSource) -> Result<Arc<Vec<u8>>, String> {
+		match source {
+			MergeSource::Bucket(profile, digest) => self
+				.lock_sync()
+				.merge_bytes(profile, *digest)
+				.ok_or_else(|| "That copy changed since it was shown. Look again.".into()),
+			MergeSource::Displaced(shown) => {
+				let (dir, name) = self.lock_sync().place();
+				displaced_shown(&dir, &name, *shown).map(Into::into)
+			}
+		}
+	}
+
+	pub fn prepare_protection_merge(&self, source: MergeSource) -> Result<MergeCandidate, String> {
+		if self.write_unverified.load(Ordering::Acquire) {
+			return Err(SaveFailure::Unverified.to_string());
+		}
+		let id = self.database.vault_id().ok_or(
+			"This vault does not show its vault id, so it cannot merge with a copy under another password.",
+		)?;
+		let envelope = parse_envelope(&self.merge_source(&source)?, "Other copy")?;
+		if self.same_protection(&envelope) {
+			return Err("That copy uses this device's protection.".into());
+		}
+		strength::fits(envelope.kdf)?;
+		let base = self
+			.lock_sync()
+			.base
+			.as_ref()
+			.map(|(_, summary)| *summary)
+			.ok_or("The copy on this device is unknown. Reopen before merging.")?;
+		let here = Protection::of(&self.database).map_err(|err| err.to_string())?;
+		Ok(MergeCandidate {
+			source,
+			base,
+			id,
+			here,
+			envelope,
+			token: SaveToken(Arc::clone(&self.sync)),
+		})
+	}
+
+	pub fn finish_protection_merge(
+		&mut self,
+		opened: &OpenMerge,
+		keep: Keep,
+	) -> Result<String, String> {
+		let candidate = &opened.candidate;
+		if !self.owns_save(&candidate.token)
+			|| self.write_unverified.load(Ordering::Acquire)
+			|| self.database.vault_id() != Some(candidate.id)
+			|| self.database.revision() != candidate.base.revision
+			|| self.database.salt() != Some(candidate.base.salt)
+			|| Protection::of(&self.database).as_ref() != Ok(&candidate.here)
+		{
+			return Err("Not merged: the vault changed while merging. Try again.".into());
+		}
+		let names = [candidate.source.label()];
+		let (merged, report) = merge_across(&self.database, &opened.peer, keep)
+			.map_err(|err| hold_line(&names, &err))?;
+		let merged = Wipe::new(merged);
+		let mut line = merge_line(&names, report, &merged);
+		let input = candidate.source.digest();
+		let inputs = [candidate.base.digest, input];
+		let (dir, name) = self.lock_sync().place();
+		let (saved, marker) = {
+			let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
+			self.merge_source(&candidate.source)?;
+			if !same_local(&dir, &name, candidate.base.digest)
+				|| policy::check_revision(candidate.base.revision, floor(&dir, &name)).is_err()
+			{
+				return Err(
+					"Not merged: this device's copy changed. Reopen before merging.".into(),
+				);
+			}
+			let previous = RekeyMarker::read_in(&dir, &name);
+			let base = self
+				.lock_sync()
+				.base
+				.as_ref()
+				.map(|(bytes, _)| Arc::clone(bytes))
+				.expect("checked session base");
+			let envelope = parse_envelope(&base, "Local")?;
+			if !self.same_protection(&envelope) {
+				return Err("Not merged: the vault changed while merging. Try again.".into());
+			}
+			let active = previous.as_ref().filter(|marker| marker.covers(&envelope));
+			let mut marker = RekeyMarker {
+				predecessor: active.and_then(|m| m.predecessor),
+				salt: merged.salt().expect("kept protection has a salt"),
+				revision: 0,
+				earlier_salts: active.map(|m| m.earlier_salts.clone()).unwrap_or_default(),
+				merge_inputs: active.map(|m| m.merge_inputs.clone()).unwrap_or_default(),
+				merge_salts: active.map(|m| m.merge_salts.clone()).unwrap_or_default(),
+			};
+			for digest in inputs {
+				if !marker.merge_inputs.contains(&digest) {
+					marker.merge_inputs.push(digest);
+				}
+			}
+			for salt in [candidate.base.salt, candidate.envelope.salt] {
+				if !marker.merge_salts.contains(&salt) {
+					marker.merge_salts.push(salt);
+				}
+			}
+			let peers = self.lock_sync().merged_buckets(&inputs)?;
+			merged.set_meta_entry(MetaEntry::new("db_name", &name));
+			let saved = match write_database(&merged, &dir, &name, Some(&marker), true) {
+				Ok(saved) => saved,
+				Err(err) => {
+					if same_local(&dir, &name, candidate.base.digest) {
+						if let Some(previous) = previous {
+							if let Err(restore) = previous.write_in(&dir, &name) {
+								self.pause_unverified();
+								return Err(format!(
+									"Not merged: {err} Cannot restore the rekey marker: {restore}"
+								));
+							}
+						} else {
+							RekeyMarker::remove_in(&dir, &name);
+						}
+					} else {
+						self.pause_unverified();
+					}
+					return Err(format!("Not merged: {err}"));
+				}
+			};
+			marker.revision = saved.revision;
+			if let Err(err) = record_peers(&dir, &name, &peers) {
+				line.push(' ');
+				line.push_str(&err);
+			}
+			if let MergeSource::Displaced(shown) = candidate.source
+				&& let Err(err) =
+					displaced_shown(&dir, &name, shown).and_then(|_| remove_displaced(&dir, &name))
+			{
+				line.push(' ');
+				line.push_str(&err);
+			}
+			(saved, marker)
+		};
+		let lineage = Lineage::of(Some(&marker));
+		*self.rekey.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
+		self.adopt_merge(merged, &saved);
+		self.lock_sync()
+			.protection_merged(&lineage, keep == Keep::There);
+		let protection = if keep == Keep::Here {
+			&candidate.here
+		} else {
+			&opened.there
+		};
+		let keys = if protection.slots.is_empty() {
+			""
+		} else {
+			" and security keys"
+		};
+		let kept = match keep {
+			Keep::Here => format!("The vault keeps this device's password{keys}."),
+			Keep::There => format!("The vault now opens with that copy's password{keys}."),
+		};
+		Ok(format!("{line} {kept} Save to upload it."))
+	}
+
 	pub fn merge_displaced(&mut self, shown: Digest) -> Result<String, String> {
 		if self.write_unverified.load(Ordering::Acquire) {
 			return Err(SaveFailure::Unverified.to_string());
@@ -405,6 +583,97 @@ impl OpenedVault {
 	}
 }
 
+#[derive(Clone)]
+pub enum MergeSource {
+	Bucket(String, Digest),
+	Displaced(Digest),
+}
+
+impl MergeSource {
+	fn digest(&self) -> Digest {
+		match self {
+			Self::Bucket(_, digest) | Self::Displaced(digest) => *digest,
+		}
+	}
+	pub fn label(&self) -> String {
+		match self {
+			Self::Bucket(profile, _) => profiles::shown(profile),
+			Self::Displaced(_) => "the displaced copy".into(),
+		}
+	}
+}
+
+pub struct MergeCandidate {
+	pub source: MergeSource,
+	pub here: Protection,
+	base: Summary,
+	id: [u8; 16],
+	envelope: Envelope,
+	token: SaveToken,
+}
+
+pub struct OpenMerge {
+	pub candidate: MergeCandidate,
+	pub there: Protection,
+	peer: Wipe,
+}
+
+impl MergeCandidate {
+	pub fn has_slots(&self) -> bool {
+		!self.envelope.slots.is_empty()
+	}
+
+	pub fn open(
+		self,
+		password: Zeroizing<String>,
+		pin: Option<Zeroizing<String>>,
+		cancel: &AtomicBool,
+	) -> Result<OpenMerge, String> {
+		let key = {
+			let roaming = if self.has_slots() {
+				Some(
+					keys::roaming_from_keys(&self.envelope.slots, pin, cancel)
+						.map_err(|err| err.to_string())?,
+				)
+			} else {
+				None
+			};
+			if cancel.load(Ordering::Acquire) {
+				return Err("Merge canceled.".into());
+			}
+			derive_master_at(
+				&password,
+				&self.envelope.salt,
+				roaming.as_deref(),
+				self.envelope.kdf,
+			)?
+		};
+		drop(password);
+		self.open_key(key)
+	}
+
+	fn open_key(self, key: SecretMemory) -> Result<OpenMerge, String> {
+		let peer = Wipe::new(Database::open(&self.envelope, key).map_err(|(key, err)| {
+			key.zeroize();
+			match err {
+				libkeptino::vault::OpenError::Decryption => {
+					"That password does not open this copy.".into()
+				}
+				_ => err.to_string(),
+			}
+		})?);
+		if peer.vault_id() != Some(self.id) {
+			return Err(format!("Not merged: {}", MergeHold::OtherVault));
+		}
+		let there = Protection::of(&peer).map_err(|err| err.to_string())?;
+		Ok(OpenMerge {
+			candidate: self,
+			there,
+			peer,
+		})
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_save(
 	sync: Arc<Mutex<Session>>,
@@ -419,13 +688,21 @@ async fn send_save(
 	if unverified.load(Ordering::Acquire) {
 		return SaveStage::Done(SaveFailure::Unverified.to_string(), false);
 	}
-	let report = batch.upload(&sync, bytes).await;
+	let report = batch.upload(&sync, Arc::clone(&bytes)).await;
 	if marker.is_some() && report.settled {
-		let mut pending = rekey.lock().unwrap_or_else(|e| e.into_inner());
-		if *pending == marker {
-			*pending = None;
-			let (dir, _) = sync.lock().unwrap_or_else(|err| err.into_inner()).place();
-			RekeyMarker::remove_in(&dir, &name);
+		let (dir, _) = sync.lock().unwrap_or_else(|err| err.into_inner()).place();
+		if let Ok(_writes) = local_writes(&dir) {
+			let mut pending = rekey.lock().unwrap_or_else(|e| e.into_inner());
+			let same_marker = marker.as_ref().is_some_and(|expected| {
+				RekeyMarker::read_in(&dir, &name).is_some_and(|mut disk| {
+					disk.revision = expected.revision;
+					disk == *expected
+				})
+			});
+			if *pending == marker && same_marker && same_local(&dir, &name, sync::digest(&bytes)) {
+				RekeyMarker::remove_in(&dir, &name);
+				*pending = None;
+			}
 		}
 	}
 	let status = report.message(None);

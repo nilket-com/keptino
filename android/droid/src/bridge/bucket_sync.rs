@@ -120,7 +120,15 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 				found: found(&member(env, &observations, i)?)?,
 			});
 		}
-		let decision = sync::decide(local, History { predecessor, floor }, &buckets);
+		let decision = sync::decide(
+			local,
+			History {
+				predecessor,
+				floor,
+				..History::default()
+			},
+			&buckets,
+		);
 		let (states, records) = if opened.is_null() {
 			(decision.states.clone(), decision.records.clone())
 		} else {
@@ -195,7 +203,14 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 			};
 			return Ok(env.new_string(result).map_err(jni_error)?.into_raw());
 		}
-		let decision = match sync::before_upload(verified, &found, predecessor) {
+		let decision = match sync::before_upload(
+			verified,
+			&found,
+			History {
+				predecessor,
+				..History::default()
+			},
+		) {
 			Write::IfAbsent => "ifAbsent",
 			Write::IfMatches(_) => "ifMatches",
 			Write::Hold(State::Missing) => "missing",

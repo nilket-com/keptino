@@ -1,8 +1,11 @@
 use crate::gui::keypad::{Layer, Target};
 use crate::storage::keys::KeysOutcome;
-use crate::storage::persistence::{OpenedVault, Refusal, SaveStage, SaveToken};
+use crate::storage::persistence::{
+	Keep, MergeSource, OpenMerge, OpenedVault, Refusal, SaveStage, SaveToken,
+};
 use iced::widget::text_editor;
 use libkeptino::vault::EntryKind;
+use std::sync::{Arc, atomic::AtomicBool};
 use zeroize::Zeroizing;
 
 /// Which rows the list pane shows besides the find (ADR 0022).
@@ -187,6 +190,14 @@ pub enum Message {
 	/// Locks and offers that bucket's copy at unlock.
 	StorageOpenCopy(String),
 	StorageMergeDisplaced,
+	StorageMergeAcross(MergeSource),
+	MergePassword(Zeroizing<String>),
+	MergePin(Zeroizing<String>),
+	MergeOpen,
+	MergeOpened(Arc<AtomicBool>, Result<Arc<OpenMerge>, String>),
+	MergeKeep(Keep),
+	MergeConfirm,
+	MergeCancel,
 	/// Uploads this device's copy to a bucket that lost its synced copy
 	/// (ADR 0091).
 	StorageRecover(String),
