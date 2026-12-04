@@ -339,13 +339,17 @@ pub struct RekeyMarker {
 	pub earlier_salts: Vec<[u8; SALT_SIZE]>,
 }
 
-fn marker_path(db_name: &str) -> PathBuf {
-	base_path().join(format!("{db_name}.keptino.rekey"))
+fn marker_path(dir: &std::path::Path, db_name: &str) -> PathBuf {
+	dir.join(format!("{db_name}.keptino.rekey"))
 }
 
 impl RekeyMarker {
 	pub fn read(db_name: &str) -> Option<Self> {
-		let text = fs::read_to_string(marker_path(db_name)).ok()?;
+		Self::read_in(&base_path(), db_name)
+	}
+
+	pub(super) fn read_in(dir: &std::path::Path, db_name: &str) -> Option<Self> {
+		let text = fs::read_to_string(marker_path(dir, db_name)).ok()?;
 		let mut lines = text.lines();
 		let predecessor = match lines.next()? {
 			"none" => None,
@@ -384,7 +388,7 @@ impl RekeyMarker {
 			self.revision,
 			earlier.join(" ")
 		);
-		let path = dir.join(format!("{db_name}.keptino.rekey"));
+		let path = marker_path(dir, db_name);
 		let temp = dir.join(format!(".{db_name}.keptino.rekey"));
 		{
 			use std::io::Write;
@@ -407,7 +411,7 @@ impl RekeyMarker {
 	}
 
 	pub(super) fn remove_in(dir: &std::path::Path, db_name: &str) {
-		if fs::remove_file(dir.join(format!("{db_name}.keptino.rekey"))).is_ok() {
+		if fs::remove_file(marker_path(dir, db_name)).is_ok() {
 			info("Rekey finished; the bucket holds the new copy.");
 		}
 	}
@@ -430,13 +434,21 @@ pub fn reconcile_marker(
 	db_name: &str,
 	local: Option<&libkeptino::format::Envelope>,
 ) -> Option<RekeyMarker> {
+	reconcile_marker_in(&base_path(), db_name, local)
+}
+
+pub(super) fn reconcile_marker_in(
+	dir: &std::path::Path,
+	db_name: &str,
+	local: Option<&libkeptino::format::Envelope>,
+) -> Option<RekeyMarker> {
 	let local = local?;
-	let marker = RekeyMarker::read(db_name)?;
+	let marker = RekeyMarker::read_in(dir, db_name)?;
 	match marker.covers(local) {
 		true => Some(marker),
 		_ => {
 			warn("A rekey marker named a vault that is not here; ignoring it.");
-			RekeyMarker::remove(db_name);
+			RekeyMarker::remove_in(dir, db_name);
 			None
 		}
 	}
@@ -730,7 +742,7 @@ mod tests {
 		assert_eq!(RekeyMarker::read(&db_name), Some(marker.clone()));
 		// A marker from before ADR 0088 has three lines and no earlier salts;
 		// a fourth line that does not read makes the marker unreadable.
-		let path = marker_path(&db_name);
+		let path = marker_path(&base_path(), &db_name);
 		let text = fs::read_to_string(&path).unwrap();
 		let three: String = text
 			.lines()

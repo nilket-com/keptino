@@ -582,7 +582,6 @@ pub(super) async fn unlock(
 	first: libkeptino::vault::OpenedCopy<SecretMemory>,
 	gathered: Gathered,
 	connect: buckets::Connect,
-	rekey: Option<RekeyMarker>,
 ) -> Result<OpenedVault, Refusal> {
 	let mut failed_digests = BTreeMap::new();
 	let mut opened = vec![(first.index, Wipe::new(first.database))];
@@ -638,7 +637,8 @@ pub(super) async fn unlock(
 		}
 	}
 	// A single open authenticates those bytes in every bucket holding them.
-	// Such aliases share the input's hold, or its verified line on success.
+	// Such aliases share the input's verified digest on success, or its
+	// hold when it differs from the copy that stays open.
 	for (name, _, fetch) in &gathered.buckets {
 		if let Some(summary) = fetch.summary()
 			&& authenticated.contains(&summary.digest)
@@ -656,7 +656,14 @@ pub(super) async fn unlock(
 		match combine(&here, opened.iter().map(|(_, peer)| &**peer)) {
 			Ok(result) => Some(result),
 			Err(error) => {
-				for (profile, _) in &recorded {
+				let here_digest = sync::digest(&plan.order[here_index].0);
+				let mut held_names = Vec::new();
+				for (profile, digest) in &recorded {
+					if *digest == here_digest {
+						plan.states.insert(profile.clone(), State::Synced);
+						continue;
+					}
+					held_names.push(profiles::shown(profile));
 					failures.insert(
 						profile.clone(),
 						MergeFailure {
@@ -665,10 +672,6 @@ pub(super) async fn unlock(
 						},
 					);
 				}
-				let held_names = recorded
-					.iter()
-					.map(|(profile, _)| profiles::shown(profile))
-					.collect::<Vec<_>>();
 				let note = hold_line(&held_names, &error);
 				return keep_one_at_unlock(
 					name,
@@ -680,7 +683,7 @@ pub(super) async fn unlock(
 					here,
 					gathered,
 					connect,
-					rekey,
+					&copies[here_index].0,
 					failures,
 					Some(note),
 				)
@@ -691,16 +694,27 @@ pub(super) async fn unlock(
 	drop(opened);
 	let Some((staged, report)) = result else {
 		return keep_one_at_unlock(
-			name, dir, local, observed, plan, here_index, here, gathered, connect, rekey, failures,
+			name,
+			dir,
+			local,
+			observed,
+			plan,
+			here_index,
+			here,
+			gathered,
+			connect,
+			&copies[here_index].0,
+			failures,
 			None,
 		)
 		.await;
 	};
+	drop(copies);
 	for (profile, digest) in &recorded {
 		recheck_bucket(&gathered, &dir, name, profile, *digest).await?;
 	}
 	let note = merge_line(&names, report, &staged);
-	let saved = {
+	let (saved, rekey) = {
 		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
 		let path = dir.join(format!("{name}.keptino"));
 		let unchanged = if let Some(observed) = observed {
@@ -719,6 +733,8 @@ pub(super) async fn unlock(
 				.map_err(|err| format!("Cannot keep the damaged copy: {err}"))?;
 		}
 		let saved = write_merged(&staged, &dir, name).map_err(|err| err.to_string())?;
+		let envelope = parse_envelope(&saved.bytes, "Merged")?;
+		let rekey = keys::reconcile_marker_in(&dir, name, Some(&envelope));
 		match record_peers(&dir, name, &recorded) {
 			Ok(()) => {
 				for (profile, _) in recorded {
@@ -737,7 +753,7 @@ pub(super) async fn unlock(
 				}
 			}
 		}
-		saved
+		(saved, rekey)
 	};
 	let mut session = Session::new(dir, name, connect, gathered, &plan.states);
 	session.mark_merge_holds(failures);
@@ -787,7 +803,7 @@ async fn keep_one_at_unlock(
 	here: Wipe,
 	gathered: Gathered,
 	connect: buckets::Connect,
-	rekey: Option<RekeyMarker>,
+	envelope: &Envelope,
 	failures: BTreeMap<String, MergeFailure>,
 	note: Option<String>,
 ) -> Result<OpenedVault, Refusal> {
@@ -813,7 +829,7 @@ async fn keep_one_at_unlock(
 	if let Some(reason) = installed.not_kept {
 		return Err(reason.into());
 	}
-	{
+	let rekey = {
 		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
 		check_revision(revision, floor(&dir, name), name)?;
 		if let Some(revision) = revision {
@@ -825,7 +841,8 @@ async fn keep_one_at_unlock(
 		{
 			warn(&format!("Cannot record what the buckets hold: {error}"));
 		}
-	}
+		keys::reconcile_marker_in(&dir, name, Some(envelope))
+	};
 	here.set_meta_entry(MetaEntry::new("db_name", name));
 	let mut session = Session::new(dir, name, connect, gathered, &plan.states);
 	if !held && index > 0 {

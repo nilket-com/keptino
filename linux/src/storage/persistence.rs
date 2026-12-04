@@ -1277,7 +1277,6 @@ async fn open(
 			opened,
 			gathered,
 			connect,
-			pending_rekey,
 		)
 		.await;
 	}

@@ -441,12 +441,17 @@ fn unlock_fixture(
 			Summary::of(&snapshot.bytes, envelope),
 		))
 	});
+	let pending = RekeyMarker::read_in(&fixture.dir, "main").filter(|marker| {
+		observed
+			.and_then(|snapshot| snapshot.envelope.as_ref())
+			.is_some_and(|envelope| marker.covers(envelope))
+	});
 	let mut selected = plan(
 		"main",
 		local.as_ref(),
 		&gathered,
 		floor(&fixture.dir, "main"),
-		&Lineage::default(),
+		&Lineage::of(pending.as_ref()),
 		None,
 	)
 	.or_else(|err| fork_plan(&err, local.as_ref(), &gathered).ok_or(err))?;
@@ -479,7 +484,6 @@ fn unlock_fixture(
 		first,
 		gathered,
 		connect,
-		None,
 	))
 }
 
@@ -654,6 +658,82 @@ fn a_committed_rekey_marker_does_not_block_a_same_protection_peer() {
 	assert_eq!(fixture.vault.database.names(), ["after rekey", "base"]);
 	assert!(fixture.vault.rekey.lock().unwrap().is_none());
 	assert!(!fixture.dir.join("main.keptino.rekey").exists());
+}
+
+#[test]
+fn merge_unlock_checks_the_rekey_marker_against_the_installed_copy() {
+	for (path, held, installed_revision) in [("merged", false, 3), ("held", true, 2)] {
+		for (case, salt, revision, survives) in [
+			("other-salt", [7; 32], 1, false),
+			("later-revision", SALT, installed_revision + 1, false),
+			("covers", SALT, installed_revision, true),
+		] {
+			let fixture = Fixture::new(&format!("unlock-rekey-{path}-{case}"));
+			let ours = &fixture.vault.database;
+			set(ours, "mail", "local");
+			write_database(ours, &fixture.dir, "main", None, false).unwrap();
+			let local = fixture.local();
+			let peer = fixture.branch(if held { "mail" } else { "other entry" }, "peer");
+			fixture.put("r2", &peer);
+			let marker = RekeyMarker {
+				predecessor: Some(blake3::hash(b"the copy before the rekey")),
+				salt,
+				revision,
+				earlier_salts: vec![[6; 32]],
+			};
+			marker.write_in(&fixture.dir, "main").unwrap();
+			let observed = snapshot(&fixture);
+			let vault = unlock_fixture(&fixture, Some(&observed)).unwrap();
+
+			let installed = Envelope::parse(&fixture.local(), KdfParams::DEBUG).unwrap();
+			assert_eq!(installed.revision, Some(installed_revision));
+			assert_eq!(vault.database.revision(), installed.revision);
+			if held {
+				assert!(vault.status().contains("Not merged with Cloudflare R2"));
+				assert_eq!(fixture.local(), local);
+			} else {
+				assert!(vault.status().contains("Merged with Cloudflare R2"));
+				assert_eq!(vault.database.names(), ["base", "mail", "other entry"]);
+			}
+			let kept = survives.then_some(marker);
+			assert_eq!(RekeyMarker::read_in(&fixture.dir, "main"), kept);
+			assert_eq!(*vault.rekey.lock().unwrap(), kept);
+		}
+	}
+}
+
+#[test]
+fn a_held_unlock_leaves_buckets_with_the_opened_copy_synced() {
+	let fixture = Fixture::new("unlock-hold-local-alias");
+	set(&fixture.vault.database, "mail", "local");
+	write_database(&fixture.vault.database, &fixture.dir, "main", None, false).unwrap();
+	let local = fixture.local();
+	let peer = open(&fixture.branch("mail", "peer"));
+	let remote = peer.encode(false, KdfParams::DEBUG).unwrap();
+	fixture.put("backblaze", &local);
+	fixture.put("r2", &remote);
+	let lines = profiles::verified(&fixture.dir, "main").unwrap();
+	let observed = snapshot(&fixture);
+	let vault = unlock_fixture(&fixture, Some(&observed)).unwrap();
+
+	assert_eq!(fixture.local(), local);
+	assert_eq!(fixture.object("r2"), remote);
+	assert_eq!(profiles::verified(&fixture.dir, "main").unwrap(), lines);
+	let note = vault.status();
+	assert!(note.contains("Not merged with Cloudflare R2"), "{note}");
+	assert!(note.contains("named \"mail\""), "{note}");
+	assert!(!note.contains("Backblaze B2"), "{note}");
+	let rows = vault.storage_rows();
+	let local_row = rows.iter().find(|row| row.profile == "backblaze").unwrap();
+	assert_eq!(local_row.status, Status::Synced(Some(2)));
+	assert!(!local_row.replaceable);
+	let remote_row = rows.iter().find(|row| row.profile == "r2").unwrap();
+	let Status::MergeHeld(Some(copy), reason) = &remote_row.status else {
+		panic!("expected an authenticated hold: {:?}", remote_row.status);
+	};
+	assert_eq!(copy.digest, sync::digest(&remote));
+	assert!(reason.contains("named \"mail\""), "{reason}");
+	assert!(remote_row.replaceable);
 }
 
 #[test]
