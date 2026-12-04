@@ -3,7 +3,10 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod reconcile;
-pub use reconcile::{MergeHold, MergeReport, Sibling, merge, report_between};
+pub use reconcile::{
+	Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot, Sibling, merge,
+	merge_across, report_between,
+};
 
 pub(crate) const ENTRY_ID: u8 = 14;
 pub(crate) const STAMP: u8 = 15;
@@ -212,6 +215,11 @@ pub(super) fn sibling_count(fields: &FieldAtlas) -> usize {
 }
 
 impl<K: KeyStore> Database<K> {
+	/// The vault identity carried by the merge record, when present.
+	pub fn vault_id(&self) -> Option<[u8; 16]> {
+		self.read().vault_id()
+	}
+
 	/// Latest non-derived writer time, in milliseconds since the Unix epoch.
 	pub fn newest_writer_wall_time_ms(&self) -> Option<u64> {
 		let store = self.read();
@@ -250,6 +258,11 @@ fn stamp_entry(fields: &mut FieldAtlas, stamp: Stamp, digest: &[u8; 8]) {
 }
 
 impl<K: KeyStore> Store<K> {
+	fn vault_id(&self) -> Option<[u8; 16]> {
+		let (position, _) = self.merge_record.as_ref()?;
+		self.fields_at(*position).get(VAULT_ID)?.try_into().ok()
+	}
+
 	fn known_records(&self) -> impl Iterator<Item = (&str, u32)> {
 		self.index_by_name.iter().filter_map(|(key, &id)| {
 			let name = key.strip_prefix("password\0")?;

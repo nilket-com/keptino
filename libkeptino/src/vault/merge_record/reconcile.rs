@@ -1,6 +1,7 @@
 //! Merge opened copies using their held writes and writer tables.
 use super::*;
-use std::cmp::Ordering;
+use crate::roaming::{SLOT_PREFIX, UvMode, slots_from_meta};
+use std::{cmp::Ordering, collections::HashMap};
 
 const LOG_MAX_EVENTS: usize = 256;
 const LOG_MAX_BYTES: usize = 8 * 1024;
@@ -8,6 +9,7 @@ const LOG_MAX_BYTES: usize = 8 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeHold {
 	Protection,
+	OtherVault,
 	MissingMergeRecord,
 	UnsavedEntry,
 	DamagedSiblings,
@@ -26,6 +28,7 @@ impl std::fmt::Display for MergeHold {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			Self::Protection => f.write_str("The copies use different vault protection."),
+			Self::OtherVault => f.write_str("These copies do not show that they are one vault."),
 			Self::MissingMergeRecord => f.write_str("Open both vault copies before merging."),
 			Self::UnsavedEntry => f.write_str("Save the vault before merging."),
 			Self::DamagedSiblings => f.write_str("The vault has damaged entry versions."),
@@ -50,6 +53,97 @@ impl std::fmt::Display for MergeHold {
 
 impl std::error::Error for MergeHold {}
 
+/// Which copy supplies the protection for an explicit merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+	Here,
+	There,
+}
+
+/// What a head can show about a key slot before the user chooses protection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectionSlot {
+	/// Slot number, starting at one.
+	pub number: usize,
+	pub credential_id: Vec<u8>,
+	pub uv_mode: UvMode,
+}
+
+/// The cost and key slots of an opened copy, without any key material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Protection {
+	pub cost: KdfParams,
+	pub slots: Vec<ProtectionSlot>,
+}
+
+/// What the user loses by keeping one copy's protection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtectionDrops {
+	pub lower_memory: bool,
+	pub lower_passes: bool,
+	pub removed_slots: Vec<ProtectionSlot>,
+	pub downgraded_slots: Vec<ProtectionSlot>,
+}
+
+impl Protection {
+	pub fn of<K: KeyStore>(database: &Database<K>) -> Result<Self, MergeHold> {
+		Self::read(&database.read())
+	}
+
+	fn read<K: KeyStore>(store: &Store<K>) -> Result<Self, MergeHold> {
+		store.salt().ok_or(MergeHold::Protection)?;
+		let meta = store.meta_pairs();
+		let slots = slots_from_meta(
+			meta.iter()
+				.map(|(name, value)| (name.as_str(), value.as_str())),
+		)
+		.map_err(|_| MergeHold::Protection)?;
+		let meta: HashMap<_, _> = meta.into_iter().collect();
+		let default = store
+			.opened_kdf
+			.or_else(|| {
+				meta.contains_key("kdf_m")
+					.then_some(KdfParams::BUILD_DEFAULT)
+			})
+			.ok_or(MergeHold::Protection)?;
+		let cost = KdfParams::from_meta(&meta, default).ok_or(MergeHold::Protection)?;
+		let slots = slots
+			.into_iter()
+			.enumerate()
+			.map(|(index, slot)| ProtectionSlot {
+				number: index + 1,
+				credential_id: slot.cred_id,
+				uv_mode: slot.uv_mode,
+			})
+			.collect();
+		Ok(Self { cost, slots })
+	}
+
+	/// Losses relative to the other copy, whose slots are named in the result.
+	pub fn drops(&self, other: &Self) -> ProtectionDrops {
+		let mut drops = ProtectionDrops {
+			lower_memory: self.cost.m_cost < other.cost.m_cost,
+			lower_passes: self.cost.t_cost < other.cost.t_cost,
+			..ProtectionDrops::default()
+		};
+		for slot in &other.slots {
+			let mut kept = self
+				.slots
+				.iter()
+				.filter(|kept| kept.credential_id == slot.credential_id)
+				.peekable();
+			if kept.peek().is_none() {
+				drops.removed_slots.push(slot.clone());
+			} else if slot.uv_mode == UvMode::Verified
+				&& !kept.any(|slot| slot.uv_mode == UvMode::Verified)
+			{
+				drops.downgraded_slots.push(slot.clone());
+			}
+		}
+		drops
+	}
+}
+
 /// Changes relative to the first input. Each entry contributes to one count at most.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MergeReport {
@@ -71,9 +165,40 @@ pub fn merge<K: KeyStore>(
 	here: &Database<K>,
 	there: &Database<K>,
 ) -> Result<(Database<K>, MergeReport), MergeHold> {
+	merge_with(here, there, None)
+}
+
+/// Combines two opened copies with the same vault ID and keeps the selected
+/// copy's protection. The report is relative to `here`.
+pub fn merge_across<K: KeyStore>(
+	here: &Database<K>,
+	there: &Database<K>,
+	keep: Keep,
+) -> Result<(Database<K>, MergeReport), MergeHold> {
+	merge_with(here, there, Some(keep))
+}
+
+fn merge_with<K: KeyStore>(
+	here: &Database<K>,
+	there: &Database<K>,
+	keep: Option<Keep>,
+) -> Result<(Database<K>, MergeReport), MergeHold> {
 	with_stores(here, there, |store, other| {
-		let (merged, report) = merge_stores(store, other)?;
-		let key = here
+		let (kept_db, kept_store) = match keep {
+			Some(Keep::There) => (there, other),
+			_ => (here, store),
+		};
+		let explicit = if let Some(side) = keep {
+			let id = store.vault_id().ok_or(MergeHold::OtherVault)?;
+			if other.vault_id() != Some(id) {
+				return Err(MergeHold::OtherVault);
+			}
+			Some((side, Protection::read(kept_store)?.cost))
+		} else {
+			None
+		};
+		let (merged, report) = merge_stores(store, other, explicit)?;
+		let key = kept_db
 			.master_key
 			.read()
 			.unwrap_or_else(|e| e.into_inner())
@@ -346,11 +471,12 @@ struct MergeIndex {
 fn merge_stores<K: KeyStore>(
 	here: &Store<K>,
 	there: &Store<K>,
+	keep: Option<(Keep, KdfParams)>,
 ) -> Result<(Store<K>, MergeReport), MergeHold> {
 	let a = Copy::read(here)?;
 	let b = Copy::read(there)?;
 	let mut result = Store::try_new().map_err(|_| MergeHold::Memory)?;
-	let meta_order = merge_meta(&a, &b, &mut result)?;
+	let meta_order = merge_meta(&a, &b, &mut result, keep)?;
 	let mut index = MergeIndex::default();
 	a.index(0, &mut index)?;
 	b.index(1, &mut index)?;
@@ -481,7 +607,7 @@ fn write_siblings(
 }
 
 fn key_slot(name: &str) -> bool {
-	name.starts_with("fido_slot_")
+	name.starts_with(SLOT_PREFIX)
 }
 
 fn other_meta(name: &str) -> bool {
@@ -492,32 +618,35 @@ fn other_meta(name: &str) -> bool {
 		)
 }
 
-fn merge_meta<K: KeyStore>(
-	a: &Copy<'_, K>,
-	b: &Copy<'_, K>,
-	out: &mut Store<K>,
-) -> Result<Ordering, MergeHold> {
-	fn value<'a>(meta: &'a BTreeMap<String, MetaEntry>, name: &str) -> Option<&'a str> {
-		meta.get(name).map(MetaEntry::get_value)
-	}
+fn shared_cost<K: KeyStore>(a: &Copy<'_, K>, b: &Copy<'_, K>) -> Result<KdfParams, MergeHold> {
 	fn slots(meta: &BTreeMap<String, MetaEntry>) -> impl Iterator<Item = (&str, &str)> {
 		meta.iter()
 			.filter(|(name, _)| key_slot(name))
 			.map(|(name, entry)| (name.as_str(), entry.get_value()))
 	}
-	if value(&a.meta, "salt").is_none()
-		|| value(&a.meta, "salt") != value(&b.meta, "salt")
+	let salt = a.meta.get("salt").map(MetaEntry::get_value);
+	if salt.is_none()
+		|| salt != b.meta.get("salt").map(MetaEntry::get_value)
 		|| slots(&a.meta).ne(slots(&b.meta))
 	{
 		return Err(MergeHold::Protection);
 	}
-	let cost = a
-		.effective_cost()
+	a.effective_cost()
 		.filter(|cost| Some(*cost) == b.effective_cost())
-		.ok_or(MergeHold::Protection)?;
-	let number = |copy: &Copy<'_, K>, name| {
-		value(&copy.meta, name).and_then(|text| text.parse::<u64>().ok())
+		.ok_or(MergeHold::Protection)
+}
+
+fn merge_meta<K: KeyStore>(
+	a: &Copy<'_, K>,
+	b: &Copy<'_, K>,
+	out: &mut Store<K>,
+	keep: Option<(Keep, KdfParams)>,
+) -> Result<Ordering, MergeHold> {
+	let cost = match keep {
+		Some((_, cost)) => cost,
+		None => shared_cost(a, b)?,
 	};
+	let number = |copy: &Copy<'_, K>, name| copy.meta.get(name)?.get_value().parse::<u64>().ok();
 	let revision_a = number(a, "revision");
 	let revision_b = number(b, "revision");
 	let order = revision_a
@@ -556,10 +685,25 @@ fn merge_meta<K: KeyStore>(
 						.cmp(left.iter().map(|bytes| bytes.as_slice()))
 				})
 		});
-	for (name, entry) in &if order.is_lt() { b } else { a }.meta {
-		if other_meta(name) || key_slot(name) || name == "salt" {
-			out.set_meta_entry(entry.clone());
-		}
+	let ordered = if order.is_lt() { b } else { a };
+	let protected = match keep {
+		Some((Keep::Here, _)) => a,
+		Some((Keep::There, _)) => b,
+		None => ordered,
+	};
+	let meta: BTreeMap<_, _> = ordered
+		.meta
+		.iter()
+		.filter(|(name, _)| other_meta(name))
+		.chain(
+			protected
+				.meta
+				.iter()
+				.filter(|(name, _)| key_slot(name) || *name == "salt"),
+		)
+		.collect();
+	for entry in meta.into_values() {
+		out.set_meta_entry(entry.clone());
 	}
 	out.opened_kdf = Some(cost);
 	for (name, value) in cost.meta_pairs() {

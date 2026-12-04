@@ -24,10 +24,22 @@ fn save(db: &Db, writer: Option<[u8; 16]>) -> (Vec<u8>, Option<[u8; 16]>) {
 }
 
 fn open(bytes: &[u8]) -> Db {
+	open_with(bytes, &KEY)
+}
+
+fn open_with(bytes: &[u8], key: &[u8; 32]) -> Db {
 	let e = Envelope::parse(bytes, KdfParams::DEBUG).unwrap();
-	Db::open(&e, HeapKey::from_bytes(&KEY).unwrap())
+	Db::open(&e, HeapKey::from_bytes(key).unwrap())
 		.map_err(|(_, e)| e)
 		.unwrap()
+}
+
+fn key_slot(id: u8, mode: UvMode) -> crate::roaming::KeySlot {
+	crate::roaming::KeySlot::wrap(mode, &[id], [id; 32], &[3; 32], &[id; 32]).unwrap()
+}
+
+fn rekey(db: &Db, key: &[u8; 32], salt: &[u8; 32]) {
+	db.rekey(HeapKey::from_bytes(key).unwrap(), salt);
 }
 
 fn put(db: &Db, name: &str, password: &str) {
@@ -319,6 +331,285 @@ fn protection_uses_effective_cost_and_merge_selects_vault_identity() {
 	explicit.remove_meta_entry("fido_slot_0");
 	explicit.rekey(HeapKey::from_bytes(&KEY).unwrap(), &[19; 32]);
 	holds(&implicit, &explicit, MergeHold::Protection);
+}
+
+#[test]
+fn a_cross_protection_merge_requires_both_vault_ids_even_with_equal_protection() {
+	let (here, there) = (create(), create());
+	assert_eq!(here.vault_id(), Some([1; 16]));
+	for (left, right) in [
+		(Some(1), Some(2)),
+		(Some(1), None),
+		(None, Some(1)),
+		(None, None),
+	] {
+		for (db, value) in [(&here, left), (&there, right)] {
+			record_edit(db, |record| match value {
+				Some(id) => record.set(VAULT_ID, &[id; 16]),
+				None => {
+					record.take(VAULT_ID);
+				}
+			});
+		}
+		let before = [here.serialize(), there.serialize()];
+		assert_eq!(
+			merge_across(&here, &there, Keep::Here).err(),
+			Some(MergeHold::OtherVault)
+		);
+		assert_eq!(
+			merge_across(&here, &there, Keep::There).err(),
+			Some(MergeHold::OtherVault)
+		);
+		assert!([here.serialize(), there.serialize()] == before);
+		assert!(merge(&here, &there).is_ok());
+	}
+}
+
+#[test]
+fn equal_settings_still_keep_the_selected_master_key() {
+	let (here, there) = (create(), create());
+	let (ordinary, report) = merge(&here, &there).unwrap();
+	let (explicit, explicit_report) = merge_across(&here, &there, Keep::There).unwrap();
+	same(&ordinary, &explicit);
+	assert_eq!(report, explicit_report);
+
+	let other_key = [19; 32];
+	rekey(&there, &other_key, &SALT);
+	for (keep, key, wrong) in [
+		(Keep::Here, &KEY, &other_key),
+		(Keep::There, &other_key, &KEY),
+	] {
+		let (merged, _) = merge_across(&here, &there, keep).unwrap();
+		assert!(merged.is_master_key(key));
+		assert!(!merged.is_master_key(wrong));
+	}
+}
+
+#[test]
+fn a_merge_round_trips_the_kept_key_salt_cost_and_slots() {
+	let (here, there) = (create(), create());
+	let other_salt = [19; 32];
+	let other_key = [37; 32];
+	let other_cost = KdfParams {
+		t_cost: 2,
+		..KdfParams::DEBUG
+	};
+	let here_slot = key_slot(1, UvMode::TouchOnly);
+	let there_slot = key_slot(2, UvMode::Verified);
+	let there_spare = key_slot(3, UvMode::TouchOnly);
+	for (db, slot) in [(&here, &here_slot), (&there, &there_slot)] {
+		db.set_meta_entry(MetaEntry::new("fido_slot_1", &slot.encode()));
+	}
+	there.set_meta_entry(MetaEntry::new("fido_slot_2", &there_spare.encode()));
+	rekey(&there, &other_key, &other_salt);
+	there.set_kdf(other_cost);
+	let here = open(&save(&here, None).0);
+	let there = open_with(&save(&there, None).0, &other_key);
+	for (name, _) in other_cost.meta_pairs() {
+		there.remove_meta_entry(&name);
+	}
+	holds(&here, &there, MergeHold::Protection);
+	let before = [here.serialize(), there.serialize()];
+	for (keep, key, wrong, salt, cost, slots) in [
+		(
+			Keep::Here,
+			&KEY,
+			&other_key,
+			SALT,
+			KdfParams::DEBUG,
+			vec![here_slot],
+		),
+		(
+			Keep::There,
+			&other_key,
+			&KEY,
+			other_salt,
+			other_cost,
+			vec![there_slot, there_spare],
+		),
+	] {
+		let (merged, _) = merge_across(&here, &there, keep).unwrap();
+		let bytes = merged.encode(false, KdfParams::CREATE).unwrap();
+		let envelope = Envelope::parse(&bytes, KdfParams::CREATE).unwrap();
+		assert_eq!(envelope.salt, salt);
+		assert_eq!(envelope.kdf, cost);
+		assert_eq!(envelope.slots, slots);
+		assert!(envelope.open(wrong).is_none());
+		let reopened = open_with(&bytes, key);
+		assert_eq!(reopened.vault_id(), Some([1; 16]));
+	}
+	assert!([here.serialize(), there.serialize()] == before);
+}
+
+#[test]
+fn merging_across_protection_preserves_siblings_reports_and_replay() {
+	let (here, there) = (create(), create());
+	install(&here, 1, fields("mail", "left", stamp(1, 1)), []);
+	install(&there, 1, fields("mail", "right", stamp(2, 2)), []);
+	install(&there, 2, fields("other", "right", stamp(3, 2)), []);
+	let there_under_here = open(&save(&there, None).0);
+	let expected = joined(&here, &there_under_here);
+
+	rekey(&there, &[19; 32], &[31; 32]);
+	there.set_kdf(KdfParams::CREATE);
+	let (merged, report) = merge_across(&here, &there, Keep::Here).unwrap();
+	same(&expected, &merged);
+	same(
+		&merged,
+		&merge_across(&there, &here, Keep::There).unwrap().0,
+	);
+	assert_eq!(
+		report,
+		MergeReport {
+			changed_on_two_devices: 1,
+			added: 1,
+			..MergeReport::default()
+		}
+	);
+	for input in [&here, &there] {
+		same(
+			&merged,
+			&merge_across(&merged, input, Keep::Here).unwrap().0,
+		);
+	}
+	let picked = merged.siblings("mail").unwrap()[1].stamp;
+	let (both, _) = merge_across(&here, &there, Keep::Here).unwrap();
+	merged.keep_one("mail", picked).unwrap();
+	assert_eq!(
+		entry(&merged, "mail").get_str(field::PASSWORD),
+		Some("left")
+	);
+	save(&merged, None);
+	assert_eq!(merged.siblings("mail").unwrap().len(), 1);
+	both.keep_both("mail", picked, "other mail").unwrap();
+	assert_eq!(
+		entry(&both, "other mail").get_str(field::PASSWORD),
+		Some("left")
+	);
+	assert_eq!(entry(&both, "mail").get_str(field::PASSWORD), Some("right"));
+}
+
+#[test]
+fn protection_reports_cost_and_key_slot_losses() {
+	let (kept, other) = (create(), create());
+	for (db, slots) in [
+		(
+			&kept,
+			[
+				(2, UvMode::TouchOnly),
+				(1, UvMode::TouchOnly),
+				(4, UvMode::Verified),
+			],
+		),
+		(
+			&other,
+			[
+				(1, UvMode::TouchOnly),
+				(2, UvMode::Verified),
+				(3, UvMode::TouchOnly),
+			],
+		),
+	] {
+		for (index, (id, mode)) in slots.into_iter().enumerate() {
+			db.set_meta_entry(MetaEntry::new(
+				&crate::roaming::KeySlot::entry_name(index),
+				&key_slot(id, mode).encode(),
+			));
+		}
+	}
+	other.set_kdf(KdfParams::CREATE);
+	let left = Protection::of(&kept).unwrap();
+	let right = Protection::of(&other).unwrap();
+	assert_eq!(
+		left.slots[0],
+		ProtectionSlot {
+			number: 1,
+			credential_id: vec![2],
+			uv_mode: UvMode::TouchOnly
+		}
+	);
+	assert_eq!(
+		left.drops(&right),
+		ProtectionDrops {
+			lower_memory: true,
+			lower_passes: true,
+			removed_slots: vec![right.slots[2].clone()],
+			downgraded_slots: vec![right.slots[1].clone()],
+		}
+	);
+	let reverse = right.drops(&left);
+	assert_eq!(
+		reverse,
+		ProtectionDrops {
+			removed_slots: vec![left.slots[2].clone()],
+			..ProtectionDrops::default()
+		}
+	);
+	assert_eq!(left.drops(&left), ProtectionDrops::default());
+	for (cost, lower_memory, lower_passes) in [
+		(
+			KdfParams {
+				m_cost: right.cost.m_cost,
+				..left.cost
+			},
+			false,
+			true,
+		),
+		(
+			KdfParams {
+				t_cost: right.cost.t_cost,
+				..left.cost
+			},
+			true,
+			false,
+		),
+	] {
+		let left = Protection {
+			cost,
+			slots: left.slots.clone(),
+		};
+		let drops = left.drops(&right);
+		assert_eq!(
+			(drops.lower_memory, drops.lower_passes),
+			(lower_memory, lower_passes)
+		);
+	}
+}
+
+#[test]
+fn an_explicit_merge_rejects_malformed_kept_protection() {
+	let slot = key_slot(1, UvMode::TouchOnly).encode();
+	for (name, value) in [
+		("salt", None),
+		("salt", Some("AA==")),
+		("kdf_t", None),
+		("kdf_p", Some("0")),
+		("fido_slot_1", Some("bad slot")),
+		("fido_slot_2", Some(slot.as_str())),
+		("fido_slot_5", Some(slot.as_str())),
+	] {
+		let (here, there) = (create(), create());
+		match value {
+			Some(value) => there.set_meta_entry(MetaEntry::new(name, value)),
+			None => {
+				there.remove_meta_entry(name);
+			}
+		}
+		assert_eq!(Protection::of(&there), Err(MergeHold::Protection));
+		assert_eq!(
+			merge_across(&here, &there, Keep::There).err(),
+			Some(MergeHold::Protection)
+		);
+	}
+	let (here, there) = (create(), create());
+	for (name, _) in KdfParams::DEBUG.meta_pairs() {
+		there.remove_meta_entry(&name);
+	}
+	assert_eq!(Protection::of(&there), Err(MergeHold::Protection));
+	assert_eq!(
+		merge_across(&here, &there, Keep::There).err(),
+		Some(MergeHold::Protection)
+	);
 }
 
 #[test]

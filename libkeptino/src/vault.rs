@@ -6,7 +6,10 @@
 //! [`KeyStore`]: `memfd_secret` pages on Linux, locked pages on Android.
 
 pub(crate) mod merge_record;
-pub use merge_record::{MergeHold, MergeReport, Sibling, Stamp, merge, report_between};
+pub use merge_record::{
+	Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot, Sibling, Stamp,
+	merge, merge_across, report_between,
+};
 
 use crate::{
 	checklist::Checklist,
@@ -1046,6 +1049,14 @@ impl<K: KeyStore> Store<K> {
 			.then(|| MetaEntry::from(FieldAtlas::deserialize(&data).expect("Invalid field record")))
 	}
 
+	fn salt(&self) -> Option<[u8; crypto::SALT_SIZE]> {
+		use base64ct::{Base64, Encoding};
+		Base64::decode_vec(self.get_meta_entry("salt")?.get_value())
+			.ok()?
+			.try_into()
+			.ok()
+	}
+
 	pub fn remove_meta_entry(&mut self, name: &str) -> bool {
 		let Some(id) = self.index_by_name.remove(&meta_key(name)) else {
 			return false;
@@ -1140,11 +1151,7 @@ impl<K: KeyStore> Database<K> {
 
 	/// The salt the master key was derived with, from the meta entry.
 	pub fn salt(&self) -> Option<[u8; crypto::SALT_SIZE]> {
-		use base64ct::{Base64, Encoding};
-		Base64::decode_vec(&self.meta("salt")?)
-			.ok()?
-			.try_into()
-			.ok()
+		self.read().salt()
 	}
 
 	/// Whether `candidate` is the master key this database is open under,
