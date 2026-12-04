@@ -1035,6 +1035,12 @@ impl UnlockedState {
 				let entry = &self.password_entry;
 				let kind = entry.kind();
 				let bitcoin = kind == EntryKind::Bitcoin;
+				if db.is_merge_name(&name) {
+					self.status =
+						"That name is used by the vault’s merge record. Choose another name."
+							.into();
+					return Some(Task::none());
+				}
 				let old = db.get_password_entry_by_name(&name);
 				// The entry on screen is the stored one, opened and set again.
 				let is_opened = self.opened.as_deref() == Some(name.as_str());

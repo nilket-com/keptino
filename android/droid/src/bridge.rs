@@ -1158,6 +1158,46 @@ pub extern "system" fn Java_com_keptino_app_Core_save<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_saveWithWriter<'local>(
+	mut env: JNIEnv<'local>,
+	_this: JObject<'local>,
+	handle: jlong,
+	previous: JByteArray<'local>,
+	commit: JObject<'local>,
+) -> jbyteArray {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let previous = optional_bytes(env, &previous)?;
+		let previous = previous.as_ref().and_then(|s| s.as_slice().try_into().ok());
+		let mut result = std::ptr::null_mut();
+		with(handle, |vault| {
+			vault.save_with_writer(previous, |bytes, writer, revision| {
+				let array = env.byte_array_from_slice(bytes).map_err(jni_error)?;
+				let writer = match writer {
+					Some(writer) => {
+						JObject::from(env.byte_array_from_slice(&writer).map_err(jni_error)?)
+					}
+					None => JObject::null(),
+				};
+				env.call_method(
+					&commit,
+					"persist",
+					"([B[BJ)V",
+					&[
+						JValue::Object(&array),
+						JValue::Object(&writer),
+						JValue::Long(revision as jlong),
+					],
+				)
+				.map_err(jni_error)?;
+				result = array.into_raw();
+				Ok(())
+			})
+		})?;
+		Ok(result)
+	})
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_keptino_app_Core_close<'local>(
 	mut env: JNIEnv<'local>,
 	_this: JObject<'local>,

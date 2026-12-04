@@ -48,6 +48,20 @@ Pick the established term and keep it; a new word reads as a new concept.
 | generation | a previous save kept beside the vault as `.keptino.N` | backup, snapshot |
 | displaced copy | this device's copy, set aside as `.keptino.displaced` when a newer candidate opens in its place at unlock | backup, conflict copy, set-aside copy |
 | damaged copy | a vault file this device could not repair, kept beside the vault when a bucket copy opens in its place | backup, displaced copy |
+| merge | combining edits from two copies of one vault | reconcile, overwrite |
+| stamp | a wall time, counter and writer id that identify a write | timestamp, version |
+| entry id | a 16-byte identity assigned to an entry | name, key |
+| sibling | one of the contents an entry holds after concurrent edits | duplicate, branch |
+| writer id | an 8-byte identity for one unbroken history of writing a vault | device id, account id |
+| writer table | each writer id and the latest stamp seen from it | vector clock, version table |
+| merge record | the hidden entry holding the vault id and writer table | manifest, header |
+| vault id | a 16-byte identity a vault keeps across rekeys | salt, vault name |
+| content digest | eight bytes of BLAKE3 over an entry's content, stored beside its stamp | hash, checksum, fingerprint |
+| writer file | the local file holding this writer id and its last stamp | writer record, device id |
+| change log | a vault's dated events | activity feed, audit log |
+| event | one action in the change log | transaction, log line |
+| entry history | earlier contents of an entry | version history, backups |
+| history epoch | the stamp of the change that turned entry history on | session, generation |
 | pepper | the TPM- or Keystore-held secret mixed into key derivation | key file, second factor |
 | cost | the Argon2 memory, passes and lanes a vault was derived with | parameters, settings |
 | candidate | the local or remote copy considered at unlock | version, side |

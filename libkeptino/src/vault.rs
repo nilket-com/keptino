@@ -5,6 +5,8 @@
 //! for the moment it is used. The head supplies the storage through
 //! [`KeyStore`]: `memfd_secret` pages on Linux, locked pages on Android.
 
+pub(crate) mod merge_record;
+
 use crate::{
 	checklist::Checklist,
 	crypto::{self, KEY_SIZE, NONCE_SIZE},
@@ -409,14 +411,17 @@ impl<K: KeyStore> PasswordEntry<K> {
 	pub fn try_from_fields(mut fields: FieldAtlas) -> Result<Self, K::Error> {
 		let key = try_fresh_key()?;
 		let mut secrets = BTreeMap::new();
-		let sealed: Vec<u8> = if EntryKind::of(&fields) == EntryKind::Unknown {
-			fields
-				.ids()
-				.filter(|id| !UNKNOWN_CLEAR_FIELDS.contains(id))
-				.collect()
-		} else {
-			SECRET_FIELDS.to_vec()
-		};
+		let unknown = EntryKind::of(&fields) == EntryKind::Unknown;
+		let sealed: Vec<u8> = fields
+			.ids()
+			.filter(|id| {
+				if unknown {
+					!UNKNOWN_CLEAR_FIELDS.contains(id)
+				} else {
+					SECRET_FIELDS.contains(id) || (15..=31).contains(id)
+				}
+			})
+			.collect();
 		for id in sealed {
 			if let Some(value) = fields.take(id) {
 				secrets.insert(id, ProtectedBytes::seal(&key, &value, &[id]));
@@ -599,6 +604,9 @@ impl<K: KeyStore> PasswordEntry<K> {
 	/// Any field by id, secret or not, as text; for callers that address
 	/// fields by number, such as the Android bridge.
 	pub fn get_field(&self, id: u8) -> Zeroizing<String> {
+		if (14..=31).contains(&id) {
+			return Zeroizing::new(String::new());
+		}
 		if SECRET_FIELDS.contains(&id) {
 			self.open_secret(id)
 		} else {
@@ -657,6 +665,7 @@ pub struct Store<K: KeyStore> {
 	/// holds without opening its record.
 	kinds: BTreeMap<u32, EntryKind>,
 	list_rows: BTreeMap<u32, ListRow>,
+	merge_record: Option<(u32, String)>,
 }
 
 /// Display metadata retained by heads that render a list.
@@ -715,6 +724,7 @@ impl<K: KeyStore> Store<K> {
 			index_by_tag: BTreeMap::new(),
 			kinds: BTreeMap::new(),
 			list_rows: BTreeMap::new(),
+			merge_record: None,
 		})
 	}
 
@@ -723,8 +733,13 @@ impl<K: KeyStore> Store<K> {
 	/// version wrote. A head that cannot provide a key page for every entry
 	/// reports that instead of stopping the process.
 	pub fn deserialize(data: &[u8]) -> Result<Self, OpenError> {
+		Self::deserialize_with_salt(data, None)
+	}
+
+	fn deserialize_with_salt(data: &[u8], salt: Option<&[u8; 32]>) -> Result<Self, OpenError> {
 		let memory = |err: K::Error| OpenError::Memory(err.to_string());
 		let mut store = Self::try_new().map_err(memory)?;
+		let mut merge_records = Vec::new();
 		for (tag, record) in format::deserialize_records(data).map_err(OpenError::Format)? {
 			let fields = FieldAtlas::deserialize(record).map_err(OpenError::Format)?;
 			match tag {
@@ -738,6 +753,13 @@ impl<K: KeyStore> Store<K> {
 						}
 					}
 					let name = fields.get_str(field::NAME).unwrap_or_default().to_owned();
+					if salt.is_some() && fields.get_str(field::KIND) == Some(merge_record::KIND) {
+						let id = store.next_id;
+						store.next_id += 1;
+						store.entries.set(id, TAG_PASSWORD, record);
+						merge_records.push((id, name));
+						continue;
+					}
 					let tags = fields.get_str(field::TAGS).unwrap_or_default().to_owned();
 					// Sealed as parsed: no per-entry key page is touched until
 					// an entry is actually opened.
@@ -766,6 +788,9 @@ impl<K: KeyStore> Store<K> {
 				}
 				_ => return Err(OpenError::Format(FormatError::Damaged)),
 			}
+		}
+		if let Some(salt) = salt {
+			store.normalize_merge(&merge_records, salt);
 		}
 		Ok(store)
 	}
@@ -800,11 +825,21 @@ impl<K: KeyStore> Store<K> {
 		self.kinds.get(id).copied()
 	}
 
+	/// Whether the hidden merge record reserves this name.
+	pub fn is_merge_name(&self, name: &str) -> bool {
+		self.merge_record
+			.as_ref()
+			.is_some_and(|(_, reserved)| reserved == name)
+	}
+
 	/// What storing an entry of `kind` under `name` would do. Whether a
 	/// same-kind replacement goes ahead is the head's question to its user.
 	/// An entry is never stored over one of another kind, and an unknown
 	/// kind is never stored over or stored.
 	pub fn replaces(&self, name: &str, kind: EntryKind) -> Replace {
+		if self.is_merge_name(name) {
+			return Replace::Unknown;
+		}
 		match self.entry_kind(name) {
 			_ if kind == EntryKind::Unknown => Replace::Unknown,
 			None => Replace::New,
@@ -830,7 +865,13 @@ impl<K: KeyStore> Store<K> {
 		let tags = entry.get_tags().to_owned();
 		let row = K::INDEX_LIST_ROWS
 			.then(|| ListRow::new(entry.get_username(), &tags, &entry.get_password(), kind));
-		self.store_password_record(&name, &tags, kind, &entry.serialize(), row);
+		let mut bytes = entry.serialize();
+		if self.merge_record.is_some() {
+			let mut fields = FieldAtlas::deserialize(&bytes).expect("entry fields are valid");
+			self.reserve_entry_fields(&name, &mut fields);
+			bytes = fields.serialize();
+		}
+		self.store_password_record(&name, &tags, kind, &bytes, row);
 		true
 	}
 
@@ -1001,6 +1042,7 @@ impl<K: KeyStore> Store<K> {
 		self.entries.clear();
 		self.kinds.clear();
 		self.list_rows.clear();
+		self.merge_record = None;
 		for (mut key, _) in mem::take(&mut self.index_by_name) {
 			key.zeroize();
 		}
@@ -1055,6 +1097,7 @@ impl<K: KeyStore> Database<K> {
 		db.set_meta_entry(MetaEntry::new("salt", &Base64::encode_string(salt)));
 		db.set_meta_entry(MetaEntry::new("created_ts", &created));
 		db.set_meta_entry(MetaEntry::new("modified_ts", &created));
+		db.write().fresh_merge_record();
 		Ok(db)
 	}
 
@@ -1103,11 +1146,11 @@ impl<K: KeyStore> Database<K> {
 	/// they are sealed under their own keys.
 	pub fn rekey(&self, master_key: K, salt: &[u8; crypto::SALT_SIZE]) {
 		use base64ct::{Base64, Encoding};
+		let mut store = self.write();
 		let mut slot = self.master_key.write().unwrap_or_else(|e| e.into_inner());
 		slot.zeroize();
 		*slot = master_key;
-		drop(slot);
-		self.set_meta_entry(MetaEntry::new("salt", &Base64::encode_string(salt)));
+		store.set_meta_entry(MetaEntry::new("salt", &Base64::encode_string(salt)));
 	}
 
 	/// Decrypts `envelope` under `key` and parses the database. On failure
@@ -1117,7 +1160,7 @@ impl<K: KeyStore> Database<K> {
 		let Some(database) = key.with_key(|bytes| envelope.open(bytes)) else {
 			return Err((key, OpenError::Decryption));
 		};
-		match Store::deserialize(&database) {
+		match Store::deserialize_with_salt(&database, Some(&envelope.salt)) {
 			Ok(store) => Ok(Self::with_store(key, store)),
 			Err(err) => Err((key, err)),
 		}
@@ -1139,6 +1182,9 @@ impl<K: KeyStore> Database<K> {
 	}
 	pub fn entry_kind(&self, name: &str) -> Option<EntryKind> {
 		self.read().entry_kind(name)
+	}
+	pub fn is_merge_name(&self, name: &str) -> bool {
+		self.read().is_merge_name(name)
 	}
 	pub fn replaces(&self, name: &str, kind: EntryKind) -> Replace {
 		self.read().replaces(name, kind)
@@ -1217,88 +1263,98 @@ impl<K: KeyStore> Database<K> {
 	/// cost the database was opened with when none is recorded. A database
 	/// or file over the budgets of ADR 0006 is refused unchanged.
 	pub fn encode(&self, aad_form: bool, default_kdf: KdfParams) -> Result<Vec<u8>, FormatError> {
-		// Refuse before touching the bookkeeping, and without opening a
-		// record: a refused save leaves the revision and timestamps as they
-		// were.
-		{
-			let store = self.read();
-			if store.entries.serialized_len() > format::MAX_DATABASE_BYTES
-				|| store.entries.len() > format::MAX_RECORDS
-				|| store
-					.entries
-					.record_lens()
-					.any(|len| len > format::MAX_FIELD_BYTES)
-			{
-				return Err(FormatError::TooLarge);
-			}
+		self.save_with(aad_form, default_kdf, None, |_, _, _| {
+			Ok::<(), FormatError>(())
+		})
+	}
+
+	/// Stamp and encrypt a candidate while holding the store. The head
+	/// commits its writer file and vault inside the callback. A failed
+	/// callback restores the old encrypted records and revision.
+	pub fn save_with<E: From<FormatError>>(
+		&self,
+		aad_form: bool,
+		default_kdf: KdfParams,
+		writer: Option<[u8; 16]>,
+		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
+	) -> Result<Vec<u8>, E> {
+		let mut store = self.write();
+		Self::check_save_budget(&store)?;
+		let records = store.entries.entries.clone();
+		let mut names = store.index_by_name.clone();
+		let next_id = store.next_id;
+		let result = (|| {
+			let now = SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.unwrap_or_default();
+			let writer =
+				store.stamp_save(writer, u64::try_from(now.as_millis()).unwrap_or(u64::MAX))?;
+			let (bytes, revision) = self.encode_store(&mut store, aad_form, default_kdf)?;
+			persist(&bytes, writer, revision)?;
+			Ok(bytes)
+		})();
+		if result.is_err() {
+			store.entries.entries = records;
+			mem::swap(&mut store.index_by_name, &mut names);
+			store.next_id = next_id;
 		}
-		// The bookkeeping is restored if the file still comes out over
-		// budget, which the database budget is sized to prevent.
-		let bookkeeping = [
-			"modified_ts",
-			"nonce",
-			"revision",
-			"kdf_m",
-			"kdf_t",
-			"kdf_p",
-			"format",
-		];
-		let previous: Vec<(&str, Option<String>)> = bookkeeping
-			.iter()
-			.map(|name| (*name, self.meta(name)))
-			.collect();
-		// Never go backwards: a reader keeps its local copy unless the remote
-		// one is strictly newer, so a slow clock must not hide a save.
-		let modified = now_seconds().max(self.modified_ts().saturating_add(1));
-		self.set_meta_entry(MetaEntry::new("modified_ts", &modified.to_string()));
-		// Older readers increment this counter after loading; fifteen random
-		// bytes leave room for that in the decimal u128 field.
-		let mut random = [0u8; 16];
+		for (mut name, _) in names {
+			name.zeroize();
+		}
+		result
+	}
+
+	fn check_save_budget(store: &Store<K>) -> Result<(), FormatError> {
+		if store.entries.serialized_len() > format::MAX_DATABASE_BYTES
+			|| store.entries.len() > format::MAX_RECORDS
+			|| store
+				.entries
+				.record_lens()
+				.any(|len| len > format::MAX_FIELD_BYTES)
+		{
+			return Err(FormatError::TooLarge);
+		}
+		Ok(())
+	}
+
+	fn encode_store(
+		&self,
+		store: &mut Store<K>,
+		aad_form: bool,
+		default_kdf: KdfParams,
+	) -> Result<(Vec<u8>, u64), FormatError> {
+		let meta_number = |store: &Store<K>, name| {
+			store
+				.get_meta_entry(name)
+				.and_then(|entry| entry.get_value().parse::<u64>().ok())
+				.unwrap_or_default()
+		};
+		let modified = now_seconds().max(meta_number(store, "modified_ts").saturating_add(1));
+		store.set_meta_entry(MetaEntry::new("modified_ts", &modified.to_string()));
+		// Older readers increment the nonce as a u128 after loading.
+		let mut random = [0; 16];
 		getrandom::fill(&mut random[..15]).expect("Nonce generation failed");
 		let counter = u128::from_le_bytes(random).max(1);
-		self.set_meta_entry(MetaEntry::new("nonce", &counter.to_string()));
+		store.set_meta_entry(MetaEntry::new("nonce", &counter.to_string()));
 		let mut nonce = [0u8; NONCE_SIZE];
 		nonce[..16].copy_from_slice(&counter.to_le_bytes());
-		let revision = self
-			.revision()
-			.unwrap_or(0)
+		let revision = meta_number(store, "revision")
 			.checked_add(1)
-			.expect("Revision counter exhausted");
-		self.set_meta_entry(MetaEntry::new("revision", &revision.to_string()));
-		if self.get_meta_entry("kdf_m").is_none() {
+			.ok_or(FormatError::TooLarge)?;
+		store.set_meta_entry(MetaEntry::new("revision", &revision.to_string()));
+		if store.get_meta_entry("kdf_m").is_none() {
 			for (name, value) in default_kdf.meta_pairs() {
-				self.set_meta_entry(MetaEntry::new(&name, &value));
+				store.set_meta_entry(MetaEntry::new(&name, &value));
 			}
 		}
 		if aad_form {
-			self.set_meta_entry(MetaEntry::new("format", &AAD_FORMAT.to_string()));
+			store.set_meta_entry(MetaEntry::new("format", &AAD_FORMAT.to_string()));
 		} else {
-			self.remove_meta_entry("format");
+			store.remove_meta_entry("format");
 		}
-		let restore = |db: &Self| {
-			for (name, value) in &previous {
-				match value {
-					Some(value) => db.set_meta_entry(MetaEntry::new(name, value)),
-					None => {
-						db.remove_meta_entry(name);
-					}
-				}
-			}
-		};
-		// The bookkeeping entries themselves count; a database at the exact
-		// boundary is caught here and left as it was.
-		{
-			let store = self.read();
-			if store.entries.serialized_len() > format::MAX_DATABASE_BYTES
-				|| store.entries.len() > format::MAX_RECORDS
-			{
-				drop(store);
-				restore(self);
-				return Err(FormatError::TooLarge);
-			}
-		}
-		let compressed = crypto::compress(&self.serialize());
-		let meta = self.meta_pairs();
+		Self::check_save_budget(store)?;
+		let compressed = crypto::compress(&store.serialize());
+		let meta = store.meta_pairs();
 		let aad = if aad_form {
 			envelope_aad(&meta)
 		} else {
@@ -1311,10 +1367,9 @@ impl<K: KeyStore> Database<K> {
 			.with_key(|key| crypto::encrypt(&compressed, key, &nonce, &aad));
 		let file = encode_envelope(&meta, &ciphertext);
 		if file.len() > format::MAX_FILE_BYTES {
-			restore(self);
 			return Err(FormatError::TooLarge);
 		}
-		Ok(file)
+		Ok((file, revision))
 	}
 
 	/// Wipes the master key and every record; the database is empty after.

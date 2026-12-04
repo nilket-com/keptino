@@ -294,7 +294,7 @@ class VaultStorage(private val context: Context) {
     }
     internal fun requireUnusedName(name: String) = synchronized(revisionLock) {
         require(validVaultName(name)) { "Enter a vault name without a slash or NUL." }
-        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.displaced", ".keptino.install", ".keptino.install.data", ".buckets")
+        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.displaced", ".keptino.install", ".keptino.install.data", ".buckets", ".writer")
         // Leave room for AtomicFile's suffix on every file this head writes.
         require((name + ".keptino.rekey.new").toByteArray().size <= 255) { "Vault name is too long." }
         val occupied = endings.any { ending ->
@@ -423,6 +423,38 @@ class VaultStorage(private val context: Context) {
             }
         }
 
+    internal fun save(name: String, handle: Long, previous: ULong, create: Boolean = false,
+                      beforeCommit: (ByteArray) -> Unit = {}): ByteArray = synchronized(revisionLock) {
+        if (create) requireUnusedName(name)
+        check(previous >= revisionFloor(name)) { "Another session saved this vault. Reopen before saving." }
+        val writer = File(context.filesDir, "$name.writer")
+        val last = try {
+            if (Files.isRegularFile(writer.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) && writer.length() == 16L) {
+                writer.inputStream().use { it.readBounded(16, "Writer file").takeIf { bytes -> bytes.size == 16 } }
+            } else null
+        } catch (_: IOException) { null }
+        var revision = previous
+        val bytes = Core.saveWithWriter(handle, last) { encoded, next, saved ->
+            beforeCommit(encoded)
+            if (next != null) {
+                try { VaultRepair(writer).writeDurably(next) }
+                catch (failure: Exception) { throw IOException("Could not record the writer stamp.", failure) }
+            }
+            val primary = VaultRepair(file(name))
+            if (!create) primary.resume()
+            primary.writeDurably(encoded, create)
+            revision = saved.toULong()
+        }
+        try {
+            acceptRevision(name, revision, previous)
+        } catch (failure: Exception) {
+            // The vault committed, but this session should reopen before
+            // publishing or accepting another local save.
+            throw UnverifiedVaultSave(failure)
+        }
+        bytes
+    }
+
     fun write(name: String, bytes: ByteArray) = synchronized(revisionLock) {
         require(bytes.size <= MAX_VAULT_BYTES) { "Vault is too large to save" }
         val target = AtomicFile(file(name))
@@ -463,6 +495,11 @@ class VaultStorage(private val context: Context) {
     // Keep the previous marker until the successor file has committed. After
     // a crash either file can still identify its own predecessor.
     internal fun writeRekey(name: String, before: ByteArray?, successor: ByteArray, predecessor: String) {
+        stageRekey(name, before, successor, predecessor)
+        write(name, successor)
+    }
+
+    internal fun stageRekey(name: String, before: ByteArray?, successor: ByteArray, predecessor: String) {
         val stamp = Core.fileStamp(successor)
         val previous = before?.let { Core.fileStamp(it) }?.let { stamp -> markers(name).lastOrNull { it.covers(stamp) } }
         val rows = listOfNotNull(previous, RekeyMarker.from(stamp, predecessor))
@@ -470,7 +507,6 @@ class VaultStorage(private val context: Context) {
         val target = marker(name)
         writeAtomic(target, data)
         verify(target, data)
-        write(name, successor)
     }
 
     internal fun clearMarker(name: String, committed: ByteArray) = synchronized(revisionLock) {

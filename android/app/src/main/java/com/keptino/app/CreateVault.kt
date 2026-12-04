@@ -3,6 +3,8 @@ package com.keptino.app
 /** The caller owns the returned handle. Only confirmed remote creation commits a local candidate. */
 internal data class CreatedVault(val handle: Long, val file: ByteArray)
 
+private class CreateCollision : Exception()
+
 internal fun createVault(storage: VaultStorage, name: String, password: ByteArray, pepper: ByteArray,
                          remote: S3Remote?, key: AndroidSecurityKey?,
                          strength: Strength = Strength.standard,
@@ -16,26 +18,29 @@ internal fun createVault(storage: VaultStorage, name: String, password: ByteArra
     checkActive()
     var handle = newHandle()
     try {
-        val encoded = Core.save(handle)
-        check(Core.revision(handle) == 1L) { "Unexpected initial vault revision." }
-        storage.requireUnusedName(name)
-        checkActive()
-        key?.beginCommit()
-        if (remote != null && !remote.put(name, encoded, RemoteObject(null))) {
+        var reservedInBucket = false
+        val encoded = try {
+            storage.save(name, handle, 0uL, create = true) { bytes ->
+                check(BucketStamp.of(bytes).revision == 1uL) { "Unexpected initial vault revision." }
+                checkActive()
+                key?.beginCommit()
+                if (remote != null) {
+                    if (!remote.put(name, bytes, RemoteObject(null))) throw CreateCollision()
+                    reservedInBucket = true
+                }
+            }
+        } catch (_: CreateCollision) {
             key?.endCommit()
             Core.close(handle)
             handle = 0
-            val winner = checkNotNull(remote.fetch(name).bytes) { "$service creation conflicted. Reopen to check the bucket." }
+            val winner = checkNotNull(remote?.fetch(name)?.bytes) { "$service creation conflicted. Reopen to check the bucket." }
             checkActive()
             handle = Core.open(name, password, pepper, null, winner, PRODUCTION_MEMORY_KIB, key)
             checkActive()
             storage.acceptNewName(name, Core.revision(handle).toULong())
             return CreatedVault(handle, winner).also { handle = 0 }
-        }
-        try {
-            storage.acceptNewName(name, 1uL) { storage.write(name, encoded) }
         } catch (error: Exception) {
-            if (remote != null) throw IllegalStateException("Vault created in $service. Local save failed. Use Unlock to reopen it.", error)
+            if (reservedInBucket) throw IllegalStateException("Vault created in $service. Local save failed. Use Unlock to reopen it.", error)
             throw error
         }
         return CreatedVault(handle, encoded).also { handle = 0 }

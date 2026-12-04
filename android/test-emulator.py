@@ -191,6 +191,7 @@ with session as serial:
           try:
               call(adb, '-s', serial, 'reverse', f'tcp:{port}', f'tcp:{port}')
               common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
+              instrument('writer-stamps', 'com.keptino.app.VaultWriterTest', common)
               repair_class = 'com.keptino.app.VaultRepairTest#'
               instrument('repair-local', repair_class + 'canonicalReadGuardAndRepeatedDamage', {})
               instrument('repair-backup-and-refusals', repair_class + 'frameworkBackupReadRefusalsAndLostStage', {})

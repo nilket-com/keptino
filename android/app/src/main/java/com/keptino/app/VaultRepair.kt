@@ -77,6 +77,26 @@ internal class VaultRepair(private val primary: File) {
     private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
     private fun archive(number: Int) = File(primary.path + if (number == 1) ".damaged" else ".damaged.$number")
 
+    fun writeDurably(bytes: ByteArray, create: Boolean = false,
+                     sync: () -> Unit = ::syncDir, readBack: (File) -> ByteArray = ::raw) {
+        regular(primary)
+        val tmp = temp(bytes)
+        try {
+            if (create) renameNew(tmp, primary) else Os.rename(tmp.path, primary.path)
+            try {
+                sync()
+            } catch (first: Exception) {
+                try {
+                    check(readBack(primary).contentEquals(bytes)) { "Stored bytes differ." }
+                    sync()
+                } catch (second: Exception) {
+                    second.addSuppressed(first)
+                    throw UnverifiedVaultSave(second)
+                }
+            }
+        } finally { tmp.delete() }
+    }
+
     fun repair(expected: VaultRead, readBack: (File) -> ByteArray = ::raw): String {
         checkGuard(expected)
         var committed = false
@@ -142,3 +162,5 @@ internal class VaultRepair(private val primary: File) {
         Files.delete(journal.toPath()); syncDir()
     }
 }
+
+internal class UnverifiedVaultSave(cause: Throwable) : IOException("The saved vault could not be verified. Unlock again.", cause)

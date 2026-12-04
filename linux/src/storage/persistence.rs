@@ -21,7 +21,7 @@ use crate::{
 };
 use libkeptino::{
 	crypto::{self, KEY_SIZE, PEPPER_SIZE, SALT_SIZE},
-	format::{Envelope, KdfParams, MAX_FILE_BYTES},
+	format::{Envelope, FormatError, KdfParams, MAX_FILE_BYTES},
 	policy,
 	sync::{self, Choice, Digest, History, Origin, State, Summary, Verified},
 	vault::{Candidate, Derived, KeyStore, Source, UnlockError, open_in_order, unlock},
@@ -29,12 +29,15 @@ use libkeptino::{
 use std::{
 	collections::BTreeMap,
 	env, fs,
-	io::Write,
+	io::{self, Read, Write},
 	mem,
 	os::unix::fs::{DirBuilderExt, OpenOptionsExt},
 	path::{Path, PathBuf},
 	process::Command,
-	sync::{Arc, Mutex, MutexGuard},
+	sync::{
+		Arc, Mutex, MutexGuard,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 use zeroize::Zeroizing;
 
@@ -61,6 +64,7 @@ fn last_seen_revision(db_name: &str) -> Option<u64> {
 		.ok()
 }
 
+// Caller holds the vault write lock.
 fn remember_revision(db_name: &str, revision: u64) {
 	if last_seen_revision(db_name).is_none_or(|seen| revision > seen)
 		&& let Err(err) = write_atomic(
@@ -128,6 +132,7 @@ pub struct OpenedVault {
 	/// (ADR 0092).
 	newest: Option<Newest>,
 	repair_note: Option<String>,
+	write_unverified: Arc<AtomicBool>,
 }
 
 /// What opened when copies of the vault diverged (ADR 0092), for the line
@@ -259,7 +264,11 @@ impl OpenedVault {
 	) -> impl Future<Output = Result<(), String>> + use<> {
 		let sync = Arc::clone(&self.sync);
 		let lineage = self.lineage();
+		let unverified = Arc::clone(&self.write_unverified);
 		async move {
+			if unverified.load(Ordering::Acquire) {
+				return Err(SaveFailure::Unverified.to_string());
+			}
 			if on {
 				buckets::switch_on(&sync, &profile, &lineage).await
 			} else {
@@ -277,7 +286,11 @@ impl OpenedVault {
 	) -> impl Future<Output = Result<String, String>> + use<> {
 		let sync = Arc::clone(&self.sync);
 		let lineage = self.lineage();
+		let unverified = Arc::clone(&self.write_unverified);
 		async move {
+			if unverified.load(Ordering::Acquire) {
+				return Err(SaveFailure::Unverified.to_string());
+			}
 			buckets::recover(&sync, &profile, &lineage).await?;
 			let name = profiles::shown(&profile);
 			let status = sync
@@ -299,6 +312,9 @@ impl OpenedVault {
 	/// After the operator's confirmation: the next save writes over the
 	/// copy this bucket holds.
 	pub fn replace_bucket(&self, profile: &str) -> Result<(), String> {
+		if self.write_unverified.load(Ordering::Acquire) {
+			return Err(SaveFailure::Unverified.to_string());
+		}
 		buckets::replace(&self.sync, profile)
 	}
 
@@ -350,38 +366,63 @@ impl OpenedVault {
 	fn save_reporting(&self) -> impl Future<Output = (String, bool)> + use<> {
 		let db = &self.database;
 		let db_name = db.meta("db_name").unwrap_or_default();
-		// Snapshot the encrypted vault before the UI can lock and clear its keys.
-		let encoded = db.encode(WRITE_AAD_FORMAT, KdfParams::BUILD_DEFAULT);
-		let saved = db.revision();
 		let sync = Arc::clone(&self.sync);
 		let rekey = Arc::clone(&self.rekey);
+		let pending = rekey.lock().unwrap_or_else(|e| e.into_inner()).clone();
+		// Keep the authenticated store alive through the local commit. The UI
+		// may clear its keys as soon as this method returns the upload future.
+		let local = (|| {
+			let dir = base_path();
+			let _writes = local_writes(&dir).map_err(SaveFailure::from)?;
+			if self.write_unverified.load(Ordering::Acquire) {
+				return Err(SaveFailure::Unverified);
+			}
+			let previous = db.revision();
+			policy::check_revision(previous, last_seen_revision(&db_name)).map_err(|_| {
+				SaveFailure::Refused(
+					"Another session saved this vault. Reopen before saving.".into(),
+				)
+			})?;
+			let encoded = db.save_with(
+				WRITE_AAD_FORMAT,
+				KdfParams::BUILD_DEFAULT,
+				read_writer(&dir, &db_name),
+				|bytes, writer, revision| {
+					if let Some(marker) = &pending {
+						let marker = RekeyMarker {
+							revision,
+							..marker.clone()
+						};
+						marker
+							.write(&db_name)
+							.map_err(|_| SaveFailure::Refused("Cannot record the rekey.".into()))?;
+					}
+					if let Some(writer) = writer {
+						write_writer(&dir, &db_name, &writer)?;
+					}
+					if let Err(err) = commit_local(&dir, &db_name, bytes) {
+						if matches!(err, SaveFailure::Unverified) {
+							self.write_unverified.store(true, Ordering::Release);
+							self.lock_sync().paused = Some(err.to_string());
+						}
+						return Err(err);
+					}
+					Ok(())
+				},
+			)?;
+			if let Some(revision) = db.revision() {
+				remember_revision(&db_name, revision);
+			}
+			Ok(encoded)
+		})();
+		let unverified = Arc::clone(&self.write_unverified);
 		async move {
-			let bytes = match encoded {
+			let bytes = match local {
 				Ok(bytes) => Arc::new(bytes),
 				Err(err) => return (format!("Not saved: {err}"), false),
 			};
-			// The marker goes down before the file: a crash between the two
-			// leaves a marker naming a successor that is not here, which
-			// reconcile_marker drops; the other order could leave a rekeyed
-			// local with no record of what it may replace.
-			let pending = rekey.lock().unwrap_or_else(|e| e.into_inner()).clone();
-			if let Some(marker) = &pending {
-				let marker = RekeyMarker {
-					revision: saved.unwrap_or(marker.revision),
-					..marker.clone()
-				};
-				if marker.write(&db_name).is_err() {
-					return ("Local save failed: cannot record the rekey.".into(), false);
-				}
-			}
-			if to_file(&bytes, &db_name).is_err() {
-				return (
-					"Local save failed. Check disk space and file permissions.".into(),
-					false,
-				);
-			}
-			if let Some(revision) = saved {
-				remember_revision(&db_name, revision);
+			if unverified.load(Ordering::Acquire) {
+				return (SaveFailure::Unverified.to_string(), false);
 			}
 			let paused = {
 				let mut session = sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -434,6 +475,7 @@ impl OpenedVault {
 			rekey: Arc::default(),
 			newest: None,
 			repair_note: None,
+			write_unverified: Arc::default(),
 		}
 	}
 
@@ -445,6 +487,7 @@ impl OpenedVault {
 			rekey: Arc::default(),
 			newest: None,
 			repair_note: None,
+			write_unverified: Arc::default(),
 		}
 	}
 }
@@ -600,6 +643,7 @@ fn creation_blocker(dir: &Path, db_name: &str) -> Option<String> {
 		format!("{db_name}.keptino"),
 		format!("{db_name}.keptino.rekey"),
 		format!("{db_name}.revision"),
+		format!("{db_name}.writer"),
 		format!("{db_name}.storage"),
 		format!("{db_name}.verified"),
 	]
@@ -691,6 +735,7 @@ pub async fn create(
 	}
 	// Create-only on this machine too: a file that appeared during the
 	// derivation is kept, and this one is not written over it.
+	let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
 	if write_new(&temp_path(db_name), &db_path(db_name), &bytes).is_err() {
 		return fail(
 			&database,
@@ -736,6 +781,7 @@ pub async fn create(
 		rekey: Arc::default(),
 		newest: None,
 		repair_note: None,
+		write_unverified: Arc::default(),
 	})
 }
 
@@ -1360,6 +1406,8 @@ async fn open(
 	}
 	let displaced = installed.displaced;
 	if let Some(revision) = revision {
+		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
+		check_revision(Some(revision), last_seen_revision(db_name), db_name)?;
 		remember_revision(db_name, revision);
 	}
 	// Imported files may have been renamed. Keep subsequent saves at the
@@ -1414,6 +1462,7 @@ async fn open(
 		rekey: Arc::new(Mutex::new(rekey)),
 		newest,
 		repair_note: installed.repair_note,
+		write_unverified: Arc::default(),
 	})
 }
 
@@ -1477,7 +1526,7 @@ fn install_observed(
 		)
 	};
 	let accept = || {
-		let _writes = local_writes();
+		let _writes = local_writes(dir).map_err(|err| err.to_string())?;
 		if plan.guarded && !unchanged() {
 			return Err(changed());
 		}
@@ -1486,7 +1535,7 @@ fn install_observed(
 	let (bytes, at) = &plan.order[index];
 	let Where::Bucket(profile) = at else {
 		if let Some(o) = observed.filter(|o| o.repaired) {
-			let _writes = local_writes();
+			let _writes = local_writes(dir).map_err(|err| err.to_string())?;
 			if !unchanged() {
 				return Err(changed());
 			}
@@ -1498,7 +1547,7 @@ fn install_observed(
 		return Ok(installed);
 	};
 	if observed.is_some() && local.is_none() {
-		let _writes = local_writes();
+		let _writes = local_writes(dir).map_err(|err| err.to_string())?;
 		if !unchanged() {
 			return Err(changed());
 		}
@@ -1581,7 +1630,7 @@ fn install_observed(
 		return Ok(installed);
 	}
 	let written = {
-		let _writes = local_writes();
+		let _writes = local_writes(dir).map_err(|err| err.to_string())?;
 		if plan.guarded && !unchanged() {
 			return Err(changed());
 		}
@@ -1708,7 +1757,7 @@ fn replace_displacing(
 	new: &[u8],
 	guard: Option<[u8; 32]>,
 ) -> Result<(), (String, bool)> {
-	let _writes = local_writes();
+	let _writes = local_writes(dir).map_err(|err| (err.to_string(), false))?;
 	let wrote = set_aside(dir, db_name, aside).map_err(|err| (err, false))?;
 	let path = dir.join(format!("{db_name}.keptino"));
 	let still_aside = || {
@@ -1805,6 +1854,7 @@ fn keep_displaced_in(
 		return Err(blocker);
 	}
 	let bytes = displaced_shown(dir, db_name, shown)?;
+	let _writes = local_writes(dir).map_err(|err| err.to_string())?;
 	profiles::write_switches(dir, fresh, &[]).map_err(|err| {
 		format!(
 			"Every bucket could not be switched off for \"{fresh}\" ({err}). The displaced copy stays."
@@ -1964,18 +2014,87 @@ fn master_key_derivation(
 /// can be undone by copying one back over the vault file.
 pub(super) const GENERATIONS: usize = 3;
 
-/// Held across every write of a vault file in this process, and across an
-/// unlock's check of the local file and its replacement, so no save comes
-/// between them (ADR 0092). Two processes on one vault are not serialized.
-static LOCAL_WRITES: Mutex<()> = Mutex::new(());
-
-fn local_writes() -> MutexGuard<'static, ()> {
-	LOCAL_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+/// Keep the same inode for every writer, including other processes.
+fn local_writes(dir: &Path) -> io::Result<fs::File> {
+	let lock = fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create(true)
+		.mode(0o600)
+		.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+		.open(dir.join(".vault-writes.lock"))?;
+	if !lock.metadata()?.is_file() {
+		return Err(io::Error::other("Invalid vault write lock."));
+	}
+	lock.lock()?;
+	Ok(lock)
 }
 
-fn to_file(dat: &[u8], db_name: &str) -> std::io::Result<()> {
-	let _writes = local_writes();
-	write_atomic_keeping(&temp_path(db_name), &db_path(db_name), dat, GENERATIONS)
+fn read_writer(dir: &Path, name: &str) -> Option<[u8; 16]> {
+	let mut file = repair_file::open(&dir.join(format!("{name}.writer"))).ok()?;
+	if !file.metadata().ok()?.is_file() || file.metadata().ok()?.len() != 16 {
+		return None;
+	}
+	let mut bytes = [0; 16];
+	file.read_exact(&mut bytes).ok()?;
+	Some(bytes)
+}
+
+fn write_writer(dir: &Path, name: &str, bytes: &[u8; 16]) -> io::Result<()> {
+	write_atomic(
+		&dir.join(format!(".{name}.writer")),
+		&dir.join(format!("{name}.writer")),
+		bytes,
+	)
+}
+
+#[derive(Debug)]
+enum SaveFailure {
+	Refused(String),
+	Unverified,
+}
+
+impl From<FormatError> for SaveFailure {
+	fn from(error: FormatError) -> Self {
+		Self::Refused(error.to_string())
+	}
+}
+impl From<io::Error> for SaveFailure {
+	fn from(error: io::Error) -> Self {
+		Self::Refused(error.to_string())
+	}
+}
+impl std::fmt::Display for SaveFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Refused(reason) => f.write_str(reason),
+			Self::Unverified => f.write_str("The saved vault could not be verified. Unlock again."),
+		}
+	}
+}
+
+fn commit_local(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), SaveFailure> {
+	let path = dir.join(format!("{name}.keptino"));
+	let temp = dir.join(format!(".{name}.keptino"));
+	stage_bytes(&temp, bytes)?;
+	if path.exists() {
+		rotate_generations(&path, GENERATIONS)?;
+	}
+	fs::rename(&temp, &path)?;
+	confirm_local_commit(
+		|| fs::File::open(dir)?.sync_all(),
+		|| read_bounded(&path).is_ok_and(|found| found == bytes),
+	)
+}
+
+fn confirm_local_commit(
+	mut sync: impl FnMut() -> io::Result<()>,
+	matches: impl FnOnce() -> bool,
+) -> Result<(), SaveFailure> {
+	if sync().is_err() && (!matches() || sync().is_err()) {
+		return Err(SaveFailure::Unverified);
+	}
+	Ok(())
 }
 
 pub(super) fn write_atomic(tmp_path: &Path, path: &Path, dat: &[u8]) -> std::io::Result<()> {
@@ -2064,6 +2183,155 @@ fn rotate_generations(path: &Path, keep: usize) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn durable_save_retries_sync_only_with_matching_readback() {
+		let mut syncs = 0;
+		assert!(
+			confirm_local_commit(
+				|| {
+					syncs += 1;
+					if syncs == 1 {
+						Err(io::Error::other("directory sync failed"))
+					} else {
+						Ok(())
+					}
+				},
+				|| true
+			)
+			.is_ok()
+		);
+		assert_eq!(syncs, 2);
+		let mut syncs = 0;
+		assert!(matches!(
+			confirm_local_commit(
+				|| {
+					syncs += 1;
+					Err(io::Error::other("directory sync failed"))
+				},
+				|| false
+			),
+			Err(SaveFailure::Unverified)
+		));
+		assert_eq!(syncs, 1);
+		assert!(matches!(
+			confirm_local_commit(|| Err(io::Error::other("sync failed")), || true),
+			Err(SaveFailure::Unverified)
+		));
+	}
+
+	#[test]
+	fn writer_file_absent_short_behind_or_unknown_starts_a_fresh_writer() {
+		let fixture =
+			std::env::temp_dir().join(format!("keptino-writer-restart-{}", std::process::id()));
+		fs::create_dir(&fixture).unwrap();
+		struct Cleanup(PathBuf);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.0);
+			}
+		}
+		let _cleanup = Cleanup(fixture.clone());
+		let _lock = local_writes(&fixture).unwrap();
+		let path = fixture.join("main.writer");
+		let db = Database::new(
+			SecretMemory::from_bytes(&[4; 32]).unwrap(),
+			"main",
+			&[7; 32],
+		);
+		let commit = |index| {
+			let mut entry = db.get_password_entry_by_name("bank").unwrap_or_default();
+			entry.set_name("bank");
+			entry.set_password(&format!("edit {index}"));
+			assert!(db.set_password_entry(entry));
+			db.save_with(
+				false,
+				KdfParams::DEBUG,
+				read_writer(&fixture, "main"),
+				|bytes, writer, _| {
+					write_writer(&fixture, "main", &writer.unwrap())?;
+					commit_local(&fixture, "main", bytes)
+				},
+			)
+			.unwrap();
+			read_writer(&fixture, "main").unwrap()
+		};
+		let mut older = commit(0);
+		let mut prior = commit(1);
+		assert_eq!(older[..8], prior[..8]);
+		for case in 0..5 {
+			match case {
+				0 => fs::write(&path, older).unwrap(),
+				1 => fs::write(&path, [3; 3]).unwrap(),
+				2 => fs::remove_file(&path).unwrap(),
+				3 => {
+					let mut unknown = prior;
+					unknown[0] ^= 0x80;
+					fs::write(&path, unknown).unwrap();
+				}
+				_ => {
+					let mut ahead = prior;
+					let wall = u64::from_le_bytes([
+						ahead[8], ahead[9], ahead[10], ahead[11], ahead[12], ahead[13], 0, 0,
+					]);
+					ahead[8..14].copy_from_slice(&(wall + 1).to_le_bytes()[..6]);
+					fs::write(&path, ahead).unwrap();
+				}
+			}
+			let next = commit(case + 2);
+			assert_ne!(next[..8], prior[..8], "case {case}");
+			older = prior;
+			prior = next;
+		}
+	}
+
+	#[test]
+	fn local_writer_lock_serializes_processes() {
+		const CHILD_DIR: &str = "KEPTINO_0094_LOCK_CHILD";
+		if let Some(dir) = env::var_os(CHILD_DIR) {
+			let dir = PathBuf::from(dir);
+			fs::write(dir.join("child-ready"), []).unwrap();
+			let _held = local_writes(&dir).unwrap();
+			let mut writer = read_writer(&dir, "main").unwrap();
+			writer[..8].fill(2);
+			write_writer(&dir, "main", &writer).unwrap();
+			return;
+		}
+		let dir = std::env::temp_dir().join(format!("keptino-writer-test-{}", std::process::id()));
+		fs::create_dir(&dir).unwrap();
+		struct Cleanup(PathBuf);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.0);
+			}
+		}
+		let _cleanup = Cleanup(dir.clone());
+		let held = local_writes(&dir).unwrap();
+		write_writer(&dir, "main", &[1; 16]).unwrap();
+		let mut child = Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"storage::persistence::tests::local_writer_lock_serializes_processes",
+			])
+			.env(CHILD_DIR, &dir)
+			.spawn()
+			.unwrap();
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while !dir.join("child-ready").exists() && std::time::Instant::now() < deadline {
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		let ready = dir.join("child-ready").exists();
+		let original = read_writer(&dir, "main");
+		drop(held);
+		assert!(child.wait().unwrap().success() && ready);
+		assert_eq!(original, Some([1; 16]));
+		assert_eq!(read_writer(&dir, "main").unwrap()[..8], [2; 8]);
+		assert!(
+			creation_blocker(&dir, "main")
+				.unwrap()
+				.contains("main.writer")
+		);
+	}
 	use crate::storage::test_database;
 
 	#[test]

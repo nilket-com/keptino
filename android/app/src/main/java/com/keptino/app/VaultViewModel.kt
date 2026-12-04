@@ -285,7 +285,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 block(started)
             } catch (e: Exception) {
-                if (started == generation) status = e.message ?: "Operation failed"
+                if (started == generation) {
+                    if (e is UnverifiedVaultSave) lock()
+                    status = e.message ?: "Operation failed"
+                }
             } finally {
                 busy = false
             }
@@ -821,6 +824,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             3 -> { status = "That name belongs to another entry kind. Choose a different name."; return@action }
             4 -> { askReplace(fields[0]); return@action }
             5 -> { status = "The destination changed. Set the entry again."; return@action }
+            6 -> { status = "That name is used by the vault’s merge record. Choose another name."; return@action }
             else -> error("Unexpected Set entry result")
         }
         pendingNames = pendingNames + fields[0]
@@ -898,16 +902,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 password.fill(0)
                 if (change is ProtectionChange.Password) change.newPassword.fill(0)
                 authorized.pepper.fill(0)
-                val bytes = Core.save(prepared)
-                storage.acceptRevision(name, Core.revision(prepared).toULong(), previous) {
+                storage.save(name, prepared, previous) { bytes ->
                     check(started == generation) { "Key change canceled" }
                     key.beginCommit()
                     if (rekey && sync == null) buckets?.prepareRekey(original, bytes)
-                    if (rekey && sync != null) storage.writeRekey(name, storage.read(name), bytes,
+                    if (rekey && sync != null) storage.stageRekey(name, storage.read(name), bytes,
                         if (sync.paused) "?" else sync.predecessor)
-                    else storage.write(name, bytes)
                 }
-                bytes
             }
             if (started != generation) return@task
             handle = prepared
@@ -947,9 +948,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         savingHandle = saving
         val encoded = try {
             withContext(Dispatchers.IO) {
-                Core.save(saving).also { bytes ->
-                    storage.acceptRevision(name, Core.revision(saving).toULong(), previous) { storage.write(name, bytes) }
-                }
+                storage.save(name, saving, previous)
             }
         } finally {
             savingHandle = 0L

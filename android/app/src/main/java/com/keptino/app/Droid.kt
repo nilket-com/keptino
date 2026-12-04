@@ -94,5 +94,12 @@ object Core {
     @JvmStatic external fun commit(h: Long): Int
     @JvmStatic external fun replaceEntry(h: Long, confirmedName: String): Int
     @JvmStatic external fun save(h: Long): ByteArray
+    @JvmStatic external fun saveWithWriter(h: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
     @JvmStatic external fun close(h: Long)
+}
+
+
+@androidx.annotation.Keep
+fun interface VaultCommit {
+    fun persist(bytes: ByteArray, writer: ByteArray?, revision: Long)
 }

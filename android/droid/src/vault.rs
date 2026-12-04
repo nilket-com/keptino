@@ -38,6 +38,7 @@ pub enum Commit {
 	DifferentKind = 3,
 	ConfirmReplacement = 4,
 	StaleReplacement = 5,
+	ReservedName = 6,
 }
 
 pub(crate) enum ChecklistEdit<'a> {
@@ -645,6 +646,9 @@ impl Vault {
 		if name.is_empty() {
 			return Commit::EmptyName;
 		}
+		if self.database.is_merge_name(name) {
+			return Commit::ReservedName;
+		}
 		let kind = self.working.kind();
 		let opened = self
 			.opened_name
@@ -708,6 +712,16 @@ impl Vault {
 			return Err(Error::Invalid("revision exhausted"));
 		}
 		Ok(self.database.encode(false, self.cost)?)
+	}
+	pub(crate) fn save_with_writer(
+		&mut self,
+		writer: Option<[u8; 16]>,
+		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<()>,
+	) -> Result<Vec<u8>> {
+		if self.revision() == u64::MAX {
+			return Err(Error::Invalid("revision exhausted"));
+		}
+		self.database.save_with(false, self.cost, writer, persist)
 	}
 }
 

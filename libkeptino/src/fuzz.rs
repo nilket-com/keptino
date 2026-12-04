@@ -57,6 +57,9 @@ fn records(data: &[u8]) {
 	// Fields are kept by id; a record whose ids are already in order and
 	// distinct serializes back to its own bytes.
 	for (_, atlas) in &entries {
+		for id in atlas.ids() {
+			crate::vault::merge_record::fuzz(atlas.get(id).unwrap());
+		}
 		let bytes = atlas.serialize();
 		let again = FieldAtlas::deserialize(&bytes).expect("reserialized fields");
 		assert_eq!(*again.serialize(), *bytes);

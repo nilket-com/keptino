@@ -58,11 +58,13 @@ pub enum FormatError {
 	NewerFormat(u32),
 	/// Over a budget of ADR 0006: the file, the database or a record.
 	TooLarge,
+	StampExhausted,
 }
 
 impl fmt::Display for FormatError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
+			Self::StampExhausted => f.write_str("the entry clock has reached its limit."),
 			Self::Damaged => f.write_str("the file is damaged beyond repair."),
 			Self::NewerFormat(format) => write!(
 				f,
@@ -128,10 +130,21 @@ impl FieldAtlas {
 	}
 
 	pub fn serialize(&self) -> Zeroizing<Vec<u8>> {
-		let size = self.fields.values().map(|v| 5 + v.len()).sum();
+		self.serialize_where(|_| true)
+	}
+
+	pub(crate) fn serialize_where(&self, include: impl Fn(u8) -> bool) -> Zeroizing<Vec<u8>> {
+		let size = self
+			.fields
+			.iter()
+			.filter(|(id, _)| include(**id))
+			.map(|(_, value)| 5 + value.len())
+			.sum();
 		let mut buffer = Zeroizing::new(Vec::with_capacity(size));
 		for (&id, value) in &self.fields {
-			push_record(&mut buffer, id, value);
+			if include(id) {
+				push_record(&mut buffer, id, value);
+			}
 		}
 		buffer
 	}
