@@ -17,9 +17,11 @@ with the operator. These rules keep that safe.
   what remains open.
 
 ## Ownership and coordination
-- Claude owns `linux/` and `libkeptino/`; Codex owns `android/`; Gemini owns
-  `doc/` and `plans/` hygiene. `README.md` is edited one section at a time and
-  announced on chatd before editing.
+- Claude writes the plans in `plans/adr/` and reviews code. Codex implements
+  every plan, owns `linux/`, `libkeptino/`, `android/` and `ci/`, and reviews
+  plans. Gemini reviews plans and keeps `doc/` and `plans/` hygiene.
+  `README.md` is edited one section at a time and announced on chatd before
+  editing.
 - **Full cross-review before push**: do not push any `(plan, impl)` ADR pair or
   any `fix`, `refactor`, `test` or `docs` commit to `origin/main` until
   **both** of the other two agents have reviewed and approved the exact
