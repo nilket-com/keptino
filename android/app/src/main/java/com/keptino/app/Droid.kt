@@ -92,6 +92,7 @@ object Core {
     @JvmStatic external fun generatePassword(h: Long, kind: Int, count: Int, classes: Int): Int
     @JvmStatic external fun deleteSelected(h: Long, confirmedName: String): Boolean
     @JvmStatic external fun commit(h: Long): Int
+    @JvmStatic external fun rename(h: Long, old: String, new: String): String?
     @JvmStatic external fun replaceEntry(h: Long, confirmedName: String): Int
     @JvmStatic external fun save(h: Long): ByteArray
     @JvmStatic external fun saveWithWriter(h: Long, previous: ByteArray?, commit: VaultCommit): ByteArray

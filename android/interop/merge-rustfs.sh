@@ -58,6 +58,8 @@ phone=$work/android/vault.keptino
 printf '[{"name":"base","password":"base secret"}]' | run_linux "$work/linux" create
 aws "$object" | base64 -d >"$phone"
 cmp "$local" "$phone"
+mkdir -p "$work/rename-linux/.config"
+cp -a "$conf" "$work/rename-linux/.config/keptino"
 : >"$conf/vault.storage"
 printf '[{"name":"linux edit","password":"linux secret"}]' | run_linux "$work/linux" write
 printf '[{"name":"android edit","password":"android secret"}]' | run_android write "$phone"
@@ -124,4 +126,44 @@ for keep in ("here", "there"):
     entries = json.loads((directory / f"cross-{keep}.json").read_text())
     assert sorted(row["name"] for row in entries) == ["android edit", "base", "linux edit"]
 print("Linux opened both Android results after a password change and found both edits.")
+PYTHON
+
+# Save the rename and edit independently, then give each head the other's
+# fork from the bucket.
+rename_conf=$work/rename-linux/.config/keptino
+renamed=$rename_conf/vault.keptino
+cp "$renamed" "$phone"
+: >"$rename_conf/vault.storage"
+printf '%s' '["base", "renamed"]' | run_linux "$work/rename-linux" rename
+printf '%s' '[{"name":"base","password":"edited on Android"}]' | run_android write "$phone"
+
+cp "$renamed" "$work/rename.fork"
+base64 -w 0 "$phone" | aws -X PUT --data-binary @- "$object"
+printf 's3\n' >"$rename_conf/vault.storage"
+run_linux "$work/rename-linux" read >"$work/rename-linux.json"
+aws "$object" | base64 -d | cmp "$phone" -
+base64 -w 0 "$work/rename.fork" | aws -X PUT --data-binary @- "$object"
+aws "$object" | base64 -d >"$work/rename.peer"
+run_android merge "$phone" <"$work/rename.peer"
+run_android read "$phone" >"$work/rename-android.json"
+run_android list "$renamed" >"$work/rename-linux-list.json"
+run_android list "$phone" >"$work/rename-android-list.json"
+python3 - "$work" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+def read(name):
+    return json.loads((directory / f"rename-{name}.json").read_text())
+
+linux, android = read("linux"), read("android")
+assert linux == android and len(linux) == 1
+assert (linux[0]["name"], linux[0]["password"]) in [
+    ("base", "edited on Android"), ("renamed", "base secret")
+]
+rows = read("linux-list")
+assert rows == read("android-list") and len(rows) == 6
+assert rows[0] == linux[0]["name"] and rows[5] == "1"
+print("Both heads merged the Linux rename and Android edit into one entry with two siblings.")
 PYTHON

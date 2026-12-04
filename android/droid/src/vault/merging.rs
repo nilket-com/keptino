@@ -424,12 +424,11 @@ impl Vault {
 		new_name: Option<&str>,
 	) -> Result<()> {
 		let stamp = self.selected_sibling(name, selector)?.stamp;
-		match new_name {
-			Some(new_name) => self.database.keep_both(name, stamp, new_name),
-			None => self.database.keep_one(name, stamp),
-		}
-		.map_err(Error::Merge)?;
-		self.sibling_selection = None;
+		let name = self
+			.database
+			.settle_sibling(name, stamp, new_name)
+			.map_err(Error::Merge)?;
+		self.show(self.database.get_password_entry_by_name(&name));
 		Ok(())
 	}
 }
@@ -613,6 +612,51 @@ mod tests {
 			here.sibling_field("site", local.selector, field::PASSWORD),
 			Err(Error::Merge(MergeHold::SiblingNotFound))
 		));
+	}
+
+	#[test]
+	fn keeping_a_sibling_after_rename_selects_its_exact_name() {
+		let mut base = open("base", None);
+		set(&mut base, "site", "before");
+		set(&mut base, "another", "not the selected entry");
+		base.set_field(field::TAGS, b"site, renamed").unwrap();
+		assert_eq!(base.commit(), Commit::Updated);
+		let (base, writer) = save(&mut base, None);
+		let mut here = open("here", Some(&base));
+		let mut peer = open("peer", Some(&base));
+		here.rename("site", "renamed").unwrap();
+		set(&mut peer, "site", "edited");
+		let (_, writer) = save(&mut here, writer);
+		let (peer, _) = save(&mut peer, None);
+		here.merge_and_save(&[&peer], 0, writer, |_, _, _, _| Ok(()))
+			.unwrap();
+		let current = here
+			.names()
+			.into_iter()
+			.find(|name| name != "another")
+			.unwrap();
+		let versions = here.siblings(&current, writer).unwrap();
+		let (selected, name) = versions
+			.iter()
+			.find_map(|version| {
+				version.fields.iter().find_map(|(id, value)| {
+					(*id == field::NAME && value.as_str() != current)
+						.then_some((version.selector, value.as_str()))
+				})
+			})
+			.unwrap();
+		here.keep_sibling(&current, selected, None).unwrap();
+		assert_eq!(&*here.get_field(field::NAME).unwrap(), name.as_bytes());
+		let password = if name == "renamed" {
+			"before"
+		} else {
+			"edited"
+		};
+		assert_eq!(
+			&*here.get_field(field::PASSWORD).unwrap(),
+			password.as_bytes()
+		);
+		assert_eq!(here.names(), ["another", name]);
 	}
 
 	#[test]

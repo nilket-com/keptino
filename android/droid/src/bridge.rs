@@ -14,7 +14,7 @@ use crate::{
 use jni::{
 	JNIEnv,
 	objects::{JByteArray, JObject, JString, JValue},
-	sys::{JNI_VERSION_1_6, jboolean, jbyteArray, jint, jlong, jobject, jobjectArray},
+	sys::{JNI_VERSION_1_6, jboolean, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
 };
 use libkeptino::crypto::PEPPER_SIZE;
 use libkeptino::format::KdfParams;
@@ -1147,6 +1147,27 @@ pub extern "system" fn Java_com_keptino_app_Core_replaceEntry<'local>(
 	guard(&mut env, 0, |env| {
 		let name = string(env, &confirmed_name)?;
 		with(handle, |vault| Ok(vault.set_entry(Some(&name)) as jint))
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_keptino_app_Core_rename<'local>(
+	mut env: JNIEnv<'local>,
+	_this: JObject<'local>,
+	handle: jlong,
+	old: JString<'local>,
+	new: JString<'local>,
+) -> jstring {
+	guard(&mut env, std::ptr::null_mut(), |env| {
+		let old = string(env, &old)?;
+		let new = string(env, &new)?;
+		match with(handle, |vault| Ok(vault.rename(&old, &new)))? {
+			Ok(()) => Ok(std::ptr::null_mut()),
+			Err(error) => Ok(env
+				.new_string(error.message(&new))
+				.map_err(jni_error)?
+				.into_raw()),
+		}
 	})
 }
 

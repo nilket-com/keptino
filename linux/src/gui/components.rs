@@ -540,6 +540,7 @@ pub struct EditorView<'a> {
 	pub version_selected: Option<usize>,
 	pub version_secrets: &'a std::collections::BTreeMap<u8, Zeroizing<String>>,
 	pub split_name: Option<&'a str>,
+	pub rename_name: Option<&'a str>,
 	pub writer_file: Option<[u8; 16]>,
 	pub status: &'a str,
 }
@@ -607,6 +608,30 @@ pub fn editor_screen(view: EditorView<'_>) -> Element<'_, Message> {
 	let mut body = column![find_row];
 	if !view.versions.is_empty() {
 		body = body.push(version_tabs(&view));
+	}
+	if let Some(name) = view.rename_name {
+		body = body.push(
+			row![
+				styled_text_input("new entry name", name)
+					.id("rename-entry")
+					.on_input(Message::PasswordEntryRenameInput)
+					.on_submit(Message::PasswordEntryRenameConfirm),
+				outline_button(
+					"Confirm",
+					Message::PasswordEntryRenameConfirm,
+					colors::CYAN,
+					colors::TEXT
+				),
+				outline_button(
+					"Cancel",
+					Message::PasswordEntryRenameCancel,
+					colors::COBALT,
+					colors::TEXT
+				),
+			]
+			.spacing(8)
+			.align_y(Center),
+		);
 	}
 	let fields = if let Some(version) = view
 		.version_selected
@@ -980,22 +1005,11 @@ fn list_row<'a>(row_view: &RowView<'a>, cursor: bool, open: bool) -> Element<'a,
 		.into()
 }
 
-/// What a kind is called in a sentence and in the list.
-pub fn kind_word(kind: EntryKind) -> &'static str {
-	match kind {
-		EntryKind::Login => "login",
-		EntryKind::Bitcoin => "Bitcoin",
-		EntryKind::Note => "note",
-		EntryKind::Checklist => "checklist",
-		EntryKind::Unknown => "later version",
-	}
-}
-
 /// The second column of a list row: the username, or the kind of an entry
 /// that has none and is not a login.
 pub fn row_subtitle(username: &str, kind: EntryKind) -> &str {
 	if username.is_empty() && kind != EntryKind::Login {
-		kind_word(kind)
+		kind.label()
 	} else {
 		username
 	}
@@ -1841,8 +1855,16 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	} else {
 		view.unsaved.clone().unwrap_or_default()
 	};
+	let rename = outline_button_maybe(
+		"Rename",
+		(view.is_stored && view.entry.kind() != EntryKind::Unknown)
+			.then_some(Message::PasswordEntryRename),
+		colors::COBALT,
+		colors::TEXT,
+	);
 	if view.version_selected.is_some() {
 		return row![
+			rename,
 			space::horizontal(),
 			text(marker).size(13).color(colors::AMBER),
 			outline_button("Save", Message::Save, colors::COBALT, colors::TEXT),
@@ -1865,6 +1887,7 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			colors::COBALT,
 			colors::TEXT
 		),
+		rename,
 	]
 	.spacing(10)
 	.align_y(Center);

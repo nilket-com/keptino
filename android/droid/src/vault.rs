@@ -8,7 +8,7 @@ use crate::{
 use libkeptino::bitcoin::derive::{self, DescriptorMatch, PublicView, ViewError};
 use libkeptino::checklist::Checklist;
 use libkeptino::roaming::{self, KeySlot, MAX_SLOTS, UvMode};
-use libkeptino::vault::{EntryKind, KeyStore, MetaEntry, Replace};
+use libkeptino::vault::{EntryKind, KeyStore, MetaEntry, RenameError, Replace};
 use libkeptino::{
 	bitcoin,
 	crypto::PEPPER_SIZE,
@@ -439,6 +439,19 @@ impl Vault {
 		self.sibling_selection = None;
 		self.working = blank;
 		Ok(true)
+	}
+
+	/// Moves a stored entry and follows it if it is open in the editor.
+	pub fn rename(&mut self, old: &str, new: &str) -> std::result::Result<(), RenameError> {
+		self.database.rename(old, new)?;
+		if self
+			.opened_name
+			.as_ref()
+			.is_some_and(|name| name.as_str() == old)
+		{
+			self.show(self.database.get_password_entry_by_name(new));
+		}
+		Ok(())
 	}
 
 	pub fn get_field(&self, id: u8) -> Result<Zeroizing<Vec<u8>>> {
@@ -897,6 +910,32 @@ mod tests {
 			.unwrap();
 		vault.set_field(field::TAGS, tags.as_bytes()).unwrap();
 		vault.commit()
+	}
+
+	#[test]
+	fn rename_outcomes_keep_the_open_editor_and_secrets() {
+		let mut vault = Vault::open("rename", b"master", &[0; 32], None, None, 4096).unwrap();
+		assert_eq!(add(&mut vault, "mail", "secret", "work"), Commit::Created);
+		assert_eq!(add(&mut vault, "other", "keep", ""), Commit::Created);
+		assert!(vault.query("mail"));
+		let revision = vault.revision();
+		for (old, new, error) in [
+			("missing", "new", RenameError::Missing),
+			("mail", "", RenameError::Empty),
+			("mail", "mail", RenameError::SameName),
+			("mail", "Keptino merge record", RenameError::Reserved),
+			("mail", "other", RenameError::Occupied(EntryKind::Login)),
+		] {
+			assert_eq!(vault.rename(old, new), Err(error));
+			assert_eq!(&*vault.get_field(field::NAME).unwrap(), b"mail");
+		}
+		vault.rename("mail", "office").unwrap();
+		assert_eq!(vault.revision(), revision);
+		assert_eq!(&*vault.get_field(field::NAME).unwrap(), b"office");
+		assert_eq!(&*vault.get_field(field::PASSWORD).unwrap(), b"secret");
+		assert_eq!(vault.names(), ["office", "other"]);
+		assert!(vault.query("work"));
+		assert_eq!(&*vault.get_field(field::NAME).unwrap(), b"office");
 	}
 
 	fn text(vault: &Vault, id: u8) -> String {

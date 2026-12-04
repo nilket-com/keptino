@@ -508,6 +508,7 @@ struct UnlockedState {
 	version_selected: Option<usize>,
 	version_secrets: BTreeMap<u8, Zeroizing<String>>,
 	split_name: Option<String>,
+	rename_name: Option<String>,
 	/// Delete was pressed once; the next press removes the entry.
 	confirm_delete: bool,
 	/// The health report on screen in place of the editor, if any.
@@ -580,6 +581,7 @@ impl UnlockedState {
 			version_selected: None,
 			version_secrets: BTreeMap::new(),
 			split_name: None,
+			rename_name: None,
 			confirm_delete: false,
 			health: None,
 			keys: None,
@@ -820,6 +822,7 @@ impl UnlockedState {
 					self.version_selected = tab.filter(|&tab| tab < self.versions.len());
 					self.version_secrets.clear();
 					self.split_name = None;
+					self.rename_name = None;
 					self.close_generator();
 				}
 			}
@@ -950,6 +953,7 @@ impl UnlockedState {
 		self.is_descriptor_visible = false;
 		self.word_prefix.zeroize();
 		self.note = text_editor::Content::new();
+		self.rename_name = None;
 		self.opened = entry.as_ref().map(|entry| entry.get_name().to_owned());
 		self.password_entry = entry.unwrap_or_default();
 		self.inspect = None;
@@ -1198,6 +1202,7 @@ impl UnlockedState {
 			version_selected: self.version_selected,
 			version_secrets: &self.version_secrets,
 			split_name: self.split_name.as_deref(),
+			rename_name: self.rename_name.as_deref(),
 			writer_file: self.version_writer,
 			generator: self.generator_open.then_some(components::GeneratorView {
 				choice: &self.generator,
@@ -1361,6 +1366,7 @@ impl UnlockedState {
 			Message::Escape => {
 				self.close_list();
 				self.close_generator();
+				self.rename_name = None;
 				self.inspect = None;
 			}
 			Message::NavigatePrevious | Message::NavigateNext => {
@@ -1405,6 +1411,7 @@ impl UnlockedState {
 			}
 			Message::PasswordEntrySet => {
 				let name = self.password_entry.get_name().to_owned();
+				let copied_from = self.opened.clone().filter(|old| old != &name);
 				if name.is_empty() {
 					self.status = "Name cannot be empty.".into();
 					return Some(Task::none());
@@ -1435,7 +1442,7 @@ impl UnlockedState {
 					(Replace::CrossKind, Some(stored)) => {
 						self.status = format!(
 							"'{name}' is already a {} entry. Choose another name.",
-							components::kind_word(stored),
+							stored.label(),
 						);
 						return Some(Task::none());
 					}
@@ -1499,8 +1506,9 @@ impl UnlockedState {
 					self.password_entry = stored;
 				}
 				self.opened = Some(name.clone());
+				self.rename_name = None;
 				self.set_count += 1;
-				self.set_names.insert(name, self.set_count);
+				self.set_names.insert(name.clone(), self.set_count);
 				self.draft = false;
 				self.unsaved = true;
 				// A set can add or drop the tag or name the find matches.
@@ -1508,12 +1516,62 @@ impl UnlockedState {
 				if !is_opened || is_new {
 					self.load_versions(false);
 				}
-				self.status = if is_new {
+				self.status = if let Some(old) = copied_from {
+					format!(
+						"Stored a copy as '{name}'; '{old}' is unchanged. Use Rename to rename an entry."
+					)
+				} else if is_new {
 					"New entry set. Save to keep it.".into()
 				} else {
 					"Entry set. Save to keep it.".into()
 				};
 			}
+			Message::PasswordEntryRename | Message::PasswordEntryRenameConfirm => {
+				let Some(old) = self.opened.clone() else {
+					self.status = "Set the entry before renaming.".into();
+					return Some(Task::none());
+				};
+				if self.draft {
+					self.status = "Set or revert your changes before renaming.".into();
+				} else if matches!(message, Message::PasswordEntryRename) {
+					if self.password_entry.kind() == EntryKind::Unknown {
+						self.status = "Update Keptino to rename this entry.".into();
+					} else {
+						self.close_list();
+						self.close_generator();
+						self.version_selected = None;
+						self.version_secrets.clear();
+						self.split_name = None;
+						self.rename_name = Some(String::new());
+						return Some(operation::focus("rename-entry"));
+					}
+				} else if let Some(new) = self.rename_name.as_deref() {
+					match db.rename(&old, new) {
+						Ok(()) => {
+							let new = new.to_owned();
+							self.unsaved = true;
+							self.set_count += 1;
+							self.set_names.remove(&old);
+							self.set_names.insert(new.clone(), self.set_count);
+							if self.query.trim() == old {
+								self.query.clone_from(&new);
+							}
+							self.refresh_list();
+							self.open(&new);
+							self.list_cursor =
+								self.visible_names().iter().position(|name| name == &new);
+							self.status = format!("Renamed '{old}' to '{new}'. Save to keep it.");
+						}
+						Err(error) => self.status = error.message(new),
+					}
+				}
+			}
+			Message::PasswordEntryRenameInput(name) => {
+				if let Some(input) = &mut self.rename_name {
+					input.clone_from(name);
+				}
+			}
+			Message::PasswordEntryRenameCancel => self.rename_name = None,
 			Message::PasswordEntryDelete => {
 				// Delete removes the stored entry that was opened, never the
 				// one the Name field happens to name: typing another entry's
@@ -3265,7 +3323,7 @@ mod tests {
 	}
 
 	#[test]
-	fn editor_copy_then_delete_clears_a_bucket_name_clash() {
+	fn editor_rename_clears_a_bucket_name_clash() {
 		let fixture = persistence::MergeFixture::new("editor-name-clash");
 		let mut app =
 			AppState::Unlocked(Box::new(UnlockedState::new(fixture.open_with_name_clash())));
@@ -3273,33 +3331,20 @@ mod tests {
 			unreachable!()
 		};
 		state.open("mail");
+		let hold = fixture.save(&mut state.vault).unwrap_err();
+		assert!(hold.contains("Rename one, then save."));
+		let _ = update(&mut app, Message::PasswordEntryRename);
 		let _ = update(
 			&mut app,
-			Message::PasswordEntryNameInput("local mail".into()),
+			Message::PasswordEntryRenameInput("local mail".into()),
 		);
-		let _ = update(&mut app, Message::PasswordEntrySet);
-		let AppState::Unlocked(state) = &mut app else {
-			unreachable!()
-		};
-		assert_eq!(state.vault.database.names(), ["base", "local mail", "mail"]);
-		assert!(
-			!state
-				.rows
-				.iter()
-				.find(|row| row.name == "local mail")
-				.unwrap()
-				.has_siblings
-		);
-		let hold = fixture.save(&mut state.vault).unwrap_err();
-		assert!(hold.contains("Copy one to another name, delete the old one, then save."));
-		state.open("mail");
-
-		let _ = update(&mut app, Message::PasswordEntryDelete);
-		let _ = update(&mut app, Message::PasswordEntryDelete);
+		let _ = update(&mut app, Message::PasswordEntryRenameConfirm);
 		let AppState::Unlocked(state) = &mut app else {
 			unreachable!()
 		};
 		assert_eq!(state.vault.database.names(), ["base", "local mail"]);
+		assert_eq!(state.opened.as_deref(), Some("local mail"));
+		assert!(state.unsaved);
 		fixture.save(&mut state.vault).unwrap();
 		assert_eq!(
 			*state
@@ -3495,6 +3540,98 @@ mod tests {
 		assert!(state.health.is_none());
 		assert!(state.status.is_empty());
 		let _ = view(&app);
+	}
+
+	#[test]
+	fn editor_rename_for_each_kind_follows_the_entry_and_masks_secrets() {
+		for kind in [
+			EntryKind::Login,
+			EntryKind::Note,
+			EntryKind::Checklist,
+			EntryKind::Bitcoin,
+		] {
+			let mut app = unlocked();
+			let mut entry = PasswordEntry::new();
+			entry.set_name("original");
+			entry.set_kind(kind);
+			entry.set_tags("team");
+			assert!(state(&app).vault.database.set_password_entry(entry));
+			let _ = update(&mut app, Message::OpenEntry("original".into()));
+			if let AppState::Unlocked(state) = &mut app {
+				state.is_password_visible = true;
+				state.is_pin_visible = true;
+				state.is_note_visible = true;
+				state.is_descriptor_visible = true;
+			}
+			let _ = update(&mut app, Message::PasswordEntryRename);
+			assert_eq!(state(&app).rename_name.as_deref(), Some(""));
+			let _ = view(&app);
+			let _ = update(
+				&mut app,
+				Message::PasswordEntryRenameInput("updated".into()),
+			);
+			let _ = update(&mut app, Message::PasswordEntryRenameConfirm);
+			let after = state(&app);
+			assert_eq!(after.opened.as_deref(), Some("updated"));
+			assert_eq!(after.password_entry.kind(), kind);
+			assert_eq!(after.password_entry.get_tags(), "team");
+			assert!(
+				after
+					.vault
+					.database
+					.get_password_entry_by_name("original")
+					.is_none()
+			);
+			assert!(after.rows.iter().any(|row| row.name == "updated"));
+			assert!(!after.rows.iter().any(|row| row.name == "original"));
+			assert!(after.unsaved && !after.draft);
+			assert!(after.set_names.contains_key("updated"));
+			assert!(
+				!after.is_password_visible
+					&& !after.is_pin_visible
+					&& !after.is_note_visible
+					&& !after.is_descriptor_visible
+			);
+		}
+	}
+
+	#[test]
+	fn editor_refuses_rename_with_a_draft_and_set_still_copies() {
+		let mut app = unlocked();
+		let _ = update(&mut app, Message::PasswordEntryNameInput("copy".into()));
+		let _ = update(&mut app, Message::PasswordEntryRename);
+		assert_eq!(
+			state(&app).status,
+			"Set or revert your changes before renaming."
+		);
+		assert!(state(&app).rename_name.is_none());
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		assert_eq!(
+			state(&app).status,
+			"Stored a copy as 'copy'; 'example' is unchanged. Use Rename to rename an entry."
+		);
+		assert_eq!(state(&app).vault.database.names(), ["copy", "example"]);
+		let _ = update(&mut app, Message::PasswordEntryRename);
+		let _ = update(&mut app, Message::PasswordEntryRenameConfirm);
+		assert_eq!(state(&app).status, "Enter a new name.");
+		for (name, line) in [
+			("copy", "Choose a different name."),
+			(
+				"example",
+				"'example' is already a login entry. Choose another name.",
+			),
+			(
+				"Keptino merge record",
+				"That name is used by the vault’s merge record. Choose another name.",
+			),
+		] {
+			let _ = update(&mut app, Message::PasswordEntryRenameInput(name.into()));
+			let _ = update(&mut app, Message::PasswordEntryRenameConfirm);
+			assert_eq!(state(&app).status, line);
+			assert_eq!(state(&app).vault.database.names(), ["copy", "example"]);
+		}
+		let _ = update(&mut app, Message::PasswordEntryRenameCancel);
+		assert!(state(&app).rename_name.is_none());
 	}
 
 	#[test]

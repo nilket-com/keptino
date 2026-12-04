@@ -46,7 +46,7 @@ fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let [_, command, file, password, pepper, mem_kib] = args.as_slice() else {
 		eprintln!(
-			"Usage: android-vault read|write|merge|metadata <file> <password> <pepper-hex> <mem-kib>"
+			"Usage: android-vault read|list|write|merge|metadata <file> <password> <pepper-hex> <mem-kib>"
 		);
 		std::process::exit(2);
 	};
@@ -86,6 +86,7 @@ fn main() {
 			}
 			println!("{}", Value::Array(entries));
 		}
+		"list" => println!("{}", json!(vault.list_rows())),
 		"merge" => {
 			let mut peer = Vec::new();
 			std::io::stdin().read_to_end(&mut peer).unwrap();

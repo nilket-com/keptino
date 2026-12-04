@@ -133,6 +133,136 @@ fn same(a: &Db, b: &Db) {
 }
 
 #[test]
+fn rename_keeps_record_fields_tag_order_and_siblings_until_save() {
+	let db = create();
+	let mut current = fields("bank", "device", stamp(20, 1));
+	current.set(field::TAGS, b"money");
+	current.set(field::CREATED_TS, b"12");
+	for id in 18..=31 {
+		current.set(id, &[id]);
+	}
+	let current_digest = digest(&current);
+	stamp_entry(&mut current, stamp(20, 1), &current_digest);
+	install(&db, 1, current, [fields("bank", "other", stamp(10, 2))]);
+	put(&db, "unrelated", "keep");
+	let (_, previous) = save(&db, None);
+	let other = entry(&db, "unrelated").serialize();
+	let mut expected = entry(&db, "bank");
+	expected.set(field::NAME, "Bänk".as_bytes());
+	db.rename("bank", "Bänk").unwrap();
+	assert_eq!(entry(&db, "Bänk").serialize(), expected.serialize());
+	assert!(db.get_password_entry_by_name("bank").is_none());
+	assert_eq!(db.query("money").unwrap().get_name(), "Bänk");
+	let (saved, _) = save(&db, previous);
+	let reopened = open(&saved);
+	let actual = entry(&reopened, "Bänk");
+	assert_eq!(read_id(&actual), Some([1; 16]));
+	assert!(read_stamp(&actual) > read_stamp(&expected));
+	assert_eq!(actual.get(DIGEST), Some(digest(&actual).as_slice()));
+	assert_eq!(entry(&reopened, "unrelated").serialize(), other);
+	assert_eq!(
+		reopened.siblings("Bänk").unwrap()[1].entry.get_name(),
+		"bank"
+	);
+}
+
+#[test]
+fn rejected_renames_leave_even_unknown_records_untouched() {
+	let db = create();
+	put(&db, "source", "stay");
+	put(&db, "occupied", "keep");
+	let mut future = FieldAtlas::default();
+	future.set(field::NAME, b"later");
+	future.set(field::KIND, b"future");
+	store_fields(&db, &future);
+	let reserved = db.read().merge_record.as_ref().unwrap().1.clone();
+	let before = db.serialize();
+	for (old, new, error) in [
+		("missing", "new", RenameError::Missing),
+		(reserved.as_str(), "new", RenameError::Reserved),
+		("source", reserved.as_str(), RenameError::Reserved),
+		("later", "new", RenameError::LaterKind),
+		("source", "", RenameError::Empty),
+		("source", "source", RenameError::SameName),
+		(
+			"source",
+			"occupied",
+			RenameError::Occupied(EntryKind::Login),
+		),
+		("source", "later", RenameError::Occupied(EntryKind::Unknown)),
+	] {
+		assert_eq!(db.rename(old, new), Err(error));
+		assert_eq!(db.serialize(), before);
+	}
+	assert_eq!(
+		db.rename("source", &"x".repeat(format::MAX_FIELD_BYTES)),
+		Err(RenameError::TooLarge)
+	);
+	assert_eq!(db.serialize(), before);
+}
+
+#[test]
+fn rename_and_edit_make_two_settleable_siblings_under_one_id() {
+	let original = create();
+	put(&original, "bank", "before");
+	let (base, _) = save(&original, None);
+	let (left, right) = (open(&base), open(&base));
+	left.rename("bank", "joint").unwrap();
+	put(&right, "bank", "edited");
+	let left = open(&save(&left, None).0);
+	let right = open(&save(&right, None).0);
+	let left_stamp = read_stamp(&entry(&left, "joint")).unwrap();
+	let right_stamp = read_stamp(&entry(&right, "bank")).unwrap();
+	let name = if left_stamp > right_stamp {
+		"joint"
+	} else {
+		"bank"
+	};
+	let merged = joined(&left, &right);
+	assert_eq!(merged.names(), [name]);
+	let id = read_id(&entry(&original, "bank"));
+	assert_eq!(read_id(&entry(&merged, name)), id);
+	assert_eq!(merged.siblings(name).unwrap().len(), 2);
+	same(&merged, &joined(&right, &left));
+	same(&merged, &joined(&merged, &left));
+	same(&merged, &joined(&merged, &right));
+	merged.keep_one(name, right_stamp).unwrap();
+	assert_eq!(merged.names(), ["bank"]);
+	assert_eq!(read_id(&entry(&merged, "bank")), id);
+	assert_eq!(
+		entry(&merged, "bank").get_str(field::PASSWORD),
+		Some("edited")
+	);
+	let split = joined(&left, &right);
+	split.keep_both(name, left_stamp, "separate").unwrap();
+	assert_eq!(split.names(), ["bank", "separate"]);
+	assert_eq!(read_id(&entry(&split, "bank")), id);
+	assert_ne!(read_id(&entry(&split, "separate")), id);
+}
+
+#[test]
+fn rename_survives_an_unseen_delete_and_resolves_a_name_clash() {
+	let original = create();
+	put(&original, "bank", "before");
+	let (base, _) = save(&original, None);
+	let (renamed, deleted, added) = (open(&base), open(&base), open(&base));
+	renamed.rename("bank", "joint").unwrap();
+	assert!(deleted.delete_password_entry("bank"));
+	put(&added, "joint", "new entry");
+	let renamed = open(&save(&renamed, None).0);
+	let deleted = open(&save(&deleted, None).0);
+	let added = open(&save(&added, None).0);
+	assert_eq!(joined(&renamed, &deleted).names(), ["joint"]);
+	holds(&renamed, &added, name_in_use("joint"));
+	for (move_this, other) in [(&renamed, &added), (&added, &renamed)] {
+		let moved = open(&save(move_this, None).0);
+		moved.rename("joint", "separate").unwrap();
+		let moved = open(&save(&moved, None).0);
+		assert_eq!(joined(&moved, other).names(), ["joint", "separate"]);
+	}
+}
+
+#[test]
 fn unseen_edit_survives_a_delete_in_both_groupings_with_its_own_fields() {
 	let (a, b, c) = (create(), create(), create());
 	let (x, y) = (stamp(2, 2), stamp(1, 1));

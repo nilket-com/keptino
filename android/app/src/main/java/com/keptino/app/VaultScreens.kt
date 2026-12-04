@@ -154,7 +154,10 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
     var generator by remember { mutableStateOf(false) }
     var replace by remember { mutableIntStateOf(0) }
     var replaceName by remember(vm.fields[0], vm.entryKind) { mutableStateOf<String?>(null) }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { replaceName = null }
+    var rename by remember { mutableStateOf(false) }
+    var renameName by remember(rename) { mutableStateOf("") }
+    var renameError by remember(rename) { mutableStateOf<String?>(null) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { replaceName = null; rename = false }
     fun setEntry(confirmedName: String? = null) {
         replaceName = null
         vm.commit(confirmedName) { replaceName = it }
@@ -163,12 +166,13 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
     DisposableEffect(replacement) { onDispose { replacement.clear() } }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    BackHandler(enabled = !generator) { vm.leaveEntry() }
+    BackHandler(enabled = !generator && !rename) { vm.leaveEntry() }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.background(N.bar)) {
             ActionIcon(R.drawable.action_back, "Back to vault", click = vm::leaveEntry)
             Text(vm.fields[0].ifBlank { "New entry" }, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (vm.canRenameEntry) TextButton(enabled = !vm.busy, onClick = { vm.requestRename { rename = true } }) { Text("Rename") }
             if (vm.deletableName != null) ActionIcon(R.drawable.action_delete, "Delete entry", tint = N.rose, click = delete)
         }
         if (vm.entryKind == EntryKind.Checklist && (vm.siblings.isNotEmpty() || vm.siblingProblem != null)) {
@@ -234,6 +238,19 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             confirmButton = { TextButton(onClick = { setEntry(name) }) { Text("Replace") } },
             dismissButton = { TextButton(onClick = { replaceName = null }) { Text("Cancel") } })
     }
+    if (rename) AlertDialog(onDismissRequest = { rename = false }, title = { Text("Rename entry") },
+        text = {
+            Column {
+                Input("New entry name", renameName, { renameName = it; renameError = null })
+                renameError?.let { Readout(it, color = N.amber) }
+            }
+        },
+        confirmButton = { TextButton(onClick = {
+            vm.renameEntry(renameName) { refusal ->
+                if (refusal == null) rename = false else renameError = refusal
+            }
+        }) { Text("Confirm") } },
+        dismissButton = { TextButton(onClick = { rename = false }) { Text("Cancel") } })
     if (replace != 0) {
         KeypadDialog(if (replace == 3) "Replace password" else "Replace PIN", replacement, replace == 4,
             close = { replace = 0 }, accept = {

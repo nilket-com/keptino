@@ -754,7 +754,7 @@ fn record_peers(dir: &Path, name: &str, verified: &[(String, Digest)]) -> Result
 
 pub(super) fn hold_line(names: &[String], error: &MergeHold) -> String {
 	let step = match error {
-		MergeHold::NameInUse(_) => "Copy one to another name, delete the old one, then save.",
+		MergeHold::NameInUse(_) => "Rename one, then save.",
 		MergeHold::LaterKind => "Update Keptino on this device.",
 		_ => "This copy needs a look.",
 	};

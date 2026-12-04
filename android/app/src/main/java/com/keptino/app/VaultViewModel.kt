@@ -500,6 +500,7 @@ class VaultViewModel internal constructor(
 
     private var currentEntryName by mutableStateOf("")
     val deletableName: String? get() = currentEntryName.takeIf { unlocked && !busy && !editing && it.isNotEmpty() }
+    internal val canRenameEntry get() = currentEntryName.isNotEmpty() && entryKind != EntryKind.Unknown
     @Volatile private var generation = 0L
     // A save owns this handle until the local atomic write returns, even if the UI locks.
     private var savingHandle = 0L
@@ -963,13 +964,9 @@ class VaultViewModel internal constructor(
         val original = currentEntryName
         if (newName == null) Core.keepOne(handle, original, selector)
         else Core.keepBoth(handle, original, selector, newName)
-        maskSibling()
-        pendingNames = pendingNames + listOfNotNull(original, newName)
+        val selected = read(1)
+        pendingNames = pendingNames - original + listOfNotNull(selected, newName)
         dirty = true
-        if (!Core.query(handle, original)) {
-            Core.clear(handle)
-            inEntry = false
-        }
         refresh()
         status = "Entry version set. Save to keep it."
     }
@@ -1073,6 +1070,27 @@ class VaultViewModel internal constructor(
         refresh()
         status = "Entry '$confirmedName' deleted. Save to persist changes."
     }
+    internal fun requestRename(open: () -> Unit) = action {
+        check(!editing) { "Set or revert your changes before renaming." }
+        if (canRenameEntry) open()
+    }
+
+    internal fun renameEntry(name: String, result: (String?) -> Unit) = action {
+        check(!editing) { "Set or revert your changes before renaming." }
+        val old = currentEntryName
+        val refusal = Core.rename(handle, old, name)
+        if (refusal != null) {
+            result(refusal)
+            return@action
+        }
+        pendingNames = pendingNames - old + name
+        dirty = true
+        entryRowsVersion++
+        if (query.trim() == old) query = name
+        refresh()
+        status = "Renamed '$old' to '$name'. Save to keep it."
+        result(null)
+    }
     fun chooseRecoveryLength(open: (Boolean) -> Unit) = action {
         if (isBitcoin && inEntry) open(Core.holdsBackup(handle))
     }
@@ -1160,6 +1178,8 @@ class VaultViewModel internal constructor(
         return if (allowed) read(id) else ""
     }
     fun commit(confirmedName: String?, askReplace: (String) -> Unit) = action {
+        val old = currentEntryName
+        val name = fields[0]
         val outcome = if (confirmedName == null) Core.commit(handle) else Core.replaceEntry(handle, confirmedName)
         when (outcome) {
             0 -> { status = "Enter an entry name"; return@action }
@@ -1174,7 +1194,8 @@ class VaultViewModel internal constructor(
         editing = false
         dirty = true
         leaveEntry()
-        status = "Entry set. Save to keep it."
+        status = if (old.isNotEmpty() && old != name) "Stored a copy as '$name'; '$old' is unchanged. Use Rename to rename an entry."
+                 else "Entry set. Save to keep it."
 
     }
     fun showKeys() = action {

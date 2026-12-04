@@ -787,11 +787,7 @@ fn a_name_clash_at_unlock_leaves_the_local_file_and_bucket_lines_then_save_can_r
 			row.status
 		);
 	}
-	assert!(
-		vault
-			.status()
-			.contains("Copy one to another name, delete the old one, then save.")
-	);
+	assert!(vault.status().contains("Rename one, then save."));
 
 	let mut copy = vault.database.get_password_entry_by_name("mail").unwrap();
 	copy.set_name("local mail");

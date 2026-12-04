@@ -349,6 +349,50 @@ impl EntryKind {
 	pub fn has_password(self) -> bool {
 		self == Self::Login
 	}
+
+	/// The kind's label in an entry list or status line.
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Login => "login",
+			Self::Bitcoin => "Bitcoin",
+			Self::Note => "note",
+			Self::Checklist => "checklist",
+			Self::Unknown => "later version",
+		}
+	}
+}
+
+/// Why a rename left the entry where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameError {
+	Missing,
+	Reserved,
+	LaterKind,
+	Empty,
+	SameName,
+	Occupied(EntryKind),
+	TooLarge,
+}
+
+impl RenameError {
+	pub fn message(self, name: &str) -> String {
+		match self {
+			Self::Missing => "The entry to rename is no longer available.".into(),
+			Self::Reserved => {
+				"That name is used by the vault’s merge record. Choose another name.".into()
+			}
+			Self::LaterKind => "Update Keptino to rename this entry.".into(),
+			Self::Empty => "Enter a new name.".into(),
+			Self::SameName => "Choose a different name.".into(),
+			Self::Occupied(kind) => format!(
+				"'{name}' is already a {} entry. Choose another name.",
+				kind.label()
+			),
+			Self::TooLarge => {
+				"That name would exceed the vault format limits. Choose a shorter name.".into()
+			}
+		}
+	}
 }
 
 /// What storing an entry under a name would do to the vault (ADR 0074).
@@ -950,6 +994,44 @@ impl<K: KeyStore> Store<K> {
 		self.password(*self.index_by_name.get(&password_key(name))?)
 	}
 
+	fn rename(&mut self, old: &str, new: &str) -> Result<(), RenameError> {
+		if self.is_merge_name(old) || self.is_merge_name(new) {
+			return Err(RenameError::Reserved);
+		}
+		let old_key = password_key(old);
+		let id = *self
+			.index_by_name
+			.get(&old_key)
+			.ok_or(RenameError::Missing)?;
+		if self.kinds[&id] == EntryKind::Unknown {
+			return Err(RenameError::LaterKind);
+		}
+		if new.is_empty() {
+			return Err(RenameError::Empty);
+		}
+		if new == old {
+			return Err(RenameError::SameName);
+		}
+		if let Some(kind) = self.entry_kind(new) {
+			return Err(RenameError::Occupied(kind));
+		}
+		let (_, bytes) = self.entries.get(id).expect("indexed entry");
+		let mut fields = FieldAtlas::deserialize(&bytes).expect("opened entry");
+		let previous = fields.get(field::NAME).map_or(0, |name| 5 + name.len());
+		let size = bytes.len() - previous + 5 + new.len();
+		if size > format::MAX_FIELD_BYTES
+			|| self.entries.serialized_len() - bytes.len() + size > format::MAX_DATABASE_BYTES
+		{
+			return Err(RenameError::TooLarge);
+		}
+		fields.set(field::NAME, new.as_bytes());
+		// The index position stays the same, preserving tag order and list data.
+		self.entries.set(id, TAG_PASSWORD, &fields.serialize());
+		self.index_by_name.remove(&old_key);
+		self.index_by_name.insert(password_key(new), id);
+		Ok(())
+	}
+
 	/// Removes an entry and every index reference to it.
 	pub fn delete_password_entry(&mut self, name: &str) -> bool {
 		let Some(id) = self.index_by_name.remove(&password_key(name)) else {
@@ -1264,6 +1346,10 @@ impl<K: KeyStore> Database<K> {
 	}
 	pub fn get_password_entry_by_name(&self, name: &str) -> Option<PasswordEntry<K>> {
 		self.read().get_password_entry_by_name(name)
+	}
+	/// Renames an entry in place. The next save stamps the changed content.
+	pub fn rename(&self, old: &str, new: &str) -> Result<(), RenameError> {
+		self.write().rename(old, new)
 	}
 	pub fn delete_password_entry(&self, name: &str) -> bool {
 		self.write().delete_password_entry(name)

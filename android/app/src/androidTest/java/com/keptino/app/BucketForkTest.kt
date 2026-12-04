@@ -186,7 +186,7 @@ class BucketForkTest {
     }
 
     @Test fun holdKeepsThePhoneEvenWhenTheBucketRanksFirst() = fork(false, nameClash = true) { local, profile, winner, vm ->
-        waitFor("Copy one to another name")
+        waitFor("Rename one, then save.")
         compose.onNodeWithText("same name").assertExists()
         compose.onNodeWithText("another entry").assertDoesNotExist()
         assertArrayEquals(local, storage.read(name))
@@ -208,12 +208,13 @@ class BucketForkTest {
         assertArrayEquals(local, S3Remote(alias).fetch(name).bytes)
         icon("Back")
         click("same name")
-        input("Name", "phone copy")
-        click("Set entry")
+        click("Rename")
+        input("New entry name", "phone copy")
+        click("Confirm")
         waitFor("phone copy")
-        click("same name")
-        icon("Delete entry")
-        click("Delete")
+        assertArrayEquals(local, storage.read(name))
+        icon("Back to vault")
+        compose.onNodeWithText("same name").assertDoesNotExist()
         click("Save")
         finishSave()
         waitFor("Merged with")

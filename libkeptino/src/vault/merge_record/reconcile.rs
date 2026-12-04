@@ -864,15 +864,21 @@ impl<K: KeyStore> Database<K> {
 
 	/// Makes the selected version the entry's only content. The next save stamps it.
 	pub fn keep_one(&self, name: &str, stamp: Stamp) -> Result<(), MergeHold> {
-		self.settle(name, stamp, None)
+		self.settle_sibling(name, stamp, None).map(|_| ())
 	}
 
 	/// Moves a version to a new entry, leaving the other versions on the original.
 	pub fn keep_both(&self, name: &str, stamp: Stamp, new_name: &str) -> Result<(), MergeHold> {
-		self.settle(name, stamp, Some(new_name))
+		self.settle_sibling(name, stamp, Some(new_name)).map(|_| ())
 	}
 
-	fn settle(&self, name: &str, stamp: Stamp, new_name: Option<&str>) -> Result<(), MergeHold> {
+	/// Settles a sibling and returns the original entry's resulting name.
+	pub fn settle_sibling(
+		&self,
+		name: &str,
+		stamp: Stamp,
+		new_name: Option<&str>,
+	) -> Result<Zeroizing<String>, MergeHold> {
 		let mut store = self.write();
 		let (id, mut versions) = settlement_versions(&store, name)?;
 		let chosen = versions
@@ -942,14 +948,16 @@ impl<K: KeyStore> Database<K> {
 		{
 			return Err(MergeHold::TooLarge);
 		}
-		if primary.get_str(field::NAME) != Some(name) {
+		let final_name =
+			Zeroizing::new(primary.get_str(field::NAME).unwrap_or_default().to_owned());
+		if final_name.as_str() != name {
 			store.delete_password_entry(name);
 		}
 		store.store_parsed_password(&primary, &bytes);
 		if let Some((fields, bytes)) = new {
 			store.store_parsed_password(&fields, &bytes);
 		}
-		Ok(())
+		Ok(final_name)
 	}
 }
 

@@ -45,7 +45,7 @@ internal class CommittedMerge(rows: Array<String>, val bytes: ByteArray?, val pr
     val hold = rows[1].ifEmpty { null }
     val outcomes = rows.drop(8)
     private val step = when (rows[2]) {
-        "name" -> "Copy one to another name, delete the old one, then save."
+        "name" -> "Rename one, then save."
         "kind" -> "Update Keptino on this device."
         else -> "This copy needs a look."
     }

@@ -7,6 +7,7 @@
 //!   linux-vault rotate <db> <password>       unslotted fixture, replacement on stdin (no trailing newline)
 //!   linux-vault read <db> <password>           entries as a JSON array
 //!   linux-vault write <db> <password> < json   set those entries, then save
+//!   linux-vault rename <db> <password> < json  two entry names, then save
 //!   linux-vault create <db> <password> < json  create the vault, then as write
 //!   linux-vault recover <db> <password>        upload to each bucket that lost its copy (ADR 0091)
 //!   linux-vault merge-here|merge-there <db> <password>  open the first different bucket copy with its password on stdin
@@ -69,7 +70,7 @@ fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let [_, command, db_name, password] = args.as_slice() else {
 		eprintln!(
-			"Usage: linux-vault read|write|create|rotate|recover|merge-here|merge-there <db> <password>"
+			"Usage: linux-vault read|write|rename|create|rotate|recover|merge-here|merge-there <db> <password>"
 		);
 		std::process::exit(2);
 	};
@@ -182,7 +183,7 @@ fn main() {
 				std::process::exit(3);
 			}
 		}
-		"write" | "create" | "rotate" => {
+		"write" | "create" | "rotate" | "rename" => {
 			let mut input = Zeroizing::new(String::new());
 			std::io::stdin().read_to_string(&mut input).unwrap();
 			if command == "rotate" {
@@ -205,6 +206,12 @@ fn main() {
 					&salt,
 				);
 				vault.note_rekey();
+			} else if command == "rename" {
+				let [old, new]: [&str; 2] = serde_json::from_str(&input).unwrap();
+				vault
+					.database
+					.rename(old, new)
+					.unwrap_or_else(|e| panic!("{}", e.message(new)));
 			} else {
 				let entries: Vec<Map<String, Value>> = serde_json::from_str(&input).unwrap();
 				for fields in &entries {
