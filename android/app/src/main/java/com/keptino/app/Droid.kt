@@ -34,6 +34,7 @@ data class BitcoinInspection(
 fun interface CandidateReader { fun read(index: Int): ByteArray? }
 
 object Core {
+    @JvmStatic external fun readVault(fd: Int): VaultRead
     init { System.loadLibrary("droid") }
     @JvmStatic external fun signStorage(put: Boolean, provider: String, location: String, endpoint: String, bucket: String, name: String,
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>

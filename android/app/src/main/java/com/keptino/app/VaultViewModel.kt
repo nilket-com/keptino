@@ -372,6 +372,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         val name = dbName
         var selected: ByteArray? = null
         var emptyBucket = false
+        var repairNote: String? = null
+        val damageHelp = "The vault file is damaged beyond its repair data. Switch on a bucket that holds this vault, or open it on another device."
         if (choice == null || choiceVault != name) clearBucketChoices()
         if (adopt) check(adoptName == name && !offline) { "Reopen both copies before adopting." }
         activeKey = key
@@ -393,7 +395,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 var message = ""
                 var archiveFailure: Pair<BucketStamp, BucketStamp>? = null
                 val result = withContext(Dispatchers.IO + NonCancellable) {
-                    val local = storage.read(name)
+                    val observed = storage.observed(name)
+                    val local = observed?.candidate
                     val decision = group.inspect(local, storage.revisionFloor(name), offline) { started == generation }
                     val offered = decision.offered
                     if (decision.fork && choice == null) return@withContext Pair(offered, null)
@@ -403,7 +406,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     } else decision.choices
                     check(candidates.isNotEmpty()) {
                         val problems = group.rows.filter { it.enabled && it.status in setOf(BucketStatus.Pending, BucketStatus.Conflict) }
-                        if (problems.isEmpty()) "No database found. Check the name, import a vault, or choose Create vault."
+                        if (observed?.damaged == true) damageHelp
+                        else if (problems.isEmpty()) "No database found. Check the name, import a vault, or choose Create vault."
                         else problems.joinToString("\n") { "${it.profile.displayName} · ${it.message}" }
                     }
                     var selectedIndex = -1
@@ -414,7 +418,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         val candidate = candidates[index]
                         readError = null
                         selected = try {
-                            group.candidate(candidate, if (candidate.profile == null) storage.read(name) else null)
+                            group.candidate(candidate, if (candidate.profile == null) local else null)
                         } catch (e: Exception) { readError = e; null }
                         selected
                     }
@@ -431,12 +435,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         storage.acceptRevision(name, Core.revision(pendingHandle).toULong()) {
                             check(started == generation && group.current()) { "Unlock canceled" }
                             key.beginCommit()
+                            repairNote = storage.finishRepair(name, observed, bytes, candidate.profile == null)
                             if (displaced != null) {
                                 try { storage.adoptRanked(name, checkNotNull(local), bytes) }
                                 catch (e: Exception) { throw DisplacementFailed(e) }
                             } else {
-                                check(storage.read(name).contentEquals(local)) { "Local vault changed. Unlock again." }
-                                if (candidate.profile != null && !bytes.contentEquals(local)) {
+                                if (observed?.damaged != true && candidate.profile != null && !bytes.contentEquals(local)) {
                                     if (local == null) storage.write(name, bytes) else storage.adopt(name, local, bytes)
                                 }
                             }
@@ -480,7 +484,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
                 clearBucketChoices(); adoptName = null; confirmEmptyBucket = false
                 showBuckets(group)
-                status = message
+                status = listOfNotNull(message, repairNote).joinToString(" ")
                 Core.clear(handle); refresh()
                 if (!offline && !group.uploadsPaused && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
                     withContext(Dispatchers.IO) { group.publishAll(checkNotNull(selected), pendingOnly = true, reachableOnly = true) { generation == started } }
@@ -491,9 +495,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             val legacyOffline = offline && openedSettings.provider == "legacy-b2"
             val sync = if (legacyOffline) null else openedSettings.remote()
             val cloudSession = withContext(Dispatchers.IO + NonCancellable) {
-                val local = storage.read(name)
+                val observed = storage.observed(name)
+                val local = observed?.candidate
                 val remote = if (offline) null else sync?.fetch(name)?.bytes
-                require(local != null || remote != null) { "No database found. Check the name and sync settings, import a vault, or choose Create vault." }
+                require(local != null || remote != null) { if (observed?.damaged == true) damageHelp else "No database found. Check the name and sync settings, import a vault, or choose Create vault." }
                 val markers = storage.markers(name)
                 val marker = if (local == null || markers.isEmpty()) null else {
                     val stamp = runCatching { Core.fileStamp(local) }.getOrNull()
@@ -509,9 +514,9 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 check(started == generation) { "Unlock canceled" }
                 storage.acceptRevision(name, Core.revision(pendingHandle).toULong()) {
                     check(started == generation) { "Unlock canceled" }
-                    if (Core.source(pendingHandle) == 2 && !selected.contentEquals(local)) {
-                        check(storage.read(name).contentEquals(local)) { "Local vault changed. Unlock again." }
-                        key.beginCommit()
+                    key.beginCommit()
+                    repairNote = storage.finishRepair(name, observed, checkNotNull(selected), Core.source(pendingHandle) != 2)
+                    if (observed?.damaged != true && Core.source(pendingHandle) == 2 && !selected.contentEquals(local)) {
                         if (local == null) storage.write(name, checkNotNull(remote)) else storage.adopt(name, local, checkNotNull(remote))
                     }
                 }
@@ -535,6 +540,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             sessionSync = cloudSession
             handle = pendingHandle; pendingHandle = 0L; unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
             status = if (Core.source(handle) == 2) "Opened remote database" else "Opened local database"
+            repairNote?.let { status += ". $it" }
             if (legacyOffline) status += ". " + Settings.LEGACY_MESSAGE
             if (sessionSync?.paused == true) status += ". The local and remote copies need reconciliation. Uploads paused."
             Core.clear(handle); refresh()

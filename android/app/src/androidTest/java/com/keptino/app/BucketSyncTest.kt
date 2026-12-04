@@ -66,6 +66,26 @@ class BucketSyncTest {
         sync.opened(decision.choices.first(), decision, false, false)
     }
 
+    @Test fun repairedFileStaysSyncedAndTheNextSaveReachesTheBucket() = kotlinx.coroutines.runBlocking {
+        val original = edit()
+        val group = session()
+        group.enable(r2, original) { true }
+        val raw = original.clone().also { it[0] = (it[0].toInt() xor 1).toByte() }
+        storage.write(vault, raw)
+        val observed = storage.observed(vault)!!
+        val canonical = checkNotNull(observed.candidate)
+        val decision = group.inspect(canonical, storage.revisionFloor(vault), false) { true }
+        assertFalse(decision.fork)
+        val choice = decision.choices.first()
+        storage.finishRepair(vault, observed, canonical, true)
+        group.opened(choice, decision, false, false)
+        assertArrayEquals(original, storage.file(vault).readBytes())
+        assertEquals(BucketStatus.Synced, group.rows.single { it.profile == r2 }.status)
+        val updated = edit(canonical)
+        group.publishAll(updated) { true }
+        assertArrayEquals(updated, remotes.getValue(r2).bytes)
+    }
+
     @Test fun switchesSurviveReloadAndRetryOnlyThePendingBucket() = kotlinx.coroutines.runBlocking {
         val original = edit()
         val local = edit(original)

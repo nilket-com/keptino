@@ -117,7 +117,10 @@ fn main() {
 		}
 	};
 	match command.as_str() {
-		"read" => println!("{}", read(&vault.database)),
+		"read" => {
+			eprintln!("{}", vault.status());
+			println!("{}", read(&vault.database));
+		}
 		// Each bucket's status before and after, as the storage panel's
 		// "Upload this device's copy" leaves it.
 		"recover" => {

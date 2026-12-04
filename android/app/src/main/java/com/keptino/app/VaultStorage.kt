@@ -294,14 +294,14 @@ class VaultStorage(private val context: Context) {
     }
     internal fun requireUnusedName(name: String) = synchronized(revisionLock) {
         require(validVaultName(name)) { "Enter a vault name without a slash or NUL." }
-        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.displaced", ".buckets")
+        val endings = listOf(".keptino", ".digisafe", ".revision", ".keptino.rekey", ".keptino.displaced", ".keptino.install", ".keptino.install.data", ".buckets")
         // Leave room for AtomicFile's suffix on every file this head writes.
         require((name + ".keptino.rekey.new").toByteArray().size <= 255) { "Vault name is too long." }
         val occupied = endings.any { ending ->
             val target = File(context.filesDir, name + ending)
             AtomicFile(target).present() || File(target.path + ".new").exists()
         }
-        val generation = Regex(Regex.escape(name) + """\.(keptino|digisafe)\.[0-9]+(\.(bak|new))?""")
+        val generation = Regex(Regex.escape(name) + """\.(keptino|digisafe)\.(damaged(\.[0-9]+)?|[0-9]+)(\.(bak|new))?""")
         val names = context.filesDir.list() ?: throw IOException("Could not check existing vault names.")
         check(!occupied && names.none(generation::matches) && !store.containsAlias("keptino-revision-$name")) {
             "This name already has a local vault or recovery data. Use Unlock or choose another name."
@@ -317,7 +317,7 @@ class VaultStorage(private val context: Context) {
 
     private fun readDisplaced(name: String): ByteArray? {
         val path = displaced(name)
-        return if (path.exists()) path.inputStream().use { it.readBounded(MAX_VAULT_BYTES, "Displaced vault") } else null
+        return VaultRepair(path).snapshot()?.bytes
     }
     internal fun displacedStamp(name: String) = synchronized(revisionLock) { readDisplaced(name)?.let(BucketStamp::of) }
 
@@ -397,15 +397,33 @@ class VaultStorage(private val context: Context) {
         } finally { settings?.pepper?.fill(0) }
     }
 
-    fun read(name: String): ByteArray? {
-        val file = AtomicFile(file(name))
-        if (!file.present()) return null
-        return file.openRead().use {
-            require(it.channel.size() <= MAX_VAULT_BYTES) { "Vault is too large" }
-            it.readBytes()
-        }
+    internal fun observed(name: String): VaultRead? = synchronized(revisionLock) {
+        VaultRepair(file(name)).run { resume(); snapshot() }
     }
-    fun write(name: String, bytes: ByteArray) {
+
+    fun read(name: String): ByteArray? = observed(name)?.bytes
+
+    internal fun checkObserved(name: String, expected: VaultRead?) =
+        synchronized(revisionLock) { VaultRepair(file(name)).checkGuard(expected) }
+
+    // Called after authentication inside acceptRevision's lock, before the
+    // revision or any bucket line moves. Returning a warning still allows
+    // the authenticated in-memory copy to open.
+    internal fun finishRepair(name: String, observed: VaultRead?, winner: ByteArray, localWon: Boolean): String? =
+        synchronized(revisionLock) {
+            val repair = VaultRepair(file(name))
+            when {
+                observed?.damaged == true -> {
+                    check(!localWon)
+                    repair.keepDamaged(observed, winner)
+                    "The damaged copy was kept on this device."
+                }
+                observed?.repaired == true && localWon -> repair.repair(observed)
+                else -> { repair.checkGuard(observed); null }
+            }
+        }
+
+    fun write(name: String, bytes: ByteArray) = synchronized(revisionLock) {
         require(bytes.size <= MAX_VAULT_BYTES) { "Vault is too large to save" }
         val target = AtomicFile(file(name))
         writeAtomic(target, bytes)

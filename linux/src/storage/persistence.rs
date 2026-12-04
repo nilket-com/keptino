@@ -4,6 +4,10 @@
 //! The file format, the cryptography, the database model and the selection
 //! rules are `libkeptino`'s; this module supplies the I/O around them.
 
+mod repair_file;
+#[path = "../../../platform/vault_file.rs"]
+mod vault_file;
+
 use crate::storage::keys::{self, RekeyMarker};
 use crate::storage::strength;
 use crate::{
@@ -123,6 +127,7 @@ pub struct OpenedVault {
 	/// The copy the core ranked newest and opened, when copies diverged
 	/// (ADR 0092).
 	newest: Option<Newest>,
+	repair_note: Option<String>,
 }
 
 /// What opened when copies of the vault diverged (ADR 0092), for the line
@@ -161,6 +166,11 @@ impl OpenedVault {
 	/// The status line after unlock, after `opened`, the line naming the
 	/// copy that opened, if there is one.
 	pub fn status_after(&self, opened: Option<&str>) -> String {
+		let opened = match (opened, self.repair_note.as_deref()) {
+			(Some(line), Some(note)) => Some(format!("{line} {note}")),
+			(line, note) => line.or(note).map(str::to_owned),
+		};
+		let opened = opened.as_deref();
 		let session = self.lock_sync();
 		if let Some(reason) = &session.paused {
 			return match opened {
@@ -423,6 +433,7 @@ impl OpenedVault {
 			sync: Arc::new(Mutex::new(session)),
 			rekey: Arc::default(),
 			newest: None,
+			repair_note: None,
 		}
 	}
 
@@ -433,6 +444,7 @@ impl OpenedVault {
 			sync: Arc::new(Mutex::new(Session::detached())),
 			rekey: Arc::default(),
 			newest: None,
+			repair_note: None,
 		}
 	}
 }
@@ -447,9 +459,10 @@ pub struct UnlockInput {
 /// Whether the local copy of `db_name` carries key slots, so the unlock
 /// screen can show the PIN field before the user presses Unlock.
 pub fn local_has_slots(db_name: &str) -> bool {
-	read_bounded(&db_path(db_name))
+	repair_file::open(&db_path(db_name))
+		.and_then(|file| vault_file::snapshot(&file))
 		.ok()
-		.and_then(|bytes| Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT).ok())
+		.and_then(|snap| snap.classify().ok()?.envelope)
 		.is_some_and(|envelope| !envelope.slots.is_empty())
 }
 
@@ -567,6 +580,22 @@ fn creation_blocker(dir: &Path, db_name: &str) -> Option<String> {
 	if db_name.contains(['/', '\0']) {
 		return Some("Use a database name without path separators or NUL bytes.".into());
 	}
+	let prefix = format!("{db_name}.keptino.damaged");
+	if let Ok(entries) = fs::read_dir(dir)
+		&& entries.flatten().any(|entry| {
+			let name = entry.file_name();
+			let name = name.to_string_lossy();
+			name == prefix
+				|| name
+					.strip_prefix(&prefix)
+					.and_then(|s| s.strip_prefix('.'))
+					.is_some_and(|n| n.parse::<usize>().is_ok())
+		}) {
+		return Some(format!(
+			"A damaged copy of {db_name} is kept here. Choose another name."
+		));
+	}
+
 	[
 		format!("{db_name}.keptino"),
 		format!("{db_name}.keptino.rekey"),
@@ -706,6 +735,7 @@ pub async fn create(
 		sync: Arc::new(Mutex::new(session)),
 		rekey: Arc::default(),
 		newest: None,
+		repair_note: None,
 	})
 }
 
@@ -1142,19 +1172,24 @@ async fn open(
 		return Err("Use a database name without path separators or NUL bytes.".into());
 	}
 	let dir = base_path();
-	let local_bytes = match read_bounded(&db_path(db_name)) {
-		Ok(bytes) => Some(bytes),
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-		Err(_) => return Err("Cannot read local vault.".into()),
+	let path = db_path(db_name);
+	let mut observed = match repair_file::open(&path).and_then(|f| vault_file::snapshot(&f)) {
+		Ok(snapshot) => Some(
+			snapshot
+				.classify()
+				.map_err(|e| format!("Local vault: {e}"))?,
+		),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+		Err(e) => return Err(format!("Cannot read local vault: {e}").into()),
 	};
-	let local_envelope = local_bytes
-		.as_deref()
-		.map(|bytes| parse_envelope(bytes, "Local"))
-		.transpose()?;
-	let local = local_bytes
+	let local_envelope = observed.as_mut().and_then(|o| o.envelope.take());
+	let damaged = observed.is_some() && local_envelope.is_none();
+	let local = observed
+		.as_mut()
+		.map(|o| mem::take(&mut o.bytes))
 		.zip(local_envelope.as_ref())
-		.map(|(bytes, envelope)| {
-			let summary = Summary::of(&bytes, envelope);
+		.map(|(bytes, env)| {
+			let summary = Summary::of(&bytes, env);
 			(Arc::new(bytes), summary)
 		});
 	let connect = buckets::remote_connect();
@@ -1162,7 +1197,11 @@ async fn open(
 	// A rekey this device committed and has not uploaded everywhere: a
 	// bucket still holding the copy from before is behind, not another
 	// vault, and the next save writes over it.
-	let pending_rekey = keys::reconcile_marker(db_name, local_envelope.as_ref());
+	let pending_rekey = RekeyMarker::read(db_name).filter(|marker| {
+		local_envelope
+			.as_ref()
+			.is_some_and(|env| marker.covers(env))
+	});
 	if pending_rekey.is_some() {
 		info("Finishing a rekey: a bucket may still hold the copy from before it.");
 	}
@@ -1174,7 +1213,23 @@ async fn open(
 		last_seen_revision(db_name),
 		&lineage,
 		pick.as_ref(),
-	)?;
+	)
+	.map_err(|refusal| match refusal {
+		Refusal::Message(reason) if damaged => {
+			let help = format!(
+				"This vault file is damaged beyond its repair data. Earlier saves may be beside it as {db_name}.keptino.1 to .3."
+			);
+			if reason == no_such_vault(db_name) {
+				help.into()
+			} else {
+				format!("{help} {reason}").into()
+			}
+		}
+		other => other,
+	})?;
+	if damaged {
+		plan.guarded = true;
+	}
 	let copies = plan
 		.order
 		.iter()
@@ -1284,16 +1339,23 @@ async fn open(
 			.into());
 		}
 	}
-	let installed = match install(&dir, db_name, &plan, opened.index, local.as_ref()) {
+	let installed = match install_observed(
+		&dir,
+		db_name,
+		&plan,
+		opened.index,
+		local.as_ref(),
+		observed.as_ref(),
+	) {
 		Ok(installed) => installed,
 		Err(refusal) => {
 			database.zeroize();
 			return Err(refusal);
 		}
 	};
-	if let Some(note) = installed.not_kept {
-		warn(&note);
-		paused = Some(note);
+	if let Some(note) = installed.not_kept.as_ref() {
+		warn(note);
+		paused = Some(note.to_owned());
 		record = false;
 	}
 	let displaced = installed.displaced;
@@ -1314,7 +1376,11 @@ async fn open(
 	{
 		warn(&format!("Cannot record what the buckets hold: {err}"));
 	}
-	let mut rekey = pending_rekey;
+	let mut rekey = if installed.not_kept.is_none() {
+		keys::reconcile_marker(db_name, Some(&copies[opened.index].0))
+	} else {
+		pending_rekey
+	};
 	if plan.picked && matches!(at, Where::Bucket(_)) {
 		// The chosen copy is now the local file: a pending change of the
 		// copy it replaced is over.
@@ -1347,11 +1413,13 @@ async fn open(
 		sync: Arc::new(Mutex::new(session)),
 		rekey: Arc::new(Mutex::new(rekey)),
 		newest,
+		repair_note: installed.repair_note,
 	})
 }
 
 /// What became of the local file once a copy opened.
 struct Installed {
+	repair_note: Option<String>,
 	/// This device's copy, set aside as the displaced copy.
 	displaced: Option<Displaced>,
 	/// Why the bucket copy that opened could not be kept here: uploads
@@ -1364,6 +1432,7 @@ struct Installed {
 /// first, chosen, or ranked (ADR 0087, ADR 0092). When this device's copy
 /// ranked, it is set aside as the displaced copy first; if that cannot be
 /// done, nothing changes and the operator chooses.
+#[cfg(test)]
 fn install(
 	dir: &Path,
 	db_name: &str,
@@ -1371,7 +1440,19 @@ fn install(
 	index: usize,
 	local: Option<&(Arc<Vec<u8>>, Summary)>,
 ) -> Result<Installed, Refusal> {
+	install_observed(dir, db_name, plan, index, local, None)
+}
+
+fn install_observed(
+	dir: &Path,
+	db_name: &str,
+	plan: &Plan,
+	index: usize,
+	local: Option<&(Arc<Vec<u8>>, Summary)>,
+	observed: Option<&vault_file::Local>,
+) -> Result<Installed, Refusal> {
 	let mut installed = Installed {
+		repair_note: None,
 		displaced: None,
 		not_kept: None,
 	};
@@ -1379,9 +1460,16 @@ fn install(
 	// when a guarded copy is accepted: checked under the lock every local
 	// write takes, together with any write.
 	let expected = local.map(|(_, summary)| summary.digest);
-	let unchanged = || match read_bounded(&dir.join(format!("{db_name}.keptino"))) {
-		Ok(now) => expected == Some(sync::digest(&now)),
-		Err(err) => err.kind() == std::io::ErrorKind::NotFound && expected.is_none(),
+	let path = dir.join(format!("{db_name}.keptino"));
+	let unchanged = || {
+		if let Some(o) = observed {
+			repair_file::unchanged(&path, o.guard)
+		} else {
+			match read_bounded(&dir.join(format!("{db_name}.keptino"))) {
+				Ok(now) => expected == Some(sync::digest(&now)),
+				Err(err) => err.kind() == std::io::ErrorKind::NotFound && expected.is_none(),
+			}
+		}
 	};
 	let changed = || {
 		Refusal::from(
@@ -1397,9 +1485,44 @@ fn install(
 	};
 	let (bytes, at) = &plan.order[index];
 	let Where::Bucket(profile) = at else {
-		accept()?;
+		if let Some(o) = observed.filter(|o| o.repaired) {
+			let _writes = local_writes();
+			if !unchanged() {
+				return Err(changed());
+			}
+			installed.repair_note =
+				Some(repair_file::write_repaired(&path, bytes, o.had_io_error)?);
+		} else {
+			accept()?;
+		}
 		return Ok(installed);
 	};
+	if observed.is_some() && local.is_none() {
+		let _writes = local_writes();
+		if !unchanged() {
+			return Err(changed());
+		}
+		let floor = match fs::read_to_string(dir.join(format!("{db_name}.revision"))) {
+			Ok(text) => Some(
+				text.trim()
+					.parse::<u64>()
+					.map_err(|_| "Cannot read the vault revision.")?,
+			),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+			Err(e) => return Err(format!("Cannot read the vault revision: {e}").into()),
+		};
+		check_revision(parse_envelope(bytes, "Bucket")?.revision, floor, db_name)?;
+		repair_file::preserve_damaged(&path)
+			.map_err(|e| format!("Cannot keep the damaged copy: {e}"))?;
+		repair_file::install_verified(&path, bytes).map_err(|e| {
+			format!(
+				"Could not install the bucket copy: {}. Unlock again.",
+				e.error
+			)
+		})?;
+		installed.repair_note = Some("The damaged copy was kept beside the vault.".into());
+		return Ok(installed);
+	}
 	let digest = sync::digest(bytes);
 	if !(plan.picked || index == 0 || plan.ranked.is_some())
 		|| local.is_some_and(|(_, summary)| summary.digest == digest)
@@ -1412,7 +1535,9 @@ fn install(
 		.as_ref()
 		.and_then(|ranked| ranked.displace.as_ref());
 	if let Some((aside, summary)) = displace {
-		if let Err((err, changed)) = replace_displacing(dir, db_name, aside, bytes) {
+		if let Err((err, changed)) =
+			replace_displacing(dir, db_name, aside, bytes, observed.map(|o| o.guard))
+		{
 			if changed {
 				return Err(format!("{err} Unlock again.").into());
 			}
@@ -1516,7 +1641,7 @@ fn read_displaced(dir: &Path, db_name: &str) -> std::io::Result<Option<Vec<u8>>>
 		}
 		Ok(_) => {}
 	}
-	read_bounded(&path).map(Some)
+	read_repairable(&path).map(Some)
 }
 
 fn displaced_summary(bytes: &[u8]) -> Option<Displaced> {
@@ -1581,11 +1706,17 @@ fn replace_displacing(
 	db_name: &str,
 	aside: &[u8],
 	new: &[u8],
+	guard: Option<[u8; 32]>,
 ) -> Result<(), (String, bool)> {
 	let _writes = local_writes();
 	let wrote = set_aside(dir, db_name, aside).map_err(|err| (err, false))?;
 	let path = dir.join(format!("{db_name}.keptino"));
-	let still_aside = || read_bounded(&path).is_ok_and(|now| now == aside);
+	let still_aside = || {
+		guard.map_or_else(
+			|| read_bounded(&path).is_ok_and(|now| now == aside),
+			|g| repair_file::unchanged(&path, g),
+		)
+	};
 	let undo = || {
 		if wrote {
 			let _ = fs::remove_file(displaced_path(dir, db_name));
@@ -1701,14 +1832,33 @@ fn discard_displaced_in(dir: &Path, db_name: &str, shown: Digest) -> Result<Stri
 	Ok("The displaced copy was discarded.".into())
 }
 
+pub(super) fn read_repairable(path: &Path) -> std::io::Result<Vec<u8>> {
+	let snap = vault_file::snapshot(&repair_file::open(path)?)?;
+	let envelope = libkeptino::repair::decode(&snap.copy.bytes, &snap.copy.unreadable)
+		.map_err(std::io::Error::other)?;
+	match snap.copy.canonical(&envelope) {
+		libkeptino::repair::Canonical::Healthy => Ok(snap.copy.bytes),
+		libkeptino::repair::Canonical::Repaired(bytes) => Ok(bytes),
+		libkeptino::repair::Canonical::Conflicting => {
+			Err(std::io::Error::other("The vault shards disagree."))
+		}
+	}
+}
+
 /// Reads a vault file into memory, never more than the file budget plus
 /// one byte, so an oversized or special file cannot fill locked memory
 /// before the parser refuses it.
 pub(super) fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
 	use std::io::Read;
 	let mut bytes = Vec::new();
-	fs::File::open(path)?
-		.take(MAX_FILE_BYTES as u64 + 1)
+	let file = repair_file::open(path)?;
+	let meta = file.metadata()?;
+	if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 {
+		return Err(std::io::Error::other(
+			"Expected a regular vault within the size budget.",
+		));
+	}
+	file.take(MAX_FILE_BYTES as u64 + 1)
 		.read_to_end(&mut bytes)?;
 	Ok(bytes)
 }
@@ -1832,16 +1982,7 @@ pub(super) fn write_atomic(tmp_path: &Path, path: &Path, dat: &[u8]) -> std::io:
 	write_atomic_keeping(tmp_path, path, dat, 0)
 }
 
-/// Writes through a temporary file that is readable by its owner only,
-/// whatever the process umask, then renames it into place. A temporary left
-/// by an interrupted save is replaced, never appended to or reused. The
-/// previous `keep` contents survive as numbered generations.
-fn write_atomic_keeping(
-	tmp_path: &Path,
-	path: &Path,
-	dat: &[u8],
-	keep: usize,
-) -> std::io::Result<()> {
+fn stage_bytes(tmp_path: &Path, dat: &[u8]) -> std::io::Result<()> {
 	match fs::remove_file(tmp_path) {
 		Ok(()) => {}
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1852,9 +1993,24 @@ fn write_atomic_keeping(
 		.create_new(true)
 		.mode(0o600)
 		.open(tmp_path)?;
-	file.write_all(dat)?;
-	file.sync_all()?;
-	mem::drop(file);
+	if let Err(e) = file.write_all(dat).and_then(|_| file.sync_all()) {
+		let _ = fs::remove_file(tmp_path);
+		return Err(e);
+	}
+	Ok(())
+}
+
+/// Writes through a temporary file that is readable by its owner only,
+/// whatever the process umask, then renames it into place. A temporary left
+/// by an interrupted save is replaced, never appended to or reused. The
+/// previous `keep` contents survive as numbered generations.
+fn write_atomic_keeping(
+	tmp_path: &Path,
+	path: &Path,
+	dat: &[u8],
+	keep: usize,
+) -> std::io::Result<()> {
+	stage_bytes(tmp_path, dat)?;
 	if keep > 0 && path.exists() {
 		rotate_generations(path, keep)?;
 	}
@@ -1870,19 +2026,7 @@ fn write_atomic_keeping(
 /// synced temporary that is hard-linked into place, which fails when the
 /// name exists, then removed.
 fn write_new(tmp_path: &Path, path: &Path, dat: &[u8]) -> std::io::Result<()> {
-	match fs::remove_file(tmp_path) {
-		Ok(()) => {}
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-		Err(err) => return Err(err),
-	}
-	let mut file = fs::OpenOptions::new()
-		.write(true)
-		.create_new(true)
-		.mode(0o600)
-		.open(tmp_path)?;
-	file.write_all(dat)?;
-	file.sync_all()?;
-	mem::drop(file);
+	stage_bytes(tmp_path, dat)?;
 	let linked = fs::hard_link(tmp_path, path);
 	let _ = fs::remove_file(tmp_path);
 	linked?;
@@ -2248,6 +2392,121 @@ mod tests {
 		}
 
 		#[test]
+		fn repairing_the_local_copy_preserves_the_verified_line_and_the_next_upload() {
+			let f = Fixture::new("local-repair", &["r2"]);
+			let db = vault(11);
+			let original = encode(&db);
+			let path = f.dir.join("main.keptino");
+			f.put("r2", &original);
+			f.verified("r2", &original);
+			let mut damaged = original.clone();
+			damaged[0] ^= 1;
+			fs::write(&path, &damaged).unwrap();
+			let read = || {
+				vault_file::snapshot(&repair_file::open(&path).unwrap())
+					.unwrap()
+					.classify()
+					.unwrap()
+			};
+			let observed = read();
+			assert!(observed.repaired);
+			assert_eq!(observed.bytes, original);
+			let local = (
+				Arc::new(observed.bytes.clone()),
+				Summary::of(&observed.bytes, observed.envelope.as_ref().unwrap()),
+			);
+			let plan = f.plan(Some(&local.0), revision(&original), None).unwrap();
+			assert_eq!(plan.states["r2"], State::Synced);
+			// Another same-revision save after the snapshot wins the race.
+			write_atomic(&f.dir.join(".other"), &path, &damaged).unwrap();
+			assert!(
+				install_observed(&f.dir, "main", &plan, 0, Some(&local), Some(&observed)).is_err()
+			);
+			let observed = read();
+			let tmp = f.dir.join(".main.keptino.repair");
+			fs::create_dir(&tmp).unwrap();
+			let memory =
+				install_observed(&f.dir, "main", &plan, 0, Some(&local), Some(&observed)).unwrap();
+			assert!(memory.repair_note.unwrap().contains("recovered in memory"));
+			assert_eq!(fs::read(&path).unwrap(), damaged);
+			fs::remove_dir(tmp).unwrap();
+			let installed =
+				install_observed(&f.dir, "main", &plan, 0, Some(&local), Some(&observed)).unwrap();
+			assert!(installed.repair_note.unwrap().contains("was repaired"));
+			assert_eq!(fs::read(&path).unwrap(), original);
+			assert!(!generation_path(&path, 1).exists());
+			assert_eq!(
+				profiles::verified(&f.dir, "main").unwrap()["r2"],
+				Verified::Object(sync::digest(&original))
+			);
+			let gathered = block_on(buckets::gather(&f.dir, "main", &f.connect));
+			let mut session = Session::new(
+				f.dir.clone(),
+				"main",
+				Arc::clone(&f.connect),
+				gathered,
+				&plan.states,
+			);
+			session.set_base(local.0);
+			let next = Arc::new(encode(&db));
+			let result = block_on(buckets::save(
+				&Arc::new(Mutex::new(session)),
+				Arc::clone(&next),
+				&Lineage::default(),
+			));
+			assert_eq!(result.synced, ["r2"]);
+			assert_eq!(
+				f.buckets["r2"].object.lock().unwrap().as_deref(),
+				Some(next.as_slice())
+			);
+		}
+
+		#[test]
+		fn damaged_primaries_take_distinct_names_and_an_interrupted_link_is_reused() {
+			let f = Fixture::new("damaged-names", &["r2"]);
+			let winner = encode(&vault(2));
+			f.put("r2", &winner);
+			f.verified("r2", &winner);
+			let path = f.dir.join("main.keptino");
+			let plan = f.plan(None, None, None).unwrap();
+			for i in 1..=2 {
+				let bad = vec![i; 83];
+				fs::write(&path, &bad).unwrap();
+				let read = || {
+					vault_file::snapshot(&repair_file::open(&path).unwrap())
+						.unwrap()
+						.classify()
+						.unwrap()
+				};
+				assert!(read().envelope.is_none());
+				if i == 1 {
+					// A different session raised the floor after ranking the bucket.
+					let floor = f.dir.join("main.revision");
+					fs::write(&floor, "9999").unwrap();
+					assert!(
+						install_observed(&f.dir, "main", &plan, 0, None, Some(&read())).is_err()
+					);
+					assert_eq!(fs::read(&path).unwrap(), bad);
+					assert!(!f.dir.join("main.keptino.damaged").exists());
+					fs::remove_file(floor).unwrap();
+				}
+				repair_file::preserve_damaged(&path).unwrap();
+				let observed = read();
+				install_observed(&f.dir, "main", &plan, 0, None, Some(&observed)).unwrap();
+				let suffix = if i == 1 { ".damaged" } else { ".damaged.2" };
+				assert_eq!(
+					fs::read(f.dir.join(format!("main.keptino{suffix}"))).unwrap(),
+					bad
+				);
+				assert_eq!(fs::read(&path).unwrap(), winner);
+				assert!(!generation_path(&path, 1).exists());
+			}
+			assert!(!f.dir.join("main.keptino.damaged.3").exists());
+			fs::remove_file(path).unwrap();
+			assert!(creation_blocker(&f.dir, "main").is_some());
+		}
+
+		#[test]
 		fn a_change_that_descends_from_the_local_copy_opens_first_and_is_recorded() {
 			let fixture = Fixture::new("descends", &["backblaze", "r2"]);
 			let db = vault(1);
@@ -2505,7 +2764,7 @@ mod tests {
 			// only then replaced, with a generation as before.
 			let vault_file = fixture.dir.join("main.keptino");
 			fs::write(&vault_file, &ours).unwrap();
-			replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap();
+			replace_displacing(&fixture.dir, "main", &ours, &theirs, None).unwrap();
 			assert_eq!(fs::read(&vault_file).unwrap(), theirs);
 			let aside = displaced_path(&fixture.dir, "main");
 			assert_eq!(fs::read(&aside).unwrap(), ours);
@@ -2905,7 +3164,7 @@ mod tests {
 			fs::write(&vault_file, &ours).unwrap();
 			fs::write(&aside, &waiting).unwrap();
 			let (err, changed) =
-				replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap_err();
+				replace_displacing(&fixture.dir, "main", &ours, &theirs, None).unwrap_err();
 			assert!(err.contains("already waits") && !changed, "{err}");
 			assert_eq!(fs::read(&vault_file).unwrap(), ours);
 			assert_eq!(fs::read(&aside).unwrap(), waiting);
@@ -2913,7 +3172,7 @@ mod tests {
 			// The same bytes waiting are left as they are, and the copy
 			// opens.
 			fs::write(&aside, &ours).unwrap();
-			replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap();
+			replace_displacing(&fixture.dir, "main", &ours, &theirs, None).unwrap();
 			assert_eq!(fs::read(&vault_file).unwrap(), theirs);
 			assert_eq!(fs::read(&aside).unwrap(), ours);
 			fs::remove_file(&aside).unwrap();
@@ -2922,7 +3181,7 @@ mod tests {
 			// left aside.
 			fs::write(&vault_file, &waiting).unwrap();
 			let (err, changed) =
-				replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap_err();
+				replace_displacing(&fixture.dir, "main", &ours, &theirs, None).unwrap_err();
 			assert!(err.contains("changed while") && !changed, "{err}");
 			assert_eq!(fs::read(&vault_file).unwrap(), waiting);
 			assert!(fs::symlink_metadata(&aside).is_err());
@@ -2930,7 +3189,7 @@ mod tests {
 			// Something other than a file at the displaced copy's name.
 			fs::write(&vault_file, &ours).unwrap();
 			fs::create_dir(&aside).unwrap();
-			assert!(replace_displacing(&fixture.dir, "main", &ours, &theirs).is_err());
+			assert!(replace_displacing(&fixture.dir, "main", &ours, &theirs, None).is_err());
 			assert_eq!(fs::read(&vault_file).unwrap(), ours);
 			fs::remove_dir(&aside).unwrap();
 
@@ -2940,7 +3199,7 @@ mod tests {
 			fs::create_dir(&stuck).unwrap();
 			fs::write(stuck.join("x"), b"x").unwrap();
 			let (err, changed) =
-				replace_displacing(&fixture.dir, "main", &ours, &theirs).unwrap_err();
+				replace_displacing(&fixture.dir, "main", &ours, &theirs, None).unwrap_err();
 			assert!(err.contains("could not be kept") && !changed, "{err}");
 			assert_eq!(fs::read(&vault_file).unwrap(), ours);
 			assert!(fs::symlink_metadata(&aside).is_err());

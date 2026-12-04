@@ -103,7 +103,11 @@ Both heads read and write the same `.keptino` format through `libkeptino`:
   report, two-press confirmed deletion (strictly bound to the opened stored
   entry and disabled while edits are unset), and atomic local saves keeping
   three previous generations (`<db>.keptino.1` to `.3`, mode `0600` in `0700`
-  directory).
+  directory). If Keptino cannot repair the vault and no bucket copy opens,
+  close Keptino and keep a separate copy of the damaged file. In
+  `~/.config/keptino/`, copy an earlier generation such as `main.keptino.1`
+  to a new temporary file in the same directory. Rename that file over
+  `main.keptino`, then unlock it. Keptino still checks its revision.
 
 ### Android
 

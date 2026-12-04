@@ -558,11 +558,11 @@ pub fn encode_envelope(meta: &[(String, String)], ciphertext: &[u8]) -> Vec<u8> 
 	encode_shards(&records)
 }
 
-const DATA_SHARDS: usize = 8;
+pub(crate) const DATA_SHARDS: usize = 8;
 const PARITY_SHARDS: usize = 4;
-const TOTAL_SHARDS: usize = DATA_SHARDS + PARITY_SHARDS;
-const MIN_SHARD_SIZE: usize = 4096;
-const SHARD_HEADER: usize = 8 + 32;
+pub(crate) const TOTAL_SHARDS: usize = DATA_SHARDS + PARITY_SHARDS;
+pub(crate) const MIN_SHARD_SIZE: usize = 4096;
+pub(crate) const SHARD_HEADER: usize = 8 + 32;
 
 /// Reed-Solomon 8:4 with a `len u64 LE | blake3 | shard` header per shard.
 pub fn encode_shards(data: &[u8]) -> Vec<u8> {
@@ -590,41 +590,7 @@ pub fn encode_shards(data: &[u8]) -> Vec<u8> {
 /// original bytes. The length lives outside the checksum, so the copy most
 /// shards agree on is trusted.
 pub fn decode_shards(encoded: &[u8]) -> Result<Vec<u8>, FormatError> {
-	let chunk_size = encoded.len() / TOTAL_SHARDS;
-	if chunk_size < SHARD_HEADER + MIN_SHARD_SIZE || !encoded.len().is_multiple_of(TOTAL_SHARDS) {
-		return Err(FormatError::Damaged);
-	}
-	let shard_size = chunk_size - SHARD_HEADER;
-	let mut lengths = Vec::with_capacity(TOTAL_SHARDS);
-	let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(TOTAL_SHARDS);
-	for chunk in encoded.chunks_exact(chunk_size) {
-		let (header, shard) = chunk.split_at(SHARD_HEADER);
-		if blake3::hash(shard).as_bytes() == &header[8..] {
-			lengths.push(u64::from_le_bytes(header[..8].try_into().unwrap()));
-			shards.push(Some(shard.to_vec()));
-		} else {
-			shards.push(None);
-		}
-	}
-	let original_len = lengths
-		.iter()
-		.max_by_key(|len| lengths.iter().filter(|other| other == len).count())
-		.copied()
-		.ok_or(FormatError::Damaged)?;
-	if original_len > (shard_size * DATA_SHARDS) as u64 {
-		return Err(FormatError::Damaged);
-	}
-	ReedSolomon::new(DATA_SHARDS, PARITY_SHARDS)
-		.and_then(|rs| rs.reconstruct_data(&mut shards))
-		.map_err(|_| FormatError::Damaged)?;
-	let mut recovered: Vec<u8> = shards
-		.into_iter()
-		.take(DATA_SHARDS)
-		.flatten()
-		.flatten()
-		.collect();
-	recovered.truncate(original_len as usize);
-	Ok(recovered)
+	crate::repair::decode(encoded, &[])
 }
 
 #[cfg(test)]

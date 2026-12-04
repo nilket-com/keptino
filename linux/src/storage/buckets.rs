@@ -253,7 +253,7 @@ fn missing(dir: &Path, db_name: &str, seen: Verified) -> Status {
 			std::fs::metadata(path)
 				.is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES as u64)
 		})
-		.filter_map(|path| persistence::read_bounded(&path).ok())
+		.filter_map(|path| persistence::read_repairable(&path).ok())
 		.filter(|bytes| bytes.len() <= MAX_FILE_BYTES)
 		.find(|bytes| sync::digest(bytes) == digest)
 		.and_then(|bytes| {

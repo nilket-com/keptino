@@ -59,6 +59,61 @@ class VaultUiTest {
         }
     }
 
+    @Test fun unlockWithStaleShardsPreservesContradictoryEvidence() {
+        val credential = DeviceCredential.fromArguments()
+        val name = "shards-" + java.util.UUID.randomUUID()
+        val master = args.getString("password")!!
+        val pepper = pepper()
+        val base = instrumentation.context.assets.open("linux-debug-unmarked.keptino").use { it.readBytes() }
+        val storage = VaultStorage(context)
+        fun makeSave(label: String): ByteArray {
+            val h = Core.open(name, master.toByteArray(), pepper, base, null, 4096)
+            return try {
+                Core.setField(h, 1, label.toByteArray())
+                Core.commit(h)
+                Core.save(h)
+            } finally { Core.close(h) }
+        }
+        // Two independent edits of the same revision, each fitting in shard 0.
+        val saves = mutableMapOf<Long, ByteArray>()
+        val (newer, older) = (0..31).firstNotNullOf { i ->
+            val bytes = makeSave("edit %02d".format(i))
+            val length = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).long
+            check(length in 1..4096)
+            saves.put(length, bytes)?.let { bytes to it }
+        }
+        fun stale(shard: Int): ByteArray {
+            val pitch = newer.size / 12
+            val start = shard * pitch + 8
+            return newer.clone().also { older.copyInto(it, start, start, (shard + 1) * pitch) }
+        }
+        val contradictory = stale(0)
+        // The old envelope passes authenticated decryption and the mirror check.
+        Core.close(Core.open(name, master.toByteArray(), pepper, contradictory, null, 4096))
+        LegacySettings.clear(context)
+        LegacySettings.write(context, Settings(pepper))
+        try {
+            fun unlock(file: ByteArray, expectDamage: Boolean) {
+                storage.write(name, file)
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    compose.onNodeWithText("Vault name").performTextReplacement(name)
+                    compose.onNodeWithText("Master password").performTextReplacement(master)
+                    androidx.test.espresso.Espresso.closeSoftKeyboard()
+                    compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                    credential.enterPin()
+                    val text = if (expectDamage) "damaged beyond" else "The vault file was repaired."
+                    compose.waitUntil(60_000) { compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
+                    assertTrue(expectDamage != shown("Find by name or tag"))
+                }
+            }
+            unlock(contradictory, true)
+            org.junit.Assert.assertArrayEquals(contradictory, storage.file(name).readBytes())
+            assertTrue(storage.revisionFloor(name) == 0uL && storage.bucketRecords(name).isEmpty())
+            unlock(stale(8), false)
+            org.junit.Assert.assertArrayEquals(newer, storage.file(name).readBytes())
+        } finally { LegacySettings.clear(context); pepper.fill(0) }
+    }
+
     @Test fun changeStrengthAuthenticatesAndSaves() {
         val credential = DeviceCredential.fromArguments()
         val name = "strength-" + java.util.UUID.randomUUID()

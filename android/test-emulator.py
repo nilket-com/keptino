@@ -191,6 +191,18 @@ with session as serial:
           try:
               call(adb, '-s', serial, 'reverse', f'tcp:{port}', f'tcp:{port}')
               common = {'password': manifest['password'], 'pepperHex': manifest['pepper_hex'], 'entry': 'bank'}
+              repair_class = 'com.keptino.app.VaultRepairTest#'
+              instrument('repair-local', repair_class + 'canonicalReadGuardAndRepeatedDamage', {})
+              instrument('repair-backup-and-refusals', repair_class + 'frameworkBackupReadRefusalsAndLostStage', {})
+              if device_pin:
+                  instrument('repair-stale-shards-ui', 'com.keptino.app.VaultUiTest#unlockWithStaleShardsPreservesContradictoryEvidence', common)
+              interrupted = 'repair-crash-' + str(os.getpid())
+              death = shell('am', 'instrument', '-w', '-e', 'class', repair_class + 'killAfterMovingPrimary',
+                            '-e', 'repairName', interrupted,
+                            'com.keptino.app.test/androidx.test.runner.AndroidJUnitRunner', check=False)
+              if 'crash' not in (death.stdout + death.stderr).lower():
+                  raise RuntimeError('Expected process death during vault repair: ' + death.stdout + death.stderr)
+              instrument('repair-restart-offline', repair_class + 'finishInterruptedInstallOffline', {'repairName': interrupted})
               instrument('signed-storage', 'com.keptino.app.R2Test', {})
               instrument('bucket-switches', 'com.keptino.app.BucketSyncTest', {})
               recovery_name = 'recover-' + Path(directory).name

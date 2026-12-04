@@ -15,6 +15,7 @@ pub enum Error {
 		added: usize,
 	},
 	Bitcoin(String),
+	File(String),
 	SecurityKey(libkeptino::fido::ceremony::Failure),
 	/// A caller-supplied argument is unusable.
 	Invalid(&'static str),
@@ -42,6 +43,7 @@ impl fmt::Display for Error {
 				"Nothing added. {added} new items and {current} existing items exceed the limit of {}.",
 				libkeptino::checklist::MAX_ITEMS
 			),
+			Error::File(message) => write!(f, "Cannot read local vault: {message}"),
 			Error::Bitcoin(message) => f.write_str(message),
 			Error::SecurityKey(failure) => write!(f, "{failure}"),
 			Error::Invalid(what) => write!(f, "Invalid argument: {what}."),

@@ -421,9 +421,10 @@ pub fn reconcile_marker(
 	db_name: &str,
 	local: Option<&libkeptino::format::Envelope>,
 ) -> Option<RekeyMarker> {
+	let local = local?;
 	let marker = RekeyMarker::read(db_name)?;
-	match local {
-		Some(local) if marker.covers(local) => Some(marker),
+	match marker.covers(local) {
+		true => Some(marker),
 		_ => {
 			warn("A rekey marker named a vault that is not here; ignoring it.");
 			RekeyMarker::remove(db_name);
@@ -760,7 +761,7 @@ mod tests {
 		assert!(RekeyMarker::read(&db_name).is_none());
 		marker.write(&db_name).unwrap();
 		assert!(reconcile_marker(&db_name, None).is_none());
-		assert!(RekeyMarker::read(&db_name).is_none());
+		assert_eq!(RekeyMarker::read(&db_name), Some(marker.clone()));
 		// The empty-bucket predecessor.
 		let first = RekeyMarker {
 			predecessor: None,

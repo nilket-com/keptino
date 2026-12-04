@@ -22,6 +22,7 @@ pub mod generator;
 pub mod health;
 pub mod lz4frame;
 pub mod policy;
+pub mod repair;
 pub mod roaming;
 #[cfg(feature = "s3")]
 pub mod s3;

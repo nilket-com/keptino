@@ -65,6 +65,7 @@ val buildNative = tasks.register<Exec>("buildNative") {
         rootProject.file("../Cargo.toml"),
         rootProject.file("../Cargo.lock"),
         fileTree(rootProject.file("../libkeptino/src")),
+        rootProject.file("../platform/vault_file.rs"),
         rootProject.file("../libkeptino/Cargo.toml"),
     )
     outputs.dir(file("src/main/jniLibs"))
