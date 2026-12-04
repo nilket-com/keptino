@@ -206,8 +206,9 @@ class MainActivity : ComponentActivity() {
         if (ready) {
             vm.maskRevealedFields()
             vm.closeInspect()
+            if (vm.crossMerge != null) vm.cancelCrossMerge(background = true)
+            else vm.cancelKeyOperation(background = true)
             if (vm.storagePanel && vm.editingBucket == null && !vm.busy) vm.closeStorage()
-            vm.cancelKeyOperation(background = true)
         }
     }
     override fun onDestroy() {
@@ -342,7 +343,7 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
     }
     Surface(Modifier.fillMaxSize()) {
         if (vm.storagePanel) {
-            StoragePanel(vm, authenticate)
+            StoragePanel(vm, authenticate, securityKey)
             return@Surface
         }
         if (vm.changingPassword) ChangePasswordDialog(vm, authenticate, securityKey)

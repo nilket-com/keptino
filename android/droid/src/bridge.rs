@@ -35,6 +35,7 @@ type Shared = Arc<Mutex<Vault>>;
 struct Registry {
 	last: jlong,
 	vaults: HashMap<jlong, Shared>,
+	copies: HashMap<jlong, crate::vault::MergeCopy>,
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -67,9 +68,12 @@ fn with<T>(handle: jlong, body: impl FnOnce(&mut Vault) -> Result<T>) -> Result<
 }
 
 fn unregister(handle: jlong) {
-	let removed = lock(&REGISTRY)
-		.as_mut()
-		.and_then(|registry| registry.vaults.remove(&handle));
+	let removed = lock(&REGISTRY).as_mut().map(|registry| {
+		(
+			registry.vaults.remove(&handle),
+			registry.copies.remove(&handle),
+		)
+	});
 	// Wiped here unless another thread is mid-call, then when that returns.
 	drop(removed);
 }

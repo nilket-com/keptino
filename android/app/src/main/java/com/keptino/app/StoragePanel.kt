@@ -43,10 +43,10 @@ internal class BucketDraft(profile: BucketProfile? = null) {
 }
 
 @Composable
-internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> Cipher) {
+internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey) {
     val draft = vm.editingBucket
     var confirm by remember { mutableStateOf<BucketChoice?>(null) }
-    BackHandler(draft == null && confirm == null) { vm.closeStorage() }
+    BackHandler(draft == null && confirm == null && vm.crossMerge == null) { vm.closeStorage() }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -70,6 +70,10 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(enabled = !vm.busy, onClick = { vm.editingBucket = BucketDraft(p) }) { Text("Change keys") }
+            }
+            vm.mergeChoice(row)?.let { choice ->
+                TextButton(enabled = !vm.busy && !vm.dirty && !vm.editing,
+                    onClick = { vm.startCrossMerge(choice) }) { Text("Merge with this copy") }
             }
             if (row.enabled && row.status == BucketStatus.Missing && vm.unlocked) {
                 TextButton(enabled = !vm.busy && !vm.dirty && !vm.editing, onClick = { vm.recoverBucket(p) }) {
@@ -96,6 +100,7 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
         vm.editingBucket = null
         vm.addProfile(profile, authenticate)
     }
+    vm.crossMerge?.let { CrossMergePrompt(vm, it, authenticate, securityKey) }
     confirm?.let { other ->
         val profile = vm.bucketRows.first { it.profile.name == other.profile }.profile
         AlertDialog(onDismissRequest = { confirm = null }, title = { Text("Replace the copy in ${profile.displayName}?") },
@@ -103,6 +108,57 @@ internal fun StoragePanel(vm: VaultViewModel, authenticate: suspend (Cipher) -> 
             confirmButton = { TextButton(onClick = { confirm = null; vm.replaceBucket(profile, other.stamp.digest) }) { Text("Replace copy") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } })
     }
+}
+
+@Composable
+private fun CrossMergePrompt(vm: VaultViewModel, dialog: CrossMergeDialog,
+                             authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey) {
+    val password = rememberSecretDraft()
+    val saving = dialog is CrossMergeDialog.Saving
+    AlertDialog(onDismissRequest = { if (!saving) vm.cancelCrossMerge() }, title = { Text("Merge with this copy") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (dialog) {
+                    is CrossMergeDialog.Fetching -> Text("Checking ${dialog.attempt.target.displayName}…")
+                    is CrossMergeDialog.Password -> {
+                        Text("Open ${dialog.attempt.target.displayName} with its password.")
+                        SecretInput("Password for this copy", password, enabled = !vm.busy)
+                    }
+                    is CrossMergeDialog.Opening -> Text(vm.keyInstruction.ifEmpty { "Opening the copy…" })
+                    is CrossMergeDialog.Choose -> {
+                        if (dialog.confirm == null) {
+                            ProtectionDetails("This device's copy", "The password this vault opened with", dialog.here)
+                            ProtectionDetails(dialog.attempt.target.displayName, "The password you just entered", dialog.there)
+                        } else dialog.losses.forEach { Text(it) }
+                    }
+                    is CrossMergeDialog.Saving -> Text("Saving the merge…")
+                }
+            }
+        },
+        confirmButton = {
+            when (dialog) {
+                is CrossMergeDialog.Password -> TextButton(enabled = password.filled && !vm.busy,
+                    onClick = { vm.openCrossMerge(password.take(), authenticate, securityKey) }) { Text("Open") }
+                is CrossMergeDialog.Choose -> if (dialog.confirm != null) {
+                    TextButton(enabled = !vm.busy, onClick = { vm.chooseCrossMerge() }) { Text("Merge, dropping these") }
+                } else {
+                    Column {
+                        TextButton(enabled = !vm.busy, onClick = { vm.chooseCrossMerge(false) }) { Text("Keep this device's") }
+                        TextButton(enabled = !vm.busy, onClick = { vm.chooseCrossMerge(true) }) { Text("Keep this copy's") }
+                    }
+                }
+                else -> Unit
+            }
+        },
+        dismissButton = { if (!saving) TextButton(onClick = { vm.cancelCrossMerge() }) { Text("Cancel") } })
+}
+
+@Composable
+private fun ProtectionDetails(label: String, password: String, protection: MergeProtection) {
+    Text(label, style = MaterialTheme.typography.titleMedium)
+    Text(password)
+    Text(protection.cost)
+    if (protection.slots.isEmpty()) Text("No security keys") else protection.slots.forEach { Text(it) }
 }
 
 @Composable
@@ -116,6 +172,8 @@ private fun DisplacedCopy(vm: VaultViewModel, stamp: BucketStamp, authenticate: 
     Text(stamp.digest)
     if (vm.canMergeDisplaced) TextButton(enabled = !vm.busy && !vm.dirty && !vm.editing,
         onClick = { vm.mergeDisplaced(stamp.digest) }) { Text("Merge into this vault") }
+    if (vm.canMergeAcrossDisplaced) TextButton(enabled = !vm.busy && !vm.dirty && !vm.editing,
+        onClick = { vm.startCrossMerge(BucketChoice(null, stamp, "the displaced copy")) }) { Text("Merge with this copy") }
     TextButton(enabled = !vm.busy, onClick = { keep = true }) { Text("Keep as a new vault") }
     TextButton(enabled = !vm.busy, onClick = { discard = true }) { Text("Discard displaced copy") }
     if (keep) AlertDialog(onDismissRequest = { keep = false }, title = { Text("Keep as a new vault") },

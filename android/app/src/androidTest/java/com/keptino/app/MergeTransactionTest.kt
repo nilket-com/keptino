@@ -98,6 +98,39 @@ class MergeTransactionTest {
         done
     }
 
+    @Test fun stagedMergeEvidenceSelectsOnlyTheInstalledFileOnBothSidesOfTheInstall() {
+        val base = edit(null, "base")
+        val first = "different password".toByteArray()
+        val remote = rekeyFixturePassword(name, edit(base, "bucket edit"), password, first, pepper)
+        install(base, base)
+        fun commit(local: ByteArray, peer: ByteArray, peerPassword: ByteArray, keepOther: Boolean): ByteArray? {
+            val h = Core.open(name, password, pepper, local, null, 4096)
+            val copy = Core.openCopy(peer, peerPassword, pepper, null)
+            return try {
+                storage.mergeAcrossAndCommit(name, h, copy, keepOther, MergeBase.Save(local, BucketStamp.of(local).revision),
+                    BucketStamp.of(peer), null, {}).bytes
+            } finally { Core.close(h); Core.close(copy) }
+        }
+        val installed = checkNotNull(commit(base, remote, first, false))
+        val evidence = storage.mergeEvidence(name, BucketStamp.of(installed)).evidence
+        assertNotNull(evidence)
+        val second = "third password".toByteArray()
+        val other = rekeyFixturePassword(name, edit(base, "next edit"), password, second, pepper)
+        checkpoint = { if (it == MergeCheckpoint.BeforeInstall) error("stopped after staging") }
+        assertThrows(IllegalStateException::class.java) { commit(installed, other, second, true) }
+        val restarted = VaultStorage(context)
+        assertArrayEquals(installed, restarted.read(name))
+        assertEquals(evidence, restarted.mergeEvidence(name, BucketStamp.of(installed)).evidence)
+        checkpoint = { if (it == MergeCheckpoint.BeforeReadback) error("stopped after install") }
+        assertThrows(UnverifiedVaultSave::class.java) { commit(installed, other, second, true) }
+        val after = BucketStamp.of(checkNotNull(restarted.read(name)))
+        val active = restarted.mergeEvidence(name, after).evidence!!
+        assertEquals(BucketStamp.of(other).salt, after.salt)
+        assertTrue(active.inputs.containsAll(evidence!!.inputs))
+        assertTrue(active.guardedSalts.containsAll(evidence.guardedSalts))
+        assertTrue(BucketStamp.of(other).digest in active.inputs)
+    }
+
     @Test fun heldUnlockRechecksTheFloorBeforeRetainingThePhoneCopy() {
         val base = edit(null, "base")
         val phone = edit(base, "same name")

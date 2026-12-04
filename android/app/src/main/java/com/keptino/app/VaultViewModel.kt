@@ -130,12 +130,16 @@ class VaultViewModel internal constructor(
     }
     internal var displacedCopy by mutableStateOf<BucketStamp?>(null); private set
     internal var canMergeDisplaced by mutableStateOf(false); private set
+    internal var canMergeAcrossDisplaced by mutableStateOf(false); private set
+    internal var crossMerge by mutableStateOf<CrossMergeDialog?>(null); private set
+    private var crossMergeProfiles by mutableStateOf(false)
+    private var mergeProtection by mutableStateOf<String?>(null)
     internal var storagePanel by mutableStateOf(false); private set
     internal var editingBucket by mutableStateOf<BucketDraft?>(null)
     internal var setupBucket by mutableStateOf(BucketDraft())
         private set
     private fun showBuckets(sync: BucketSync) { buckets = sync; bucketRows = sync.rows }
-    internal fun closeStorage() { editingBucket = null; storagePanel = false; if (!unlocked) { buckets = null; bucketRows = emptyList() } }
+    internal fun closeStorage() { cancelCrossMerge(); editingBucket = null; storagePanel = false; if (!unlocked) { buckets = null; bucketRows = emptyList() } }
     internal fun openStorage(authenticate: suspend (Cipher) -> Cipher) = task { started ->
         if (buckets == null) {
             val sync = withContext(Dispatchers.IO) {
@@ -146,27 +150,180 @@ class VaultViewModel internal constructor(
             showBuckets(sync)
         }
         val local = heldFile
-        localBucketStamp = withContext(Dispatchers.IO) { local?.let(BucketStamp::of) }
+        val (stamp, protection, profilePath) = withContext(Dispatchers.IO) {
+            Triple(local?.let(BucketStamp::of), local?.let { runCatching { Core.protection(it) }.getOrNull() },
+                mergeProfiles && storage.markers(dbName).isEmpty())
+        }
         if (started != generation) return@task
+        localBucketStamp = stamp
+        mergeProtection = protection
+        crossMergeProfiles = profilePath
         storagePanel = true
         displacedCopy = null
         canMergeDisplaced = false
+        canMergeAcrossDisplaced = false
         if (unlocked) refreshDisplaced(dbName, started)
     }
     private suspend fun refreshDisplaced(name: String, started: Long) {
         val base = heldFile
         val allowMerge = mergeProfiles
-        val (stamp, sameProtection) = withContext(Dispatchers.IO) {
+        val (stamp, sameProtection, differentProtection) = withContext(Dispatchers.IO) {
             val stamp = storage.displacedStamp(name)
-            val matches = stamp != null && base != null && allowMerge && storage.markers(name).isEmpty() && runCatching {
+            val same = if (stamp != null && base != null && allowMerge && storage.markers(name).isEmpty()) runCatching {
                 Core.protection(storage.displacedForMerge(name, stamp.digest)) == Core.protection(base)
-            }.getOrDefault(false)
-            stamp to matches
+            }.getOrNull() else null
+            Triple(stamp, same == true, same == false)
         }
         if (started == generation && dbName == name) {
             displacedCopy = stamp
             canMergeDisplaced = sameProtection
+            canMergeAcrossDisplaced = differentProtection
         }
+    }
+
+    internal fun mergeChoice(row: BucketRow): BucketChoice? {
+        val ours = mergeProtection ?: return null
+        val theirs = row.protection ?: return null
+        val stamp = row.stamp ?: return null
+        return if (crossMergeProfiles && unlocked && row.enabled && ours != theirs) BucketChoice(row.profile, stamp) else null
+    }
+
+    private fun checkCrossMerge(attempt: CrossMergeAttempt) {
+        check(!attempt.canceled.get() && attempt.generation == generation && unlocked && handle == attempt.handle &&
+            attempt.base.bytes === heldFile && heldRevision == attempt.base.revision && !dirty && !editing &&
+            !changingPassword && recordedStrength == null && mergeProfiles && buckets === attempt.group && attempt.group.current()) {
+            "Not merged: the vault changed while merging. Try again."
+        }
+        check(attempt.displaced || attempt.group.targets.any { it.name == attempt.target.profile }) { "Storage changed. Reopen the vault." }
+    }
+
+    internal fun startCrossMerge(target: BucketChoice) = task { started ->
+        val group = checkNotNull(buckets)
+        val attempt = CrossMergeAttempt(target, group, MergeBase.Save(checkNotNull(heldFile), heldRevision), handle, started)
+        checkCrossMerge(attempt)
+        check(crossMerge == null && storagePanel && crossMergeProfiles) { "Reopen the vault before merging." }
+        check(Core.hasVaultId(handle)) { "This vault does not show its vault id, so it cannot merge with a copy under another password." }
+        crossMerge = CrossMergeDialog.Fetching(attempt)
+        try {
+            val peer = withContext(Dispatchers.IO) {
+                check(storage.markers(group.name).isEmpty()) { "Finish the pending password change before merging." }
+                check(!storage.mergeEvidence(group.name, BucketStamp.of(attempt.base.bytes)).damaged) { DAMAGED_MERGE_EVIDENCE }
+                val bytes = if (attempt.displaced) storage.displacedForMerge(group.name, target.stamp.digest)
+                    else group.candidate(target, null, "That copy changed since it was shown. Look again.")
+                check(Core.protection(bytes) != Core.protection(attempt.base.bytes)) { "That copy uses this device's protection." }
+                bytes
+            }
+            if (!attempt.canceled.get()) {
+                checkCrossMerge(attempt)
+                crossMerge = CrossMergeDialog.Password(attempt, peer)
+                status = ""
+            }
+        } finally { if ((crossMerge as? CrossMergeDialog.Fetching)?.attempt === attempt) crossMerge = null }
+    }
+
+    internal fun openCrossMerge(password: ByteArray, authenticate: suspend (Cipher) -> Cipher, securityKey: () -> AndroidSecurityKey) = task(password) {
+        val dialog = crossMerge as? CrossMergeDialog.Password ?: return@task
+        val attempt = dialog.attempt
+        checkCrossMerge(attempt)
+        val key = securityKey()
+        activeKey = key
+        crossMerge = CrossMergeDialog.Opening(attempt)
+        var copy = 0L
+        var settings: Settings? = null
+        try {
+            val authorized = withContext(Dispatchers.IO) { storage.settings { cipher ->
+                key.awaitingDeviceCredential = true
+                try { authenticate(cipher) } finally { key.awaitingDeviceCredential = false }
+            } }
+            settings = authorized
+            if (attempt.canceled.get()) return@task
+            checkCrossMerge(attempt)
+            // Take ownership before returning to the main dispatcher, even if the activity stopped.
+            val descriptions = withContext(Dispatchers.IO + NonCancellable) {
+                try {
+                    copy = Core.openCopy(dialog.bytes, password, authorized.pepper, key)
+                } finally {
+                    password.fill(0)
+                    authorized.pepper.fill(0)
+                }
+                if (attempt.canceled.get() || attempt.generation != generation) return@withContext null
+                check(Core.sameVault(attempt.handle, copy)) { "Not merged: These copies do not show that they are one vault." }
+                MergeProtection.read(Core.protectionOf(attempt.handle)) to MergeProtection.read(Core.protectionOf(copy))
+            }
+            if (descriptions != null && !attempt.canceled.get()) {
+                checkCrossMerge(attempt)
+                crossMerge = CrossMergeDialog.Choose(attempt, copy, descriptions.first, descriptions.second)
+                copy = 0L
+                status = ""
+            }
+        } catch (e: Exception) {
+            if (!attempt.canceled.get() && attempt.generation == generation) throw e
+        } finally {
+            if (copy != 0L) Core.close(copy)
+            if ((crossMerge as? CrossMergeDialog.Opening)?.attempt === attempt) crossMerge = null
+            if (activeKey === key) activeKey = null
+            settings?.pepper?.fill(0)
+            password.fill(0)
+            withContext(Dispatchers.IO + NonCancellable) { key.close() }
+        }
+    }
+
+    internal fun chooseCrossMerge(keepOther: Boolean? = null) = task {
+        val dialog = crossMerge as? CrossMergeDialog.Choose ?: return@task
+        val attempt = dialog.attempt
+        try {
+            checkCrossMerge(attempt)
+            val keep = keepOther ?: dialog.confirm ?: return@task
+            if (dialog.confirm == null) {
+                val losses = Core.drops(attempt.handle, dialog.copy, keep).toList()
+                if (losses.isNotEmpty()) {
+                    crossMerge = dialog.copy(confirm = keep, losses = losses)
+                    return@task
+                }
+            } else if (keepOther != null) return@task
+            crossMerge = CrossMergeDialog.Saving(attempt)
+            val group = attempt.group
+            val merged = pinnedSave(attempt.handle) {
+                storage.mergeAcrossAndCommit(group.name, attempt.handle, dialog.copy, keep, attempt.base,
+                    attempt.target.stamp, attempt.target.stamp.digest.takeIf { attempt.displaced }, admit = {
+                        check(!attempt.canceled.get() && attempt.generation == generation && group.current()) { "Merge canceled" }
+                        check(attempt.displaced || group.targets.any { it.name == attempt.target.profile }) { "Storage changed. Reopen the vault." }
+                    }, recordPeers = group::recordProtectionMerge)
+            }
+            if (attempt.generation != generation || attempt.canceled.get()) return@task
+            if (merged.bytes != null) {
+                acceptMergedSave(merged.bytes)
+                if (slots != null) slots = Core.keySlots(handle)
+                recordedStrength = null
+                mergeProtection = Core.protection(merged.bytes)
+                withContext(Dispatchers.IO) { group.refreshAfterProtectionMerge(merged.bytes) }
+                if (attempt.generation != generation || attempt.canceled.get()) return@task
+                showBuckets(group)
+                refreshDisplaced(group.name, attempt.generation)
+            }
+            val keys = if ((if (keep) dialog.there else dialog.here).slots.isEmpty()) "" else " and security keys"
+            val kept = if (keep) "The vault now opens with that copy's password$keys." else "The vault keeps this device's password$keys."
+            status = merged.message(listOf(attempt.target.displayName)) + if (merged.bytes != null) " $kept Save to upload it." else ""
+        } finally {
+            val current = crossMerge
+            if (current === dialog || (current as? CrossMergeDialog.Choose)?.copy != dialog.copy) {
+                Core.close(dialog.copy)
+            }
+            if (current === dialog || (current as? CrossMergeDialog.Saving)?.attempt === attempt) {
+                crossMerge = null
+            }
+        }
+    }
+
+    internal fun cancelCrossMerge(background: Boolean = false) {
+        val dialog = crossMerge ?: return
+        if (background && (activeKey?.awaitingDeviceCredential == true || activeKey?.awaitingPermission == true)) return
+        if (dialog is CrossMergeDialog.Saving && !background) return
+        dialog.attempt.canceled.set(true)
+        crossMerge = null
+        if (dialog is CrossMergeDialog.Choose) Core.close(dialog.copy)
+        if (dialog is CrossMergeDialog.Opening) activeKey?.cancel()
+        if (dialog is CrossMergeDialog.Saving) lock() else status = "Merge canceled"
     }
 
     internal fun mergeDisplaced(digest: String) = task { started ->
@@ -279,7 +436,11 @@ class VaultViewModel internal constructor(
     internal fun retryBuckets() = task { started ->
         check(unlocked && !dirty && !editing) { "Save or discard edits before retrying." }
         val group = checkNotNull(buckets)
-        withContext(Dispatchers.IO) { group.publishAll(checkNotNull(heldFile), pendingOnly = true) { started == generation } }
+        val bytes = checkNotNull(heldFile)
+        withContext(Dispatchers.IO) {
+            group.publishAll(bytes, pendingOnly = true) { started == generation }
+            group.settleMerge(bytes) { started == generation }
+        }
         if (started == generation) {
             showBuckets(group)
             if (!group.current()) status = "Storage settings changed. Reopen the vault to retry."
@@ -510,7 +671,7 @@ class VaultViewModel internal constructor(
                                     key.beginCommit()
                                     repairNote = storage.finishRepair(name, observed, baseBytes, base.profile == null)
                                     if (observed?.damaged != true && base.profile != null && !baseBytes.contentEquals(local)) {
-                                        if (local == null) storage.write(name, baseBytes) else storage.adopt(name, local, baseBytes)
+                                        storage.adopt(name, local, baseBytes)
                                     }
                                 }
                             }
@@ -545,7 +706,7 @@ class VaultViewModel internal constructor(
                                 catch (e: Exception) { throw DisplacementFailed(e) }
                             } else {
                                 if (observed?.damaged != true && candidate.profile != null && !bytes.contentEquals(local)) {
-                                    if (local == null) storage.write(name, bytes) else storage.adopt(name, local, bytes)
+                                    storage.adopt(name, local, bytes)
                                 }
                             }
                         }
@@ -579,7 +740,9 @@ class VaultViewModel internal constructor(
                 if (result.second == null) {
                     failedDisplacement = archiveFailure
                     choiceVault = name; bucketChoices = result.first
-                    status = listOf(message, "Enter the master password and choose a copy below.").filter(String::isNotEmpty).joinToString(" ")
+                    val salts = result.first.map { it.stamp.salt }.distinct()
+                    val mergeHelp = if (salts.size > 1 && !adopt) "A bucket holds this vault under another password. To keep the edits of both, open this device's copy, then choose Merge with this copy in Storage." else ""
+                    status = listOf(message, "Enter the master password and choose a copy below.", mergeHelp).filter(String::isNotEmpty).joinToString(" ")
                     return@task
                 }
                 heldFile = selected
@@ -592,7 +755,14 @@ class VaultViewModel internal constructor(
                 showBuckets(group)
                 status = listOfNotNull(message, repairNote).joinToString(" ")
                 Core.clear(handle); refresh()
-                if (!mergedOrHeld && !offline && !group.uploadsPaused && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
+                val mergeEvidencePending = withContext(Dispatchers.IO) {
+                    val bytes = checkNotNull(selected)
+                    runCatching { storage.reconcileMerge(name, bytes) }
+                    val evidence = storage.mergeEvidence(name, BucketStamp.of(bytes))
+                    evidence.damaged || evidence.evidence != null
+                }
+                if (started != generation) return@task
+                if (!mergeEvidencePending && !mergedOrHeld && !offline && !group.uploadsPaused && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
                     withContext(Dispatchers.IO) { group.publishAll(checkNotNull(selected), pendingOnly = true, reachableOnly = true) { generation == started } }
                     if (generation == started) showBuckets(group)
                 }
@@ -623,7 +793,7 @@ class VaultViewModel internal constructor(
                     key.beginCommit()
                     repairNote = storage.finishRepair(name, observed, checkNotNull(selected), Core.source(pendingHandle) != 2)
                     if (observed?.damaged != true && Core.source(pendingHandle) == 2 && !selected.contentEquals(local)) {
-                        if (local == null) storage.write(name, checkNotNull(remote)) else storage.adopt(name, local, checkNotNull(remote))
+                        storage.adopt(name, local, checkNotNull(remote))
                     }
                 }
                 openedSettings.default?.let { profile ->
@@ -1063,10 +1233,10 @@ class VaultViewModel internal constructor(
                 storage.save(name, prepared, previous) { bytes ->
                     check(started == generation) { "Key change canceled" }
                     key.beginCommit()
-                    if (rekey && sync == null) buckets?.prepareRekey(original, bytes)
+                    if (rekey && sync == null && !storage.stageMergeRekey(name, original, bytes)) buckets?.prepareRekey(original, bytes)
                     if (rekey && sync != null) storage.stageRekey(name, storage.read(name), bytes,
                         if (sync.paused) "?" else sync.predecessor)
-                }
+                }.also { if (rekey && sync == null) runCatching { storage.reconcileMerge(name, it) } }
             }
             if (started != generation) return@task
             handle = prepared
@@ -1182,7 +1352,10 @@ class VaultViewModel internal constructor(
                 .map { it.observed.stamp?.digest }.toSet()
             note = merged.message(peers.filter { it.observed.stamp?.digest in reported }.map { it.profile.displayName })
         }
-        withContext(Dispatchers.IO) { group.publishProbed(bytes, probed) { started == generation } }
+        withContext(Dispatchers.IO) {
+            group.publishProbed(bytes, probed) { started == generation }
+            group.settleMerge(bytes) { started == generation }
+        }
         if (started == generation) {
             showBuckets(group)
             status = listOfNotNull(note, bucketSaveStatus(group)).joinToString(" ")
@@ -1205,7 +1378,10 @@ class VaultViewModel internal constructor(
         status = "Saved locally"
         val group = buckets
         if (group != null && sessionSync == null) {
-            withContext(Dispatchers.IO) { group.publishAll(encoded) { started == generation } }
+            withContext(Dispatchers.IO) {
+                group.publishAll(encoded) { started == generation }
+                group.settleMerge(encoded) { started == generation }
+            }
             if (started == generation) {
                 showBuckets(group)
                 status = bucketSaveStatus(group)
@@ -1243,6 +1419,11 @@ class VaultViewModel internal constructor(
     fun report(message: String) { status = message }
     fun lock() {
         activeKey?.cancel()
+        crossMerge?.let { dialog ->
+            dialog.attempt.canceled.set(true)
+            if (dialog is CrossMergeDialog.Choose) Core.close(dialog.copy)
+        }
+        crossMerge = null
         inEntry = false
         selectedTag = null
         weakOnly = false
@@ -1257,6 +1438,9 @@ class VaultViewModel internal constructor(
         setupBucket = BucketDraft()
         displacedCopy = null
         canMergeDisplaced = false
+        canMergeAcrossDisplaced = false
+        crossMergeProfiles = false
+        mergeProtection = null
         buckets = null; bucketRows = emptyList(); clearBucketChoices(); storagePanel = false
         localBucketStamp = null; heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
         checklist = null; olderSecretFields = emptyList()

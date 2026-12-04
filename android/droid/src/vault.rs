@@ -15,13 +15,14 @@ use libkeptino::{
 	format::{Envelope, KdfParams, field},
 	generator::{self, Kind},
 	health,
-	vault::{self, Candidate, Database, Derived, OpenError, PasswordEntry, UnlockError, unlock},
+	vault::{self, Candidate, Database, OpenError, PasswordEntry, UnlockError, unlock},
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
 mod merging;
-pub use merging::{MergeInput, MergeOutcome, MergeResult, protection};
+pub use libkeptino::vault::{Derived, Keep};
+pub use merging::{MergeCopy, MergeInput, MergeOutcome, MergeResult, protection};
 /// Where an opened database came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]

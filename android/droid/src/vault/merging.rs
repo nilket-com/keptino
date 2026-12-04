@@ -1,7 +1,9 @@
 use super::*;
 use libkeptino::{
 	sync::{self, Digest},
-	vault::{MergeHold, MergeReport, Sibling, Stamp, merge, report_between},
+	vault::{
+		MergeHold, MergeReport, Protection, Sibling, Stamp, merge, merge_across, report_between,
+	},
 };
 use std::ops::Deref;
 
@@ -48,6 +50,52 @@ impl Drop for PendingDatabase {
 	}
 }
 
+/// An authenticated input that cannot be used as the active vault.
+pub struct MergeCopy {
+	database: PendingDatabase,
+	roaming: Option<Arc<LockedKey>>,
+	cost: KdfParams,
+	digest: Digest,
+}
+
+impl MergeCopy {
+	pub fn open(
+		bytes: &[u8],
+		password: &[u8],
+		pepper: &[u8; PEPPER_SIZE],
+		resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
+	) -> Result<Self> {
+		let envelope = Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)?;
+		let candidate = Candidate {
+			source: vault::Source::Remote,
+			salt: &envelope.salt,
+			cost: envelope.kdf,
+			slots: &envelope.slots,
+		};
+		let mut roaming = None;
+		let key = match Vault::deriver(password, pepper, resolve, &mut roaming)(&candidate) {
+			Derived::Key(key) => key,
+			Derived::Unavailable => return Err(Error::SecurityKeyUnavailable),
+			Derived::Canceled => return Err(Error::Invalid("merge canceled")),
+			Derived::Failed(err) => return Err(err),
+		};
+		let database = Database::open(&envelope, key).map_err(|(key, err)| {
+			key.zeroize();
+			unlock_error(UnlockError::Open(err))
+		})?;
+		Ok(Self {
+			database: PendingDatabase::new(database),
+			roaming,
+			cost: envelope.kdf,
+			digest: sync::digest(bytes),
+		})
+	}
+
+	pub fn protection(&self) -> Result<Protection> {
+		Protection::of(&self.database).map_err(Error::Merge)
+	}
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct MergeInput {
 	pub index: usize,
@@ -87,6 +135,80 @@ fn combine<'a>(
 }
 
 impl Vault {
+	pub fn has_vault_id(&self) -> bool {
+		self.database.vault_id().is_some()
+	}
+
+	pub fn same_vault(&self, other: &MergeCopy) -> bool {
+		self.database
+			.vault_id()
+			.is_some_and(|id| other.database.vault_id() == Some(id))
+	}
+
+	pub fn protection_info(&self) -> Result<Protection> {
+		Protection::of(&self.database).map_err(Error::Merge)
+	}
+
+	pub fn merge_across_and_save(
+		&mut self,
+		mut other: MergeCopy,
+		keep: Keep,
+		writer: Option<[u8; 16]>,
+		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64, &[MergeInput]) -> Result<()>,
+	) -> Result<MergeResult> {
+		let base = self
+			.base_digest
+			.ok_or(Error::Invalid("save the vault before merging"))?;
+		let name = self
+			.meta("db_name")
+			.ok_or(Error::Corrupt("missing vault name"))?;
+		let mut result = MergeResult {
+			outcomes: vec![MergeOutcome::Held, MergeOutcome::Held],
+			here: 0,
+			hold: None,
+			report: None,
+			newest_writer_ms: None,
+		};
+		let (staged, report) = match merge_across(&self.database, &other.database, keep) {
+			Ok((database, report)) => (PendingDatabase::new(database), report),
+			Err(hold) => {
+				result.hold = Some(hold);
+				return Ok(result);
+			}
+		};
+		let inputs = [
+			MergeInput {
+				index: 0,
+				revision: self.revision(),
+				digest: base,
+			},
+			MergeInput {
+				index: 1,
+				revision: other.database.revision().unwrap_or_default(),
+				digest: other.digest,
+			},
+		];
+		staged.set_meta_entry(MetaEntry::new("db_name", &name));
+		let cost = if keep == Keep::There {
+			other.cost
+		} else {
+			self.cost
+		};
+		let encoded = staged.save_with(false, cost, writer, |bytes, writer, revision| {
+			persist(bytes, writer, revision, &inputs)
+		})?;
+		result.newest_writer_ms = staged.newest_writer_wall_time_ms();
+		self.replace_database(staged.take(), sync::digest(&encoded));
+		if keep == Keep::There {
+			self.cost = other.cost;
+			self.roaming = other.roaming.take();
+		}
+		self.uploads_paused = false;
+		result.outcomes = vec![MergeOutcome::Merged, MergeOutcome::Merged];
+		result.report = Some(report);
+		Ok(result)
+	}
+
 	pub(crate) fn set_base_digest(&mut self, digest: Digest) {
 		self.base_digest = Some(digest);
 	}
@@ -512,5 +634,110 @@ mod tests {
 			.database
 			.set_meta_entry(MetaEntry::new(&KeySlot::entry_name(0), &slot.encode()));
 		assert_ne!(protection(&cost), protection(&vault.save().unwrap()));
+	}
+
+	#[test]
+	fn explicit_merge_adopts_cost_and_roaming_only_after_commit() {
+		let pepper = [7; 32];
+		let roaming = [81; 32];
+		let salt = [82; 32];
+		let cost = KdfParams {
+			t_cost: 2,
+			..KdfParams::DEBUG
+		};
+		let base = open("main", None).save().unwrap();
+		let mut branch = open("main", Some(&base));
+		set(&mut branch, "peer", "peer's edit");
+		let key =
+			derive_master_key(b"other password", &pepper, &salt, Some(&roaming), cost).unwrap();
+		branch.database.rekey(key, &salt);
+		branch.database.set_kdf(cost);
+		let slot =
+			KeySlot::wrap(UvMode::Verified, b"test key", [3; 32], &[4; 32], &roaming).unwrap();
+		branch
+			.database
+			.set_meta_entry(MetaEntry::new(&KeySlot::entry_name(0), &slot.encode()));
+		let remote = branch.save().unwrap();
+		let open_copy = || {
+			MergeCopy::open(&remote, b"other password", &pepper, |candidate| {
+				assert_eq!(candidate.salt, &salt);
+				assert_eq!(candidate.cost, cost);
+				assert_eq!(candidate.slots, std::slice::from_ref(&slot));
+				Derived::Key(slot.unwrap(&[4; 32]).unwrap())
+			})
+			.unwrap()
+		};
+		assert!(matches!(
+			MergeCopy::open(&remote, b"wrong", &pepper, |_| Derived::Key(
+				Zeroizing::new(roaming)
+			)),
+			Err(Error::Decryption)
+		));
+		let mut vault = open("main", Some(&base));
+		assert!(vault.has_vault_id());
+		assert!(vault.same_vault(&open_copy()));
+		let refusal = vault.merge_across_and_save(open_copy(), Keep::There, None, |_, _, _, _| {
+			Err(Error::Invalid("failed persistence"))
+		});
+		assert_eq!(refusal.err(), Some(Error::Invalid("failed persistence")));
+		assert!(vault.roaming.is_none());
+		assert_eq!(vault.cost, KdfParams::DEBUG);
+		assert!(!vault.query("peer"));
+		for keep in [Keep::Here, Keep::There] {
+			let mut vault = open("main", Some(&base));
+			let mut encoded = Vec::new();
+			let result = vault
+				.merge_across_and_save(open_copy(), keep, None, |bytes, _, _, inputs| {
+					assert_eq!(inputs[0].digest, sync::digest(&base));
+					assert_eq!(inputs[1].digest, sync::digest(&remote));
+					encoded.extend_from_slice(bytes);
+					Ok(())
+				})
+				.unwrap();
+			assert_eq!(result.report.unwrap().added, 1);
+			let env = Envelope::parse(&encoded, KdfParams::DEBUG).unwrap();
+			if keep == Keep::Here {
+				assert_eq!(env.kdf, KdfParams::DEBUG);
+				assert!(env.slots.is_empty() && vault.roaming.is_none());
+				assert!(open("main", Some(&encoded)).query("peer"));
+			} else {
+				assert_eq!(env.kdf, cost);
+				assert_eq!(env.slots.as_slice(), std::slice::from_ref(&slot));
+				assert_eq!(vault.cost, cost);
+				assert!(
+					vault
+						.roaming
+						.as_ref()
+						.unwrap()
+						.with_key(|key| *key == roaming)
+				);
+				assert!(
+					MergeCopy::open(&encoded, b"other password", &pepper, |_| Derived::Key(
+						Zeroizing::new(roaming)
+					))
+					.is_ok()
+				);
+				assert!(matches!(
+					MergeCopy::open(&encoded, b"merge test", &pepper, |_| Derived::Key(
+						Zeroizing::new(roaming)
+					)),
+					Err(Error::Decryption)
+				));
+			}
+		}
+		let wrong = MergeCopy::open(
+			&open("other", None).save().unwrap(),
+			b"merge test",
+			&pepper,
+			|_| Derived::Unavailable,
+		)
+		.unwrap();
+		assert!(!vault.same_vault(&wrong));
+		let held = vault
+			.merge_across_and_save(wrong, Keep::There, None, |_, _, _, _| {
+				panic!("unrelated vault must not save")
+			})
+			.unwrap();
+		assert_eq!(held.hold, Some(MergeHold::OtherVault));
 	}
 }

@@ -40,8 +40,8 @@ object Core {
         id: String, secret: String, body: ByteArray, seconds: Long): Array<String>
     @JvmStatic external fun renameNoReplace(temp: String, destination: String): Int
     @JvmStatic external fun syncStamp(bytes: ByteArray): String
-    @JvmStatic external fun syncDecide(local: String?, floor: String, verified: Array<String>, found: Array<String>, predecessor: String?, opened: String?): Array<String>
-    @JvmStatic external fun syncWriteDecision(verified: String, found: String, predecessor: String?, local: String? = null): String
+    @JvmStatic external fun syncDecide(local: String?, floor: String, verified: Array<String>, found: Array<String>, predecessor: String?, opened: String?, inputs: Array<String> = emptyArray()): Array<String>
+    @JvmStatic external fun syncWriteDecision(verified: String, found: String, predecessor: String?, local: String? = null, inputs: Array<String> = emptyArray()): String
     @JvmStatic external fun preflight(): Array<String>
     @JvmStatic external fun derivePepper(seed: ByteArray, memKib: Int): ByteArray
     @JvmStatic external fun create(dbName: String, password: ByteArray, pepper: ByteArray, mib: Int, passes: Int): Long
@@ -96,6 +96,12 @@ object Core {
     @JvmStatic external fun save(h: Long): ByteArray
     @JvmStatic external fun saveWithWriter(h: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
     @JvmStatic external fun protection(file: ByteArray): String
+    @JvmStatic external fun openCopy(file: ByteArray, password: ByteArray, pepper: ByteArray, io: SecurityKeyIo?): Long
+    @JvmStatic external fun hasVaultId(h: Long): Boolean
+    @JvmStatic external fun sameVault(h: Long, copy: Long): Boolean
+    @JvmStatic external fun protectionOf(h: Long): Array<String>
+    @JvmStatic external fun drops(h: Long, copy: Long, keepOther: Boolean): Array<String>
+    @JvmStatic external fun mergeAcrossAndSave(h: Long, copy: Long, keepOther: Boolean, writer: ByteArray?, commit: MergeCommit): Array<String>
     @JvmStatic external fun mergeAndSave(h: Long, copies: Array<ByteArray>, here: Int, writer: ByteArray?, commit: MergeCommit): Array<String>
     @JvmStatic external fun siblings(h: Long, name: String, writer: ByteArray?): Array<String>
     @JvmStatic external fun siblingField(h: Long, name: String, selector: Long, field: Int): ByteArray

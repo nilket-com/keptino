@@ -5,6 +5,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal sealed interface MergeBase {
     data class Unlock(val observed: VaultRead?) : MergeBase
@@ -12,6 +13,32 @@ internal sealed interface MergeBase {
 }
 
 internal data class MergeInput(val index: Int, val revision: ULong, val digest: String)
+
+internal class CrossMergeAttempt(
+    val target: BucketChoice, val group: BucketSync, val base: MergeBase.Save, val handle: Long, val generation: Long,
+) {
+    val canceled = AtomicBoolean()
+    val displaced get() = target.profile == null
+}
+
+internal sealed interface CrossMergeDialog {
+    val attempt: CrossMergeAttempt
+    data class Fetching(override val attempt: CrossMergeAttempt) : CrossMergeDialog
+    data class Password(override val attempt: CrossMergeAttempt, val bytes: ByteArray) : CrossMergeDialog
+    data class Opening(override val attempt: CrossMergeAttempt) : CrossMergeDialog
+    data class Choose(override val attempt: CrossMergeAttempt, val copy: Long, val here: MergeProtection,
+                      val there: MergeProtection, val confirm: Boolean? = null, val losses: List<String> = emptyList()) : CrossMergeDialog
+    data class Saving(override val attempt: CrossMergeAttempt) : CrossMergeDialog
+}
+
+internal data class MergeProtection(val cost: String, val slots: List<String>) {
+    companion object {
+        fun read(rows: Array<String>): MergeProtection = MergeProtection(
+            "${rows[0]} MiB · ${rows[1]} passes · ${rows[2]} lanes",
+            rows.drop(3).chunked(3).map { (number, mode, id) -> "Slot $number · $mode · $id" },
+        )
+    }
+}
 
 internal class CommittedMerge(rows: Array<String>, val bytes: ByteArray?, val problems: List<String>) {
     val here = rows[0].toInt()

@@ -7,6 +7,7 @@
 //! `write` sets the given entries the way the app does and rewrites the
 //! file in place; a missing file is a new database named after it.
 
+use droid::vault::{Derived, Keep, MergeCopy};
 use droid::{Commit, EntryKind, Vault, field};
 use serde_json::{Map, Value, json};
 use std::{io::Read, path::Path};
@@ -90,6 +91,31 @@ fn main() {
 			std::io::stdin().read_to_end(&mut peer).unwrap();
 			let outcome = vault
 				.merge_and_save(&[&peer], 0, None, |encoded, _, _, _| {
+					write_atomic(path, encoded);
+					Ok(())
+				})
+				.unwrap();
+			assert!(
+				outcome.report.is_some(),
+				"Merge did not commit: {outcome:?}"
+			);
+		}
+		"merge-here" | "merge-there" => {
+			let mut peer = Vec::new();
+			std::io::stdin().read_to_end(&mut peer).unwrap();
+			let peer_password = std::env::var("KEPTINO_INTEROP_PEER_PASSWORD")
+				.expect("peer password for the interop fixture");
+			let peer = MergeCopy::open(&peer, peer_password.as_bytes(), &pepper_bytes, |_| {
+				Derived::Unavailable
+			})
+			.unwrap();
+			let keep = if command == "merge-here" {
+				Keep::Here
+			} else {
+				Keep::There
+			};
+			let outcome = vault
+				.merge_across_and_save(peer, keep, None, |encoded, _, _, _| {
 					write_atomic(path, encoded);
 					Ok(())
 				})

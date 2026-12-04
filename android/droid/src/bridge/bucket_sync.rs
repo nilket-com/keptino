@@ -25,6 +25,13 @@ fn digest(s: &str) -> Result<Digest> {
 	}
 	Ok(bytes)
 }
+
+fn digests(env: &mut JNIEnv, inputs: &JObjectArray) -> Result<Vec<Digest>> {
+	let count = env.get_array_length(inputs).map_err(jni_error)?;
+	(0..count)
+		.map(|index| digest(&member(env, inputs, index)?))
+		.collect()
+}
 fn summary(s: &str) -> Result<Summary> {
 	let mut parts = s.split(':');
 	let digest_value = digest(parts.next().ok_or(INVALID)?)?;
@@ -96,6 +103,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 	observations: JObjectArray,
 	pred: JString,
 	opened: JString,
+	inputs: JObjectArray,
 ) -> jobjectArray {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let local = if local.is_null() {
@@ -120,12 +128,13 @@ pub extern "system" fn Java_com_keptino_app_Core_syncDecide(
 				found: found(&member(env, &observations, i)?)?,
 			});
 		}
+		let merge_inputs = digests(env, &inputs)?;
 		let decision = sync::decide(
 			local,
 			History {
 				predecessor,
 				floor,
-				..History::default()
+				merge_inputs: &merge_inputs,
 			},
 			&buckets,
 		);
@@ -183,6 +192,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 	observation: JString,
 	pred: JString,
 	local: JString,
+	inputs: JObjectArray,
 ) -> jni::sys::jstring {
 	guard(&mut env, std::ptr::null_mut(), |env| {
 		let verified = verified(&string(env, &seen)?)?;
@@ -192,8 +202,10 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 		} else {
 			Some(digest(&string(env, &pred)?)?)
 		};
+		let merge_inputs = digests(env, &inputs)?;
 		if !local.is_null()
 			&& let Found::Object(held) = &found
+			&& !merge_inputs.contains(&held.digest)
 			&& sync::not_behind(held, &summary(&string(env, &local)?)?)
 		{
 			let result = if sync::hold_line(verified, held.digest).is_some() {
@@ -208,6 +220,7 @@ pub extern "system" fn Java_com_keptino_app_Core_syncWriteDecision(
 			&found,
 			History {
 				predecessor,
+				merge_inputs: &merge_inputs,
 				..History::default()
 			},
 		) {

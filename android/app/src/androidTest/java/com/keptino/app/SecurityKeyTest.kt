@@ -25,6 +25,7 @@ class SecurityKeyTest {
         private val sink = socket.getOutputStream().bufferedWriter()
         private val keys = ArrayDeque<Pair<String, Int>>()
         val pins = mutableListOf<ByteArray>()
+        var prompt = ""
         var enteredPin = "1234"
         fun useKey(link: String, index: Int) { keys.addLast(link to index) }
         private fun command(line: String): String {
@@ -36,6 +37,7 @@ class SecurityKeyTest {
             command("$link $index")
             return if (link == "usb") 1 else 2
         }
+        override fun purpose(message: String) { prompt = message }
         override fun write(packet: ByteArray) { command("write " + packet.toHexString()) }
         override fun read() = command("read").hexToByteArray()
         override fun apdu(request: ByteArray) = command("apdu " + request.toHexString()).hexToByteArray()
@@ -55,6 +57,9 @@ class SecurityKeyTest {
                 val h = openFile(file, "vaultfido")
                 try { assertEquals(2, Core.keySlots(h).size) } finally { Core.close(h) }
             }
+            peer.useKey("nfc", 2)
+            val copy = Core.openCopy(file, password, pepper, peer)
+            try { assertEquals("Merge with this copy", peer.prompt) } finally { Core.close(copy) }
             peer.useKey("nfc", 3)
             assertThrows(RuntimeException::class.java) { openFile(file, "vaultfido") }
             peer.useKey("usb", 1)
@@ -105,6 +110,48 @@ class SecurityKeyTest {
                 assertTrue(peer.pins.isNotEmpty() && peer.pins.all { pin -> pin.all { it == 0.toByte() } })
             } finally { Core.close(handle) }
         }
+    }
+
+    @Test fun malformedMergeEvidenceHoldsASameSaltSlotFork() = kotlinx.coroutines.runBlocking {
+        val port = InstrumentationRegistry.getArguments().getString("port")
+        org.junit.Assume.assumeNotNull(port)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val storage = VaultStorage(context)
+        val name = "slot-fork-" + java.util.UUID.randomUUID()
+        val password = "correct horse battery staple".toByteArray()
+        val pepper = "3cd9546c0999a233094b17ca466b70e94cb3dc10cdf9a718d35ad025c4da2ae1".hexToByteArray()
+        val base = file
+        val fork = Peer(port!!.toInt()).use { peer ->
+            peer.useKey("usb", 1)
+            val original = Core.open(name, password, pepper, base, null, 4096, peer)
+            try {
+                peer.useKey("usb", 1); peer.useKey("nfc", 3)
+                val changed = Core.prepareKeys(original, base, password, pepper, 0, false, peer)
+                try { Core.save(changed) } finally { Core.close(changed) }
+            } finally { Core.close(original) }
+        }
+        val local = BucketStamp.of(base)
+        val other = BucketStamp.of(fork)
+        assertEquals(local.salt, other.salt)
+        assertNotEquals(Core.protection(base), Core.protection(fork))
+        storage.write(name, base)
+        java.io.File(storage.file(name).path + ".merge").writeText("damaged")
+        val profile = BucketProfile("test-s3", "aws", "test", "us-east-1", "key", "secret")
+        storage.writeBucketRecord(name, profile.name, BucketRecord(other.digest, BucketStatus.Synced, "fixture"))
+        var writes = 0
+        val remote = object : VaultRemote {
+            override val label = "fixture"
+            override fun fetch(name: String) = RemoteObject(fork, "\"1\"")
+            override fun put(name: String, bytes: ByteArray, previous: RemoteObject): Boolean { writes++; return true }
+        }
+        val group = BucketSync(name, Settings(pepper, listOf(profile), profile.name, mapOf(name to setOf(profile.name))), storage) { remote }
+        val decision = group.inspect(base, local.revision, false) { true }
+        assertFalse(decision.fork)
+        assertEquals(listOf(local), decision.choices.map { it.stamp })
+        group.opened(decision.choices.single(), decision, false, false)
+        group.publishProbed(base, group.probeSave(base) { true }) { true }
+        assertEquals(0, writes)
+        assertEquals(DAMAGED_MERGE_EVIDENCE, group.rows.single().detail)
     }
 
     @Test fun cancelDuringUsbReadSendsCancelAndEndsUnlock() {

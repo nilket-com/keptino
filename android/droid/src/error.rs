@@ -7,6 +7,7 @@ pub enum Error {
 	Corrupt(&'static str),
 	/// Authentication failed: wrong password or pepper, or altered data.
 	Decryption,
+	MergePassword,
 	/// None of the candidate's security-key slots could be opened.
 	SecurityKeyUnavailable,
 	DifferentVault,
@@ -34,6 +35,7 @@ impl fmt::Display for Error {
 		match self {
 			Error::Corrupt(what) => write!(f, "Corrupt vault: {what}."),
 			Error::Decryption => write!(f, "Decryption failure."),
+			Error::MergePassword => f.write_str("That password does not open this copy."),
 			Error::SecurityKeyUnavailable => write!(f, "Security key unavailable."),
 			Error::DifferentVault => write!(
 				f,

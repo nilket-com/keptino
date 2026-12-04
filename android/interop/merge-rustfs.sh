@@ -95,3 +95,33 @@ for name in ("android", "linux-on-android", "android-on-linux"):
     assert entries(name) == expected, name
 print("Both heads merged their independent forks through RustFS and open both results.")
 PYTHON
+
+changed='interop changed password'
+for keep in here there; do
+	# The phone edits its old copy while Linux changes the password and uploads.
+	cp "$work/android.fork" "$phone"
+	cp "$work/linux.fork" "$local"
+	rm -f "$conf/vault.revision" "$conf/vault.writer" "$conf/vault.keptino.rekey"
+	: >"$conf/vault.storage"
+	printf '%s' "$changed" | run_linux "$work/linux" rotate
+	base64 -w 0 "$local" | aws -X PUT --data-binary @- "$object"
+	aws "$object" | base64 -d >"$work/android.peer"
+	KEPTINO_INTEROP_PEER_PASSWORD="$changed" run_android "merge-$keep" "$phone" <"$work/android.peer"
+	aws "$object" | base64 -d | cmp "$work/android.peer" -
+	cp "$phone" "$verify/vault.keptino"
+	rm -f "$verify/vault.revision" "$verify/vault.writer"
+	selected=$password
+	[[ $keep != there ]] || selected=$changed
+	env HOME="$work/verify" PATH="$work/bin:$PATH" "$target/debug/linux-vault" read vault "$selected" >"$work/cross-$keep.json"
+done
+python3 - "$work" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+for keep in ("here", "there"):
+    entries = json.loads((directory / f"cross-{keep}.json").read_text())
+    assert sorted(row["name"] for row in entries) == ["android edit", "base", "linux edit"]
+print("Linux opened both Android results after a password change and found both edits.")
+PYTHON
