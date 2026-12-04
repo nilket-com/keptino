@@ -114,6 +114,8 @@ private fun DisplacedCopy(vm: VaultViewModel, stamp: BucketStamp, authenticate: 
     Text("Displaced copy", style = MaterialTheme.typography.titleMedium)
     Text("Revision ${stamp.revision} · ${stamp.displayTime}")
     Text(stamp.digest)
+    if (vm.canMergeDisplaced) TextButton(enabled = !vm.busy && !vm.dirty && !vm.editing,
+        onClick = { vm.mergeDisplaced(stamp.digest) }) { Text("Merge into this vault") }
     TextButton(enabled = !vm.busy, onClick = { keep = true }) { Text("Keep as a new vault") }
     TextButton(enabled = !vm.busy, onClick = { discard = true }) { Text("Discard displaced copy") }
     if (keep) AlertDialog(onDismissRequest = { keep = false }, title = { Text("Keep as a new vault") },

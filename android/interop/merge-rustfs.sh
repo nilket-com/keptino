@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Both heads merge the other's independently saved fork fetched through RustFS.
+set -euo pipefail
+if [[ ${KEPTINO_HEAVY_ENTRY:-} != "$$" ]]; then
+	exec "$(dirname -- "$0")/../../ci/heavy" bash "$0" "$@"
+fi
+cd "$(dirname "$0")/../.."
+
+work=$(mktemp -d)
+pid=
+cleanup() {
+	if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+	rm -rf -- "$work"
+}
+trap cleanup EXIT
+conf=$work/linux/.config/keptino
+mkdir -p "$conf" "$work/volume" "$work/bin" "$work/android" "$work/verify/.config/keptino"
+password='interop test pass'
+pepper=$(python3 -c 'print("ab"*32)')
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+access=rustfsadmin
+secret=rustfsadmin
+bucket=android-merge-interop
+endpoint="http://127.0.0.1:$port"
+RUSTFS_ACCESS_KEY=$access RUSTFS_SECRET_KEY=$secret rustfs --address "127.0.0.1:$port" \
+	--region us-east-1 "$work/volume" >"$work/rustfs.log" 2>&1 &
+pid=$!
+aws() {
+	curl --fail --silent --show-error --max-time 30 --aws-sigv4 'aws:amz:us-east-1:s3' \
+		-u "$access:$secret" "$@"
+}
+for _ in $(seq 100); do
+	if aws -X PUT "$endpoint/$bucket" > /dev/null 2>"$work/curl.err"; then break; fi
+	if ! kill -0 "$pid" 2>/dev/null; then cat "$work/rustfs.log"; exit 1; fi
+	sleep .1
+done
+aws "$endpoint/$bucket" >/dev/null
+
+cargo build --quiet --locked -p interop
+target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+cat >"$work/bin/systemd-creds" <<'CREDS'
+#!/bin/sh
+exec cat "$4"
+CREDS
+chmod +x "$work/bin/systemd-creds"
+printf '%s\n' "$pepper" >"$conf/pepper.cred"
+printf 's3\n' >"$conf/storage-provider"
+printf '%s\0%s\0us-east-1\0%s\0%s' "$endpoint" "$bucket" "$access" "$secret" >"$conf/s3.cred"
+run_linux() {
+	local test_home=$1 action=$2
+	env HOME="$test_home" PATH="$work/bin:$PATH" "$target/debug/linux-vault" "$action" vault "$password"
+}
+run_android() { "$target/debug/android-vault" "$1" "$2" "$password" "$pepper" 4096; }
+
+object=$endpoint/$bucket/vault.keptino
+local=$conf/vault.keptino
+phone=$work/android/vault.keptino
+printf '[{"name":"base","password":"base secret"}]' | run_linux "$work/linux" create
+aws "$object" | base64 -d >"$phone"
+cmp "$local" "$phone"
+: >"$conf/vault.storage"
+printf '[{"name":"linux edit","password":"linux secret"}]' | run_linux "$work/linux" write
+printf '[{"name":"android edit","password":"android secret"}]' | run_android write "$phone"
+cp "$local" "$work/linux.fork"
+cp "$phone" "$work/android.fork"
+
+base64 -w 0 "$work/android.fork" | aws -X PUT --data-binary @- "$object"
+printf 's3\n' >"$conf/vault.storage"
+run_linux "$work/linux" read >"$work/linux.json"
+aws "$object" | base64 -d | cmp "$work/android.fork" -
+
+base64 -w 0 "$work/linux.fork" | aws -X PUT --data-binary @- "$object"
+aws "$object" | base64 -d >"$work/android.peer"
+run_android merge "$phone" <"$work/android.peer"
+run_android read "$phone" >"$work/android.json"
+run_android read "$local" >"$work/linux-on-android.json"
+verify=$work/verify/.config/keptino
+cp "$conf/pepper.cred" "$verify/"
+cp "$phone" "$verify/vault.keptino"
+run_linux "$work/verify" read >"$work/android-on-linux.json"
+python3 - "$work" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+def entries(name):
+    return sorted(json.loads((directory / f"{name}.json").read_text()), key=lambda row: row["name"])
+
+expected = entries("linux")
+assert [(row["name"], row["password"]) for row in expected] == [
+    ("android edit", "android secret"), ("base", "base secret"), ("linux edit", "linux secret")
+]
+for name in ("android", "linux-on-android", "android-on-linux"):
+    assert entries(name) == expected, name
+print("Both heads merged their independent forks through RustFS and open both results.")
+PYTHON

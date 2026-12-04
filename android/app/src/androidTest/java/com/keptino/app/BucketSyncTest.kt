@@ -26,7 +26,9 @@ class BucketSyncTest {
         var writes = 0
         var online = true
         var beforePut: () -> Unit = {}
+        var beforeFetch: () -> Unit = {}
         override fun fetch(name: String): RemoteObject {
+            beforeFetch()
             reads++
             check(online) { "Disconnected" }
             return RemoteObject(bytes, "\"$writes\"")
@@ -66,6 +68,208 @@ class BucketSyncTest {
         sync.opened(decision.choices.first(), decision, false, false)
     }
 
+    @Test fun saveKeepsTheFirstGenerationAndUploadsWithTheProbedPreconditions() = kotlinx.coroutines.runBlocking {
+        val group = session()
+        val base = edit()
+        group.enable(r2, base) { true }
+        group.enable(b2, base) { true }
+        val other = edit(base)
+        val backblaze = remotes.getValue(b2)
+        val conditional = remotes.getValue(r2)
+        conditional.bytes = other
+        val handle = Core.open(vault, password, pepper, base, null, 4096)
+        try {
+            val local = storage.save(vault, handle, 1uL)
+            val probed = group.probeSave(local) { true }
+            assertEquals(listOf(r2), group.mergeChoices(probed).map { it.profile })
+            val merged = storage.mergeAndCommit(vault, handle, listOf(other), 0, MergeBase.Save(local, 2uL),
+                admit = {}, recordPeers = group::recordMerged)
+            val bytes = checkNotNull(merged.bytes)
+            assertArrayEquals(local, java.io.File(storage.file(vault).path + ".1").readBytes())
+            assertEquals(3uL, storage.revisionFloor(vault))
+            assertEquals(BucketStamp.of(other).digest, storage.bucketRecords(vault).getValue(r2.name).verified)
+            // Backblaze changes while the other target is being considered.
+            val competing = edit(other)
+            backblaze.bytes = competing
+            group.publishProbed(bytes, probed) { true }
+            assertArrayEquals(competing, backblaze.bytes)
+            assertEquals(BucketStatus.Conflict, group.rows.first { it.profile == b2 }.status)
+            assertArrayEquals(bytes, conditional.bytes)
+            assertEquals(BucketStatus.Synced, group.rows.first { it.profile == r2 }.status)
+        } finally { Core.close(handle) }
+    }
+
+    @Test fun ordinaryBackblazeSaveRechecksAfterWaitingForAnotherBucket() = kotlinx.coroutines.runBlocking {
+        val group = session()
+        val base = edit()
+        val next = edit(base)
+        group.enable(b2, base) { true }
+        group.enable(r2, base) { true }
+        val b2Remote = remotes.getValue(b2)
+        val competing = edit(base)
+        val b2Fetched = java.util.concurrent.CountDownLatch(1)
+        b2Remote.beforeFetch = { b2Fetched.countDown() }
+        remotes.getValue(r2).beforeFetch = {
+            check(b2Fetched.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        }
+        val probed = group.probeSave(next) { true }
+        assertTrue(group.mergeChoices(probed).isEmpty())
+        b2Remote.bytes = competing
+        group.publishProbed(next, probed) { true }
+        assertArrayEquals(competing, b2Remote.bytes)
+        assertEquals(1, b2Remote.writes)
+        assertArrayEquals(next, remotes.getValue(r2).bytes)
+    }
+
+    @Test fun reopeningDoesNotOfferAnUnopenedMergeInputForReplacement() = kotlinx.coroutines.runBlocking {
+        val base = edit()
+        val remote = edit(base)
+        val local = edit(edit(base))
+        val group = session()
+        group.enable(r2, base) { true }
+        remotes.getValue(r2).bytes = remote
+        group.probeSave(local) { true }
+        group.holdMerge(BucketStamp.of(remote).digest, false, "This copy could not be opened.")
+        val reopened = session()
+        val decision = reopened.inspect(local, BucketStamp.of(local).revision, false) { true }
+        reopened.opened(decision.choices.first(), decision, false, false)
+        assertFalse(reopened.canReviewMerge(r2))
+        assertFalse(reopened.canReplace(r2, BucketStamp.of(local)))
+    }
+
+    @Test fun aNewBucketCopyDoesNotInheritAnOlderMergeHold() = kotlinx.coroutines.runBlocking {
+        val base = edit()
+        val local = edit(base)
+        val group = session()
+        group.enable(r2, base) { true }
+        val inaccessible = edit(base)
+        val bucket = remotes.getValue(r2)
+        bucket.bytes = inaccessible
+        group.probeSave(local) { true }
+        group.holdMerge(BucketStamp.of(inaccessible).digest, false, "This copy could not be opened.")
+        assertFalse(group.canReviewMerge(r2))
+        assertNotNull(storage.bucketRecords(vault).getValue(r2.name).mergeHold)
+
+        val replacement = edit(edit(base))
+        bucket.bytes = replacement
+        group.publishAll(local) { true }
+        assertEquals(BucketStatus.Conflict, group.rows.single { it.profile == r2 }.status)
+        assertTrue(group.canReviewMerge(r2))
+        assertTrue(group.canReplace(r2, BucketStamp.of(local)))
+        assertNull(storage.bucketRecords(vault).getValue(r2.name).mergeHold)
+        assertArrayEquals(replacement, bucket.bytes)
+    }
+
+    @Test fun resolvedForkLeavesAnUninvolvedBehindBucketEligibleForTheNextSave() = kotlinx.coroutines.runBlocking {
+        val base = edit()
+        val local = edit(base)
+        val peer = edit(edit(base))
+        val group = session()
+        group.enable(b2, base) { true }
+        group.enable(r2, base) { true }
+        remotes.getValue(b2).bytes = peer
+        val decision = group.inspect(local, BucketStamp.of(local).revision, false) { true }
+        val phone = decision.mergeCandidates.single { it.profile == null }
+        assertTrue(decision.settled(phone.stamp)[1].startsWith("behind:"))
+        group.opened(phone, decision.copy(fork = true), false, false,
+            setOf(BucketStamp.of(peer).digest), resolvedFork = true)
+        assertEquals(BucketStatus.Pending, group.rows.single { it.profile == r2 }.status)
+        val saved = edit(local)
+        group.publishAll(saved, pendingOnly = true) { true }
+        assertArrayEquals(saved, remotes.getValue(r2).bytes)
+        assertArrayEquals(peer, remotes.getValue(b2).bytes)
+    }
+
+    @Test fun aBucketChangedSinceTheProbeIsRefusedBeforeUnlockCanMerge() = kotlinx.coroutines.runBlocking {
+        val base = edit()
+        val local = edit(base)
+        val group = session()
+        group.enable(r2, base) { true }
+        remotes.getValue(r2).bytes = edit(edit(base))
+        val decision = group.inspect(local, BucketStamp.of(local).revision, false) { true }
+        val choice = decision.mergeCandidates.single { it.profile == r2.name }
+        remotes.getValue(r2).bytes = edit(edit(base))
+        val failure = assertThrows(IllegalStateException::class.java) { group.candidate(choice, local) }
+        assertTrue(failure.message.orEmpty().contains("vault changed while opening"))
+    }
+
+    @Test fun switchOffBeforeMergeDropsTheProbedCopy() = kotlinx.coroutines.runBlocking {
+        val group = session()
+        val base = edit()
+        group.enable(r2, base) { true }
+        remotes.getValue(r2).bytes = edit(base)
+        val probed = group.probeSave(edit(base)) { true }
+        assertEquals(listOf(r2), group.mergeChoices(probed).map { it.profile })
+        group.update(settings.copy(selections = mapOf(vault to setOf(b2.name))))
+        assertTrue(group.mergeChoices(probed).isEmpty())
+    }
+
+    @Test fun canceledCommitWritesNothingAndDoesNotSwapTheHandle() {
+        val base = edit()
+        val local = edit(base)
+        val peer = edit(base)
+        storage.write(vault, local)
+        val handle = Core.open(vault, password, pepper, local, null, 4096)
+        try {
+            val canceled = IllegalStateException("locked before admission")
+            val result = runCatching {
+                storage.mergeAndCommit(vault, handle, listOf(peer), 0, MergeBase.Save(local, 2uL),
+                    admit = { throw canceled })
+            }
+            assertSame(canceled, result.exceptionOrNull())
+            assertArrayEquals(local, storage.read(vault))
+            assertEquals(2L, Core.revision(handle))
+            val merged = storage.mergeAndCommit(vault, handle, listOf(peer), 0, MergeBase.Save(local, 2uL),
+                admit = {}, recordPeers = { listOf("could not update a bucket record") })
+            assertArrayEquals(merged.bytes, storage.read(vault))
+            assertEquals(listOf("could not update a bucket record"), merged.problems)
+            assertEquals(3L, Core.revision(handle))
+        } finally { Core.close(handle) }
+    }
+
+    @Test fun mergeInstallsWhenLocalFileIsAbsentOrPreservesDamagedBytes() {
+        val base = edit()
+        val first = edit(base)
+        val second = edit(base)
+        for (damaged in listOf(false, true)) {
+            val name = "$vault-$damaged"
+            val invalid = ByteArray(32) { 42 }
+            if (damaged) storage.write(name, invalid)
+            val observed = storage.observed(name)
+            val handle = Core.open(name, password, pepper, first, null, 4096)
+            try {
+                val merged = storage.mergeAndCommit(name, handle, listOf(second), 0, MergeBase.Unlock(observed), admit = {})
+                assertArrayEquals(merged.bytes, storage.read(name))
+                assertFalse(java.io.File(storage.file(name).path + ".1").exists())
+                val savedDamage = java.io.File(storage.file(name).path + ".damaged")
+                if (damaged) assertArrayEquals(invalid, savedDamage.readBytes())
+                else assertFalse(savedDamage.exists())
+            } finally { Core.close(handle) }
+        }
+    }
+
+    @Test fun displacedMergePinsTheInputAndRemovesItOnlyAfterInstalling() {
+        val base = edit()
+        val local = edit(base)
+        val peer = edit(base)
+        val digest = BucketStamp.of(peer).digest
+        storage.write(vault, local)
+        val displaced = java.io.File(storage.file(vault).path + ".displaced")
+        displaced.writeBytes(edit(base))
+        val handle = Core.open(vault, password, pepper, local, null, 4096)
+        try {
+            val committed = MergeBase.Save(local, 2uL)
+            assertThrows(IllegalStateException::class.java) {
+                storage.mergeAndCommit(vault, handle, listOf(peer), 0, committed, digest, admit = {})
+            }
+            assertArrayEquals(local, storage.read(vault))
+            displaced.writeBytes(peer)
+            val merged = storage.mergeAndCommit(vault, handle, listOf(peer), 0, committed, digest, admit = {})
+            assertArrayEquals(merged.bytes, storage.read(vault))
+            assertFalse(displaced.exists())
+        } finally { Core.close(handle) }
+    }
+
     @Test fun repairedFileStaysSyncedAndTheNextSaveReachesTheBucket() = kotlinx.coroutines.runBlocking {
         val original = edit()
         val group = session()
@@ -94,7 +298,7 @@ class BucketSyncTest {
         val backup = remotes.getValue(r2)
         s.enable(b2, original) { true }
         s.enable(r2, original) { true }
-        assertEquals(2, home.reads)
+        assertEquals(3, home.reads)
         s.enable(r2, original) { true }
         assertEquals(1, backup.writes)
         backup.online = false

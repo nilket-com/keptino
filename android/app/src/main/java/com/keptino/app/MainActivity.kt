@@ -495,7 +495,8 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
     }
     if (deletableName != null && confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false },
         title = { Text("Delete '$deletableName'?") },
-        text = { Text("Save the vault to make this deletion permanent.") },
+        text = { Text(if (vm.siblings.isNotEmpty() || vm.siblingProblem != null) "This deletes its other versions too. Save the vault to make this deletion permanent."
+            else "Save the vault to make this deletion permanent.") },
         confirmButton = { TextButton(onClick = { confirmDelete = false; vm.deleteEntry(deletableName) }) { Text("Delete") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } })
     if (vm.unlocked && confirmLock) AlertDialog(onDismissRequest = { confirmLock = false }, title = { Text("Discard unsaved changes?") },

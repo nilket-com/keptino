@@ -19,6 +19,9 @@ use libkeptino::{
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
+
+mod merging;
+pub use merging::{MergeInput, MergeOutcome, MergeResult, protection};
 /// Where an opened database came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -71,6 +74,9 @@ pub struct Vault {
 	source: Source,
 	pub uploads_paused: bool,
 	cost: KdfParams,
+	base_digest: Option<libkeptino::sync::Digest>,
+	sibling_selection: Option<merging::SiblingSelection>,
+	next_sibling_selector: u64,
 }
 
 fn unlock_error(err: UnlockError<Error>) -> Error {
@@ -135,6 +141,8 @@ impl Vault {
 		resolve: impl FnMut(&Candidate<'_>) -> Derived<Zeroizing<[u8; 32]>, Error>,
 	) -> Result<Self> {
 		let parse = |file: &[u8]| Envelope::parse(file, default_cost).map_err(Error::from);
+		let local_digest = local.map(libkeptino::sync::digest);
+		let remote_digest = remote.map(libkeptino::sync::digest);
 		let local = local.map(parse);
 		let remote = remote.map(parse);
 		// A copy that fails to parse is set aside and the other one opened,
@@ -161,14 +169,20 @@ impl Vault {
 			Self::deriver(password, pepper, resolve, &mut roaming),
 		)
 		.map_err(unlock_error)?;
-		Self::from_opened(
+		let mut opened = Self::from_opened(
 			db_name,
 			unlocked.database,
 			unlocked.source,
 			unlocked.cost,
 			uploads_paused || unlocked.caution.is_some(),
 			roaming,
-		)
+		)?;
+		opened.base_digest = match opened.source {
+			Source::New => None,
+			Source::Local => local_digest,
+			Source::Remote => remote_digest,
+		};
+		Ok(opened)
 	}
 
 	pub(crate) fn open_candidates(
@@ -263,6 +277,9 @@ impl Vault {
 			source,
 			uploads_paused,
 			cost,
+			base_digest: None,
+			sibling_selection: None,
+			next_sibling_selector: 0,
 		})
 	}
 
@@ -326,6 +343,7 @@ impl Vault {
 					known => known.text().unwrap_or(""),
 				}
 				.to_owned(),
+				row.siblings.to_string(),
 			]);
 		});
 		out
@@ -368,6 +386,7 @@ impl Vault {
 		self.opened_name = found
 			.as_ref()
 			.map(|entry| Zeroizing::new(entry.get_name().to_owned()));
+		self.sibling_selection = None;
 		self.working = found.unwrap_or_default();
 		is_found
 	}
@@ -392,6 +411,7 @@ impl Vault {
 
 	pub fn clear(&mut self) {
 		self.opened_name = None;
+		self.sibling_selection = None;
 		self.working = PasswordEntry::new();
 	}
 
@@ -415,6 +435,7 @@ impl Vault {
 			return Ok(false);
 		}
 		self.opened_name = None;
+		self.sibling_selection = None;
 		self.working = blank;
 		Ok(true)
 	}
@@ -497,6 +518,7 @@ impl Vault {
 				return Err(Error::Invalid("Checklist is read-only."));
 			}
 		}
+		self.sibling_selection = None;
 		self.working.set_checklist(&items);
 		Ok(true)
 	}
@@ -697,6 +719,7 @@ impl Vault {
 			return Commit::DifferentKind;
 		}
 		self.opened_name = Some(opened);
+		self.sibling_selection = None;
 		if let Some(created) = created {
 			self.working = created;
 		}
@@ -711,7 +734,9 @@ impl Vault {
 		if self.revision() == u64::MAX {
 			return Err(Error::Invalid("revision exhausted"));
 		}
-		Ok(self.database.encode(false, self.cost)?)
+		let bytes = self.database.encode(false, self.cost)?;
+		self.set_base_digest(libkeptino::sync::digest(&bytes));
+		Ok(bytes)
 	}
 	pub(crate) fn save_with_writer(
 		&mut self,
@@ -721,7 +746,9 @@ impl Vault {
 		if self.revision() == u64::MAX {
 			return Err(Error::Invalid("revision exhausted"));
 		}
-		self.database.save_with(false, self.cost, writer, persist)
+		let bytes = self.database.save_with(false, self.cost, writer, persist)?;
+		self.set_base_digest(libkeptino::sync::digest(&bytes));
+		Ok(bytes)
 	}
 }
 
@@ -1512,7 +1539,7 @@ mod tests {
 		let mut vault = open(Some(&vault.save().unwrap()), None).unwrap();
 		assert_eq!(
 			vault.list_rows(),
-			["mail", "alice", "work,finance", "1", ""]
+			["mail", "alice", "work,finance", "1", "", "0"]
 		);
 		assert_eq!(vault.find_names("WORK"), Vec::<String>::new());
 		assert_eq!(vault.find_names("AIL"), ["mail"]);

@@ -37,7 +37,14 @@ const val MAX_METADATA_BYTES = 64 * 1024
 
 internal fun validVaultName(name: String) = name.isNotEmpty() && '/' !in name && '\u0000' !in name
 
-class VaultStorage(private val context: Context) {
+internal enum class MergeCheckpoint { Admitted, BeforeReadback, BeforeAcceptRevision }
+
+class VaultStorage internal constructor(
+    private val context: Context,
+    private val mergeCheckpoint: (MergeCheckpoint) -> Unit,
+) {
+    constructor(context: Context) : this(context, {})
+
     internal companion object {
         @Volatile var settingsVersion = 0L
             private set
@@ -354,6 +361,8 @@ class VaultStorage(private val context: Context) {
         adopt(name, expected, winner)
     }
 
+    internal fun displacedForMerge(name: String, digest: String) = synchronized(revisionLock) { pinned(name, digest) }
+
     private fun pinned(name: String, digest: String): ByteArray {
         val bytes = readDisplaced(name)
         check(bytes != null && BucketStamp.of(bytes).digest == digest) { "The displaced copy changed. Review it again." }
@@ -428,11 +437,7 @@ class VaultStorage(private val context: Context) {
         if (create) requireUnusedName(name)
         check(previous >= revisionFloor(name)) { "Another session saved this vault. Reopen before saving." }
         val writer = File(context.filesDir, "$name.writer")
-        val last = try {
-            if (Files.isRegularFile(writer.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) && writer.length() == 16L) {
-                writer.inputStream().use { it.readBounded(16, "Writer file").takeIf { bytes -> bytes.size == 16 } }
-            } else null
-        } catch (_: IOException) { null }
+        val last = writerStamp(name)
         var revision = previous
         val bytes = Core.saveWithWriter(handle, last) { encoded, next, saved ->
             beforeCommit(encoded)
@@ -453,6 +458,76 @@ class VaultStorage(private val context: Context) {
             throw UnverifiedVaultSave(failure)
         }
         bytes
+    }
+
+    internal fun writerStamp(name: String): ByteArray? {
+        val writer = File(file(name).parentFile, "$name.writer")
+        return try {
+            if (Files.isRegularFile(writer.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) && writer.length() == 16L) {
+                writer.inputStream().use { it.readBounded(16, "Writer file").takeIf { bytes -> bytes.size == 16 } }
+            } else null
+        } catch (_: IOException) { null }
+    }
+
+    internal fun mergeAndCommit(
+        name: String, handle: Long, copies: List<ByteArray>, here: Int,
+        base: MergeBase, displacedDigest: String? = null,
+        admit: () -> Unit, recordPeers: (List<MergeInput>) -> List<String> = { emptyList() }
+    ): CommittedMerge = synchronized(revisionLock) {
+        var encoded: ByteArray? = null
+        val problems = mutableListOf<String>()
+        val result = Core.mergeAndSave(handle, copies.toTypedArray(), here, writerStamp(name)) { bytes, writer, counter, inputs ->
+            admit()
+            mergeCheckpoint(MergeCheckpoint.Admitted)
+            val opened = inputs.asList().chunked(3) { (index, revision, digest) ->
+                MergeInput(index.toInt(), revision.toULong(), digest)
+            }
+            val floor = revisionFloor(name)
+            val target = file(name)
+            val repair = VaultRepair(target)
+            val local = when (base) {
+                is MergeBase.Unlock -> {
+                    repair.checkGuard(base.observed)
+                    check(opened.all { it.revision >= floor }) { "The revision floor changed while unlocking. Unlock again." }
+                    base.observed
+                }
+                is MergeBase.Save -> {
+                    val current = repair.snapshot()
+                    check(current?.candidate.contentEquals(base.bytes) && current?.repaired == false) {
+                        "The local vault changed. Reopen before merging."
+                    }
+                    check(base.revision >= floor && opened.first().revision == base.revision) {
+                        "Another session saved this vault. Reopen before merging."
+                    }
+                    current
+                }
+            }
+            if (displacedDigest != null) pinned(name, displacedDigest)
+            if (writer != null) VaultRepair(File(target.parentFile, "$name.writer")).writeDurably(writer)
+            when {
+                local == null -> repair.writeDurably(bytes, create = true)
+                local.damaged -> repair.keepDamaged(local, bytes)
+                else -> {
+                    VaultRepair(File(target.path + ".1")).writeDurably(local.bytes)
+                    repair.writeDurably(bytes)
+                }
+            }
+            try {
+                mergeCheckpoint(MergeCheckpoint.BeforeReadback)
+                target.inputStream().use { verifyBytes(it, bytes) }
+                mergeCheckpoint(MergeCheckpoint.BeforeAcceptRevision)
+                acceptRevision(name, counter.toULong())
+            } catch (e: Exception) {
+                throw UnverifiedVaultSave(e)
+            }
+            problems += recordPeers(opened)
+            if (displacedDigest != null) {
+                try { discardDisplaced(name, displacedDigest) }
+                catch (e: Exception) { problems += "Could not remove ${displaced(name).name}: ${e.message.orEmpty()}" }
+            }
+            encoded = bytes
+        }
+        CommittedMerge(result, encoded, problems)
     }
 
     fun write(name: String, bytes: ByteArray) = synchronized(revisionLock) {

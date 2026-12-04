@@ -15,6 +15,7 @@ pub enum Error {
 		added: usize,
 	},
 	Bitcoin(String),
+	Merge(libkeptino::vault::MergeHold),
 	File(String),
 	SecurityKey(libkeptino::fido::ceremony::Failure),
 	/// A caller-supplied argument is unusable.
@@ -45,6 +46,7 @@ impl fmt::Display for Error {
 			),
 			Error::File(message) => write!(f, "Cannot read local vault: {message}"),
 			Error::Bitcoin(message) => f.write_str(message),
+			Error::Merge(error) => error.fmt(f),
 			Error::SecurityKey(failure) => write!(f, "{failure}"),
 			Error::Invalid(what) => write!(f, "Invalid argument: {what}."),
 			Error::Kdf(what) => write!(f, "Key derivation failure: {what}."),

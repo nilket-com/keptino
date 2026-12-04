@@ -1,5 +1,7 @@
 package com.keptino.app
 
+import android.view.View
+import android.widget.TextView
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.*
@@ -14,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.isSensitiveData
 import androidx.compose.ui.semantics.semantics
@@ -21,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -59,7 +63,7 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
     var rows by remember { mutableStateOf<List<EntryRow>?>(null) }
     var matches by remember(vm.query) { mutableStateOf<Set<String>?>(null) }
     val query = vm.query
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vm.entryRowsVersion) {
         try { rows = vm.rows() } catch (e: CancellationException) { throw e } catch (e: Exception) { vm.report(e.message ?: "Could not read the entry list") }
     }
     LaunchedEffect(query, rows) {
@@ -118,12 +122,14 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
                         }
                         Column(Modifier.weight(1f)) {
                             Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                            val subtitle = entry.username.ifBlank { if (entry.kind == EntryKind.Login) "" else entry.kind.label }
+                            val subtitle = if (entry.siblings > 0) "Changed on two devices"
+                                else entry.username.ifBlank { if (entry.kind == EntryKind.Login) "" else entry.kind.label }
                             if (subtitle.isNotBlank()) Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 color = N.muted, style = MaterialTheme.typography.bodySmall)
                         }
                         if (entry.name in vm.pendingNames) Readout("set", color = N.amber)
                         if (entry.weak) Readout("weak", color = N.amber)
+                        if (entry.siblings > 0) Readout("changed", color = N.amber)
                     }
                 }
             }
@@ -165,9 +171,13 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (vm.deletableName != null) ActionIcon(R.drawable.action_delete, "Delete entry", tint = N.rose, click = delete)
         }
+        if (vm.entryKind == EntryKind.Checklist && (vm.siblings.isNotEmpty() || vm.siblingProblem != null)) {
+            Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()).padding(16.dp)) { EntryVersions(vm) }
+        }
         if (vm.entryKind == EntryKind.Checklist) ChecklistEditor(vm, copy, Modifier.weight(1f))
         else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            EntryVersions(vm)
             when (vm.entryKind) {
                 EntryKind.Unknown -> UnknownEntry(vm)
                 EntryKind.Bitcoin -> BitcoinFields(vm)
@@ -232,6 +242,84 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             })
     }
     if (generator) GeneratorSheet(vm) { generator = false }
+}
+
+@Composable
+private fun EntryVersions(vm: VaultViewModel) {
+    vm.siblingProblem?.let { Readout(it, color = N.amber) }
+    if (vm.siblings.isEmpty()) return
+    var keepAs by remember(vm.shownSibling) { mutableStateOf<Long?>(null) }
+    var name by remember(keepAs) { mutableStateOf("") }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { keepAs = null }
+    Readout("Changed on two devices", color = N.amber)
+    for (version in vm.siblings) {
+        val selected = version.selector == vm.shownSibling
+        OutlinedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            TextButton(onClick = { vm.showSibling(version.selector) }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (version.thisDevice) "${version.date} · this device" else version.date)
+            }
+            if (selected) Column(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp)) {
+                for ((id, value) in version.fields) {
+                    Text("${versionLabel(id, version.kind)} · $value")
+                }
+                for (id in version.secrets) {
+                    val label = versionLabel(id, version.kind)
+                    val value = vm.revealedSibling?.takeIf { it.first == id }?.second
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, Modifier.weight(1f))
+                        TextButton(onClick = { vm.revealSibling(version.selector, id) }) {
+                            Text(if (value == null) "Reveal $label" else "Hide $label")
+                        }
+                    }
+                    if (value != null) key(value) { RevealedVersionField(value) }
+                }
+                TextButton(enabled = !vm.editing, onClick = { vm.settleSibling(version.selector, null) }) { Text("Keep this version") }
+                TextButton(enabled = !vm.editing, onClick = { keepAs = version.selector }) { Text("Keep as a new entry") }
+            }
+        }
+    }
+    keepAs?.let { selector ->
+        AlertDialog(onDismissRequest = { keepAs = null }, title = { Text("Keep as a new entry") },
+            text = { Input("New entry name", name, { name = it }) },
+            confirmButton = { TextButton(enabled = name.isNotEmpty(), onClick = {
+                keepAs = null
+                vm.settleSibling(selector, name)
+            }) { Text("Keep") } },
+            dismissButton = { TextButton(onClick = { keepAs = null }) { Text("Cancel") } })
+    }
+}
+
+@Composable
+private fun RevealedVersionField(value: ByteArray) {
+    val chars = remember { displayChars(value.copyOf(), numberWords = false) }
+    DisposableEffect(chars) { onDispose { chars.fill('\u0000') } }
+    AndroidView(
+        factory = { context -> TextView(context).apply {
+            setTextColor(N.cyan.toArgb())
+            textSize = 16f
+            isSaveEnabled = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            setTextIsSelectable(false)
+            setText(chars, 0, chars.size)
+        } },
+        onRelease = { it.text = "" },
+        update = {}
+    )
+}
+
+private fun versionLabel(field: Int, kind: EntryKind) = when (field) {
+    1 -> "Name"
+    2 -> "Username"
+    3 -> if (kind == EntryKind.Bitcoin) "Recovery phrase" else "Password"
+    4 -> if (kind == EntryKind.Bitcoin) "Passphrase" else "PIN"
+    5 -> if (kind == EntryKind.Checklist) "Checklist items" else "Note"
+    6 -> "URL"
+    7 -> "Tags"
+    11 -> "Descriptor"
+    12 -> "Fingerprint"
+    13 -> "Derivation path"
+    else -> "Field"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

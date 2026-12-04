@@ -2,6 +2,8 @@ package com.keptino.app
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -10,7 +12,9 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.util.UUID
+import java.util.zip.ZipInputStream
 
 @RunWith(AndroidJUnit4::class)
 class BucketForkTest {
@@ -31,87 +35,128 @@ class BucketForkTest {
         } finally { Core.close(handle) }
     }
     private fun input(label: String, value: String) {
-        compose.onNodeWithText(label).performScrollTo().performTextReplacement(value)
+        compose.onNodeWithText(label).scrollIfNeeded().performTextReplacement(value)
         closeSoftKeyboard()
     }
-    private fun click(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+    private fun SemanticsNodeInteraction.scrollIfNeeded(): SemanticsNodeInteraction {
+        if (!isDisplayed()) performScrollTo()
+        return this
+    }
+    private fun click(label: String) = compose.onNodeWithText(label).scrollIfNeeded().performClick()
     private fun waitFor(text: String) = compose.waitUntil(45_000) {
         compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
     }
-    private fun fork(foreign: Boolean, secondVault: Boolean = false, check: (ByteArray, BucketProfile, ByteArray) -> Unit) {
+    private fun fork(foreign: Boolean, secondVault: Boolean = false, nameClash: Boolean = false,
+                     check: (ByteArray, BucketProfile, ByteArray, VaultViewModel) -> Unit) {
         val settings = S3Fixture.settings(pepper)
         val profile = settings.default!!
         val remote = S3Remote(profile)
         val base = save(null, "base")
-        val local = save(base, "device-only entry")
-        val winner = save(save(if (foreign) null else base, "bucket-only entry"), "another entry")
+        val local = save(base, if (nameClash) "same name" else "device-only entry")
+        val winner = save(save(if (foreign) null else base, if (nameClash) "same name" else "bucket-only entry"), "another entry")
         val targets = mutableSetOf(profile.name)
-        if (secondVault) {
+        if (secondVault || nameClash) {
             val other = settings.profiles.single { it.provider == "r2" }
             targets.add(other.name)
             val bucket = S3Remote(other)
-            assertTrue(bucket.put(name, save(save(null, "separate vault"), "different salt"), bucket.fetch(name)))
+            val copy = if (nameClash) local else save(save(null, "separate vault"), "different salt")
+            assertTrue(bucket.put(name, copy, bucket.fetch(name)))
         }
         val enabled = settings.copy(selections = mapOf(name to targets))
         BucketSync(name, enabled, storage).enable(profile, base) { true }
         assertTrue(remote.put(name, winner, remote.fetch(name)))
         storage.acceptRevision(name, BucketStamp.of(local).revision) { storage.write(name, local) }
-        LegacySettings.write(context, enabled)
+        withSession(enabled) { _, vm -> check(local, profile, winner, vm) }
+    }
+
+    private fun withSession(settings: Settings, check: (ActivityScenario<MainActivity>, VaultViewModel) -> Unit) {
+        LegacySettings.write(context, settings)
         try {
-            ActivityScenario.launch(MainActivity::class.java).use {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var vm: VaultViewModel
+                scenario.onActivity { vm = ViewModelProvider(it)[VaultViewModel::class.java] }
                 waitFor("Vault name")
                 input("Vault name", name)
                 input("Master password", password)
                 click("Unlock")
                 credential.enterPin()
-                check(local, profile, winner)
+                check(scenario, vm)
             }
         } finally { LegacySettings.clear(context) }
     }
 
-    @Test fun oneUnlockKeepsTheDisplacedCopyUntilItHasANewName() = fork(false) { local, profile, winner ->
-        waitFor("Opened the newest copy")
-        compose.onNodeWithText("bucket-only entry").assertExists()
-        assertArrayEquals(winner, storage.read(name))
-        val stamp = BucketStamp.of(local)
-        assertEquals(stamp, storage.displacedStamp(name))
-        compose.onNodeWithContentDescription("Vault actions").performClick()
+    private fun icon(label: String) = compose.onNodeWithContentDescription(label).scrollIfNeeded().performClick()
+
+    private fun showStorage() {
+        icon("Vault actions")
         compose.onNodeWithText("Storage").performClick()
-        waitFor("Displaced copy")
-        compose.onNodeWithText(stamp.digest).assertExists()
-        fun keep(fresh: String) {
-            click("Keep as a new vault")
-            compose.onNodeWithText("New vault name").performTextReplacement(fresh)
-            closeSoftKeyboard()
-            compose.onNodeWithText("Keep").performClick()
-            credential.enterPin()
-        }
-        keep(name)
-        waitFor("Storage switches already exist")
-        assertEquals(stamp, storage.displacedStamp(name))
-        assertArrayEquals(winner, storage.read(name))
-        val fresh = "$name-kept"
-        keep(fresh)
-        credential.enterPin()
-        waitFor("Kept as $fresh")
+        waitFor("Storage")
+    }
+
+    private fun finishSave() = compose.waitUntil(45_000) {
+        compose.onAllNodesWithText("Saved locally", substring = true)
+            .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+    }
+
+    @Test fun unlockMergesBothCopiesWithoutWritingTheBucket() = fork(false) { local, profile, winner, _ ->
+        waitFor("Merged with")
+        compose.onNodeWithText("device-only entry").assertExists()
+        compose.onNodeWithText("bucket-only entry").assertExists()
+        assertArrayEquals(local, java.io.File(storage.file(name).path + ".1").readBytes())
+        assertArrayEquals(winner, S3Remote(profile).fetch(name).bytes)
         assertNull(storage.displacedStamp(name))
-        assertArrayEquals(local, storage.read(fresh))
-        assertArrayEquals(winner, storage.read(name))
-        assertEquals(BucketStamp.of(winner).revision, storage.revisionFloor(name))
-        assertNull(S3Remote(profile).fetch(fresh).bytes)
-        compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
+        val combined = storage.read(name)!!
+        val record = storage.bucketRecords(name).getValue(profile.name)
+        assertEquals(BucketStamp.of(winner).digest, record.verified)
+        assertEquals(BucketStamp.of(winner).revision + 1uL, storage.revisionFloor(name))
         compose.onNodeWithContentDescription("Lock").performClick()
-        input("Vault name", fresh)
         input("Master password", password)
         click("Unlock")
         credential.enterPin()
         waitFor("device-only entry")
-        compose.onNodeWithContentDescription("Vault actions").performClick()
-        compose.onNodeWithText("Storage").performClick()
-        compose.onNodeWithContentDescription("Sync ${profile.displayName}").performScrollTo().assertIsOff()
+        assertArrayEquals(combined, storage.read(name))
+        assertNull(storage.displacedStamp(name))
     }
 
-    @Test fun choosingTheRankedWinnerBesideAnotherVaultRetainsTheDeviceCopy() = fork(false, secondVault = true) { local, profile, winner ->
+    @Test fun holdKeepsThePhoneEvenWhenTheBucketRanksFirst() = fork(false, nameClash = true) { local, profile, winner, vm ->
+        waitFor("Copy one to another name")
+        compose.onNodeWithText("same name").assertExists()
+        compose.onNodeWithText("another entry").assertDoesNotExist()
+        assertArrayEquals(local, storage.read(name))
+        assertArrayEquals(winner, S3Remote(profile).fetch(name).bytes)
+        assertNull(storage.displacedStamp(name))
+        showStorage()
+        assertTrue(compose.onAllNodesWithText("More than one entry", substring = true).fetchSemanticsNodes().isNotEmpty())
+        compose.onNodeWithText("Open bucket copy").assertExists()
+        compose.onNodeWithText("Replace bucket copy").assertExists()
+        val alias = compose.runOnIdle {
+            val held = vm.bucketRows.single { it.profile == profile }
+            assertEquals(BucketStatus.Conflict, held.status)
+            assertTrue(held.detail.contains("same name"))
+            val alias = vm.bucketRows.single { it.profile.provider == "r2" }
+            assertEquals(BucketStatus.Synced, alias.status)
+            assertFalse(vm.canReplaceBucket(alias.profile))
+            alias.profile
+        }
+        assertArrayEquals(local, S3Remote(alias).fetch(name).bytes)
+        icon("Back")
+        click("same name")
+        input("Name", "phone copy")
+        click("Set entry")
+        waitFor("phone copy")
+        click("same name")
+        icon("Delete entry")
+        click("Delete")
+        click("Save")
+        finishSave()
+        waitFor("Merged with")
+        compose.onNodeWithText("phone copy").assertExists()
+        compose.onNodeWithText("same name").assertExists()
+        compose.onNodeWithText("another entry").assertExists()
+        assertArrayEquals(storage.read(name), S3Remote(profile).fetch(name).bytes)
+    }
+
+    @Test fun choosingTheRankedWinnerBesideAnotherVaultRetainsTheDeviceCopy() = fork(false, secondVault = true) { local, profile, winner, _ ->
         waitFor("Cancel choice")
         input("Master password", password)
         compose.onNodeWithText("Open ${profile.displayName} ·", substring = true).performScrollTo().performClick()
@@ -121,7 +166,7 @@ class BucketForkTest {
         assertEquals(BucketStamp.of(local), storage.displacedStamp(name))
     }
 
-    @Test fun differentVaultShowsTheChoiceInPlaceOfUnlock() = fork(true) { local, profile, winner ->
+    @Test fun differentVaultShowsTheChoiceInPlaceOfUnlock() = fork(true) { local, profile, winner, _ ->
         waitFor("Cancel choice")
         compose.onNodeWithText("Unlock").assertDoesNotExist()
         assertArrayEquals(local, storage.read(name))
@@ -132,4 +177,194 @@ class BucketForkTest {
         assertArrayEquals(winner, storage.read(name))
         assertNull(storage.displacedStamp(name))
     }
+
+    private fun fallbackFixture(): Map<String, ByteArray> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        return ZipInputStream(instrumentation.context.assets.open("adr-0097-fallback.zip")).use { zip ->
+            buildMap {
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    put(entry.name, zip.readBytes())
+                    zip.closeEntry()
+                }
+            }
+        }
+    }
+
+    private fun putFixture(profile: BucketProfile, bytes: ByteArray) {
+        val remote = S3Remote(profile)
+        assertTrue(remote.put(name, bytes, remote.fetch(name)))
+    }
+
+    @Test fun partialUnlockNamesOnlyTheBucketThatMerged() = partialMergeReport(atUnlock = true)
+
+    @Test fun partialSaveNamesOnlyTheBucketThatMerged() = partialMergeReport(atUnlock = false)
+
+    private fun partialMergeReport(atUnlock: Boolean) {
+        val copies = fallbackFixture()
+        val base = copies.getValue("base")
+        val first = copies.getValue("first")
+        val winner = copies.getValue("winner")
+        val settings = S3Fixture.settings(pepper)
+        val b2 = settings.default!!
+        val r2 = settings.profiles.single { it.provider == "r2" }
+        val enabled = settings.copy(selections = mapOf(name to setOf(b2.name, r2.name)))
+        val group = BucketSync(name, enabled, storage)
+        for (profile in listOf(b2, r2)) group.enable(profile, base) { true }
+        val local = if (atUnlock) save(base, "phone side") else base
+        storage.acceptRevision(name, BucketStamp.of(local).revision) { storage.write(name, local) }
+        if (atUnlock) {
+            putFixture(b2, first)
+            putFixture(r2, winner)
+        }
+        withSession(enabled) { _, vm ->
+            if (!atUnlock) {
+                waitFor("Opened local database")
+                putFixture(b2, first)
+                putFixture(r2, winner)
+                click("Save")
+                finishSave()
+            }
+            compose.waitUntil(45_000) { compose.runOnIdle { !vm.busy } }
+            compose.runOnIdle {
+                assertTrue(vm.status, vm.status.startsWith("Merged with ${r2.displayName}"))
+                assertFalse(vm.status, vm.status.contains(b2.displayName))
+                assertNull(vm.reviewChoice(b2))
+            }
+            compose.onNodeWithText("authenticated fallback").assertExists()
+            assertArrayEquals(first, S3Remote(b2).fetch(name).bytes)
+            assertArrayEquals(if (atUnlock) winner else storage.read(name), S3Remote(r2).fetch(name).bytes)
+        }
+    }
+
+    @Test fun soleAuthenticatedCopyDisplacesThePhoneAndPausesUploads() {
+        val copies = fallbackFixture()
+        val local = copies.getValue("local")
+        val first = copies.getValue("first")
+        val winner = copies.getValue("winner")
+        val settings = S3Fixture.settings(pepper)
+        val b2 = settings.default!!
+        val r2 = settings.profiles.single { it.provider == "r2" }
+        val enabled = settings.copy(selections = mapOf(name to setOf(b2.name, r2.name)))
+        val group = BucketSync(name, enabled, storage)
+        for (profile in listOf(b2, r2)) group.enable(profile, copies.getValue("base")) { true }
+        assertEquals(Core.protection(local), Core.protection(winner))
+        assertEquals(Core.protection(first), Core.protection(winner))
+        assertThrows(UnreadableCopy::class.java) { Core.open(name, password.toByteArray(), pepper, local, null, 4096) }
+        assertThrows(UnreadableCopy::class.java) { Core.open(name, password.toByteArray(), pepper, first, null, 4096) }
+        putFixture(b2, first)
+        putFixture(r2, winner)
+        storage.acceptRevision(name, 2uL) { storage.write(name, local) }
+        withSession(enabled) { _, vm ->
+            waitFor("Uploads paused")
+            compose.onNodeWithText("authenticated fallback").assertExists()
+            assertArrayEquals(winner, storage.read(name))
+            assertEquals(BucketStamp.of(local), storage.displacedStamp(name))
+            compose.runOnIdle {
+                assertNull(vm.reviewChoice(b2))
+                assertFalse(vm.canReplaceBucket(b2))
+            }
+            click("Save")
+            waitFor("Saved locally. Uploads paused")
+            assertArrayEquals(first, S3Remote(b2).fetch(name).bytes)
+            assertArrayEquals(winner, S3Remote(r2).fetch(name).bytes)
+        }
+    }
+
+    @Test fun storagePanelMergesAndRemovesThePinnedDisplacedCopy() {
+        val base = save(null, "base")
+        val local = save(base, "phone edit")
+        val displaced = save(base, "displaced edit")
+        val settings = S3Fixture.settings(pepper).copy(selections = mapOf(name to emptySet()))
+        storage.acceptRevision(name, BucketStamp.of(local).revision) { storage.write(name, local) }
+        File(storage.file(name).path + ".displaced").writeBytes(displaced)
+        withSession(settings) { _, _ ->
+            waitFor("phone edit")
+            showStorage()
+            waitFor("Displaced copy")
+            click("Merge into this vault")
+            waitFor("Merged with the displaced copy")
+            compose.onNodeWithText("Displaced copy").assertDoesNotExist()
+            assertNull(storage.displacedStamp(name))
+            assertArrayEquals(local, File(storage.file(name).path + ".1").readBytes())
+            icon("Back")
+            waitFor("displaced edit")
+            compose.onNodeWithText("phone edit").assertExists()
+        }
+    }
+
+    @Test fun siblingCardsWipeOnSwitchStopAndCloseAndSettlementIsDirty() {
+        fun version(base: ByteArray?, secret: String, local: Boolean): ByteArray {
+            val handle = Core.open(name, password.toByteArray(), pepper, base, null, 4096)
+            try {
+                if (base == null) Core.setField(handle, 1, "shared login".toByteArray())
+                else assertTrue(Core.query(handle, "shared login"))
+                Core.setField(handle, 3, secret.toByteArray())
+                Core.setField(handle, 4, ("pin for " + secret).toByteArray())
+                assertEquals(if (base == null) 2 else 1, Core.commit(handle))
+                return if (local) storage.save(name, handle, Core.revision(handle).toULong()) else Core.save(handle)
+            } finally { Core.close(handle) }
+        }
+
+        val base = version(null, "base password", false)
+        val settings = S3Fixture.settings(pepper)
+        val bucket = settings.default!!
+        val enabled = settings.copy(selections = mapOf(name to setOf(bucket.name)))
+        val remote = S3Remote(bucket)
+        BucketSync(name, enabled, storage).enable(bucket, base) { true }
+        val local = version(base, "phone password", true)
+        val peer = version(base, "bucket password", false)
+        assertTrue(remote.put(name, peer, remote.fetch(name)))
+        assertArrayEquals(local, storage.read(name))
+        withSession(enabled) { scenario, vm ->
+            waitFor("Merged with")
+            click("shared login")
+            val cards = compose.runOnIdle {
+                assertFalse(vm.dirty)
+                assertNull(vm.revealedSibling)
+                vm.siblings.associate { it.thisDevice to if (it.thisDevice) "${it.date} · this device" else it.date }
+            }
+            val deviceCard = cards.getValue(true)
+            val bucketCard = cards.getValue(false)
+            fun reveal(expected: String): ByteArray {
+                click("Reveal Password")
+                compose.onNodeWithText(expected).assertDoesNotExist()
+                return compose.runOnIdle {
+                    val (field, bytes) = checkNotNull(vm.revealedSibling)
+                    assertEquals(3, field)
+                    assertArrayEquals(expected.toByteArray(), bytes)
+                    bytes
+                }
+            }
+            fun assertWiped(bytes: ByteArray) = compose.runOnIdle {
+                assertTrue(bytes.all { it == 0.toByte() })
+                assertNull(vm.revealedSibling)
+            }
+            click(deviceCard)
+            val switched = reveal("phone password")
+            click(bucketCard)
+            assertWiped(switched)
+            val stopped = reveal("bucket password")
+            scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            assertWiped(stopped)
+            val closed = reveal("bucket password")
+            icon("Back to vault")
+            assertWiped(closed)
+            click("shared login")
+            icon("Delete entry")
+            compose.onNodeWithText("This deletes its other versions too.", substring = true).assertExists()
+            click("Cancel")
+            click(deviceCard)
+            click("Keep as a new entry")
+            input("New entry name", "phone version")
+            click("Keep")
+            waitFor("Entry version set")
+            compose.runOnIdle { assertTrue(vm.dirty); assertTrue(vm.siblings.isEmpty()) }
+            icon("Back to vault")
+            compose.onNodeWithText("phone version").assertExists()
+            compose.onNodeWithText("shared login").assertExists()
+        }
+    }
+
 }

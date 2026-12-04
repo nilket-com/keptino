@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 const INVALID: Error = Error::Invalid("invalid bucket sync record");
 
-fn hex(bytes: &Digest) -> String {
+pub(super) fn hex(bytes: &Digest) -> String {
 	let mut text = String::with_capacity(64);
 	for b in bytes {
 		write!(text, "{b:02x}").expect("writing to String");
@@ -234,6 +234,7 @@ pub extern "system" fn Java_com_keptino_app_Core_openCandidates<'local>(
 			.map_err(|_| Error::Invalid("pepper must be 32 bytes"))?;
 		let default_cost = KdfParams::memory_only(mem_kib(mem)?);
 		let shared = std::cell::RefCell::new(env);
+		let digest = std::cell::Cell::new(None);
 		let copies = (0..count).map(|i| {
 			let mut env = shared.borrow_mut();
 			let array = env
@@ -247,6 +248,7 @@ pub extern "system" fn Java_com_keptino_app_Core_openCandidates<'local>(
 			let bytes = bytes(&env, &array).map_err(UnlockError::Derive)?;
 			let envelope = Envelope::parse(&bytes, default_cost)
 				.map_err(|err| UnlockError::Open(OpenError::Format(err)))?;
+			digest.set(Some(sync::digest(&bytes)));
 			Ok((
 				envelope,
 				if i == local_index {
@@ -256,7 +258,7 @@ pub extern "system" fn Java_com_keptino_app_Core_openCandidates<'local>(
 				},
 			))
 		});
-		let vault = Vault::open_candidates(
+		let mut vault = Vault::open_candidates(
 			&name,
 			&password,
 			pepper,
@@ -276,6 +278,9 @@ pub extern "system" fn Java_com_keptino_app_Core_openCandidates<'local>(
 				}
 			},
 		)?;
+		if let Some(digest) = digest.get() {
+			vault.set_base_digest(digest);
+		}
 		Ok(register(vault))
 	})
 }

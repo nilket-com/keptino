@@ -206,6 +206,8 @@ with session as serial:
               instrument('repair-restart-offline', repair_class + 'finishInterruptedInstallOffline', {'repairName': interrupted})
               instrument('signed-storage', 'com.keptino.app.R2Test', {})
               instrument('bucket-switches', 'com.keptino.app.BucketSyncTest', {})
+              if device_pin:
+                  instrument('merge-transactions', 'com.keptino.app.MergeTransactionTest', {})
               recovery_name = 'recover-' + Path(directory).name
               recovery_key = recovery_name + '.keptino'
               def recovery(phase):
@@ -240,7 +242,7 @@ with session as serial:
                       values = dict(common, dbName=name, uiFixture='linux-debug-unmarked.keptino', **bucket.args(),
                                     **{key.replace('s3', 'r2'): value for key, value in r2.args().items()})
                       if device_pin:
-                          instrument('ranked-copies', 'com.keptino.app.BucketForkTest', values)
+                          instrument('bucket-forks', 'com.keptino.app.BucketForkTest', values)
                           instrument('bucket-panel-ui', 'com.keptino.app.VaultUiTest#productionLinuxVaultCanBeEditedAndSavedThroughUi', values)
                       else:
                           instrument('two-bucket-edit', 'com.keptino.app.VaultIntegrationTest#twoBucketEdit', values)

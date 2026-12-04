@@ -95,6 +95,12 @@ object Core {
     @JvmStatic external fun replaceEntry(h: Long, confirmedName: String): Int
     @JvmStatic external fun save(h: Long): ByteArray
     @JvmStatic external fun saveWithWriter(h: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
+    @JvmStatic external fun protection(file: ByteArray): String
+    @JvmStatic external fun mergeAndSave(h: Long, copies: Array<ByteArray>, here: Int, writer: ByteArray?, commit: MergeCommit): Array<String>
+    @JvmStatic external fun siblings(h: Long, name: String, writer: ByteArray?): Array<String>
+    @JvmStatic external fun siblingField(h: Long, name: String, selector: Long, field: Int): ByteArray
+    @JvmStatic external fun keepOne(h: Long, name: String, selector: Long)
+    @JvmStatic external fun keepBoth(h: Long, name: String, selector: Long, newName: String)
     @JvmStatic external fun close(h: Long)
 }
 
@@ -102,4 +108,10 @@ object Core {
 @androidx.annotation.Keep
 fun interface VaultCommit {
     fun persist(bytes: ByteArray, writer: ByteArray?, revision: Long)
+}
+
+
+@androidx.annotation.Keep
+fun interface MergeCommit {
+    fun persist(bytes: ByteArray, writer: ByteArray?, revision: Long, inputs: Array<String>)
 }

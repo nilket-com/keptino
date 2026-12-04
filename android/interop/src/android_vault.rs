@@ -45,7 +45,7 @@ fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let [_, command, file, password, pepper, mem_kib] = args.as_slice() else {
 		eprintln!(
-			"Usage: android-vault read|write|metadata <file> <password> <pepper-hex> <mem-kib>"
+			"Usage: android-vault read|write|merge|metadata <file> <password> <pepper-hex> <mem-kib>"
 		);
 		std::process::exit(2);
 	};
@@ -85,6 +85,20 @@ fn main() {
 			}
 			println!("{}", Value::Array(entries));
 		}
+		"merge" => {
+			let mut peer = Vec::new();
+			std::io::stdin().read_to_end(&mut peer).unwrap();
+			let outcome = vault
+				.merge_and_save(&[&peer], 0, None, |encoded, _, _, _| {
+					write_atomic(path, encoded);
+					Ok(())
+				})
+				.unwrap();
+			assert!(
+				outcome.report.is_some(),
+				"Merge did not commit: {outcome:?}"
+			);
+		}
 		"write" => {
 			let mut input = String::new();
 			std::io::stdin().read_to_string(&mut input).unwrap();
@@ -107,10 +121,14 @@ fn main() {
 				);
 			}
 			let bytes = vault.save().unwrap();
-			let temporary = path.with_extension("keptino.part");
-			std::fs::write(&temporary, bytes).unwrap();
-			std::fs::rename(&temporary, path).unwrap();
+			write_atomic(path, &bytes);
 		}
 		_ => std::process::exit(2),
 	}
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) {
+	let temporary = path.with_extension("keptino.part");
+	std::fs::write(&temporary, bytes).unwrap();
+	std::fs::rename(&temporary, path).unwrap();
 }

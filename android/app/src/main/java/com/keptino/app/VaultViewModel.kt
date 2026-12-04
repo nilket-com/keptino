@@ -13,6 +13,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -42,7 +43,7 @@ internal enum class EntryKind(val wire: String?, val label: String) {
     }
 }
 
-internal data class EntryRow(val name: String, val username: String, val tags: List<String>, val weak: Boolean, val kind: EntryKind)
+internal data class EntryRow(val name: String, val username: String, val tags: List<String>, val weak: Boolean, val kind: EntryKind, val siblings: Int)
 
 internal sealed interface ProtectionChange {
     class Keys(val remove: Int, val touchOnly: Boolean) : ProtectionChange
@@ -50,7 +51,13 @@ internal sealed interface ProtectionChange {
     class Password(val newPassword: ByteArray) : ProtectionChange
 }
 
-class VaultViewModel(application: Application) : AndroidViewModel(application) {
+class VaultViewModel internal constructor(
+    application: Application,
+    val storage: VaultStorage,
+    private val connectBucket: (BucketProfile) -> VaultRemote,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, VaultStorage(application), { S3Remote(it) })
+
     private val preferences = application.getSharedPreferences("vault_lock", Context.MODE_PRIVATE)
     var lockOnScreenOff by mutableStateOf(preferences.getBoolean("screen_off", true)); private set
     private val screenLocks = MutableLiveData<Long>()
@@ -84,7 +91,6 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             app.getSystemService(KeyguardManager::class.java).isDeviceLocked) lockForScreenOff()
     }
 
-    val storage = VaultStorage(application)
     var configured by mutableStateOf(storage.configured()); private set
     var unlocked by mutableStateOf(false); private set
     var busy by mutableStateOf(false); private set
@@ -110,6 +116,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     internal var generator by mutableStateOf(GeneratorOptions())
     var keyProtection by mutableStateOf<String?>(null); private set
     private var sessionSync: CloudSession? = null
+    private var mergeProfiles = false
     private var buckets: BucketSync? = null
     internal var bucketRows by mutableStateOf(emptyList<BucketRow>()); private set
     internal var bucketChoices by mutableStateOf(emptyList<BucketChoice>()); private set
@@ -122,6 +129,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         bucketChoices = emptyList()
     }
     internal var displacedCopy by mutableStateOf<BucketStamp?>(null); private set
+    internal var canMergeDisplaced by mutableStateOf(false); private set
     internal var storagePanel by mutableStateOf(false); private set
     internal var editingBucket by mutableStateOf<BucketDraft?>(null)
     internal var setupBucket by mutableStateOf(BucketDraft())
@@ -132,7 +140,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (buckets == null) {
             val sync = withContext(Dispatchers.IO) {
                 val settings = storage.settings(authenticate)
-                try { BucketSync(dbName, settings, storage) } finally { settings.pepper.fill(0) }
+                try { BucketSync(dbName, settings, storage, connectBucket) } finally { settings.pepper.fill(0) }
             }
             if (started != generation) return@task
             showBuckets(sync)
@@ -142,12 +150,46 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (started != generation) return@task
         storagePanel = true
         displacedCopy = null
+        canMergeDisplaced = false
         if (unlocked) refreshDisplaced(dbName, started)
     }
     private suspend fun refreshDisplaced(name: String, started: Long) {
-        val stamp = withContext(Dispatchers.IO) { storage.displacedStamp(name) }
-        if (started == generation && dbName == name) displacedCopy = stamp
+        val base = heldFile
+        val allowMerge = mergeProfiles
+        val (stamp, sameProtection) = withContext(Dispatchers.IO) {
+            val stamp = storage.displacedStamp(name)
+            val matches = stamp != null && base != null && allowMerge && storage.markers(name).isEmpty() && runCatching {
+                Core.protection(storage.displacedForMerge(name, stamp.digest)) == Core.protection(base)
+            }.getOrDefault(false)
+            stamp to matches
+        }
+        if (started == generation && dbName == name) {
+            displacedCopy = stamp
+            canMergeDisplaced = sameProtection
+        }
     }
+
+    internal fun mergeDisplaced(digest: String) = task { started ->
+        val group = checkNotNull(buckets)
+        val name = dbName
+        val base = MergeBase.Save(checkNotNull(heldFile), heldRevision)
+        val openHandle = handle
+        check(canMergeDisplaced && unlocked && storagePanel && !dirty && !editing &&
+            Core.revision(openHandle).toULong() == base.revision) { "Save or discard edits before merging." }
+        val merged = pinnedSave(openHandle) {
+            val peer = storage.displacedForMerge(name, digest)
+            check(Core.protection(peer) == Core.protection(base.bytes)) { "The copies use different vault protection." }
+            storage.mergeAndCommit(name, openHandle, listOf(peer), 0, base, digest, admit = {
+                check(started == generation && group.current()) { "Storage changed. Reopen the vault." }
+            })
+        }
+        if (started == generation) {
+            merged.bytes?.let { acceptMergedSave(it) }
+            status = merged.message(listOf("the displaced copy"))
+            refreshDisplaced(name, started)
+        }
+    }
+
     internal fun keepDisplaced(digest: String, fresh: String, authenticate: suspend (Cipher) -> Cipher) = task { started ->
         check(unlocked && storagePanel)
         val sync = checkNotNull(buckets)
@@ -199,7 +241,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         if (started == generation) { showBuckets(sync); status = if (on) "Sync enabled for ${profile.displayName}" else "Sync disabled for ${profile.displayName}" }
     }
     internal fun reviewChoice(profile: BucketProfile): BucketChoice? =
-        buckets?.observed?.get(profile.name)?.stamp?.let { BucketChoice(profile, it) }
+        buckets?.takeIf { it.canReviewMerge(profile) }?.observed?.get(profile.name)?.stamp?.let { BucketChoice(profile, it) }
 
     internal fun openBucketCopy(choice: BucketChoice) {
         if (busy || dirty || editing || !unlocked) return
@@ -256,11 +298,19 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     var inEntry by mutableStateOf(false); private set
     var pendingNames by mutableStateOf(emptySet<String>()); private set
     val syncLabel get() = sessionSync?.label ?: bucketRows.filter { it.enabled }.joinToString { it.profile.displayName }.ifEmpty { "Local" }
+    internal var entryRowsVersion by mutableIntStateOf(0); private set
+    internal var siblings by mutableStateOf(emptyList<EntryVersion>()); private set
+    internal var siblingProblem by mutableStateOf<String?>(null); private set
+    internal var shownSibling by mutableStateOf<Long?>(null); private set
+    internal var revealedSibling by mutableStateOf<Pair<Int, ByteArray>?>(null); private set
+
     internal suspend fun rows(): List<EntryRow> {
         val opened = handle
         return withContext(Dispatchers.Default) {
-            Core.listRows(opened).asList().chunked(5) { (name, user, rawTags, weak, kind) ->
-                EntryRow(name, user, rawTags.split(',').map(String::trim).filter(String::isNotEmpty), weak == "1", EntryKind.fromWire(kind))
+            Core.listRows(opened).asList().chunked(6) { row ->
+                val (name, user, rawTags, weak, kind) = row
+                EntryRow(name, user, rawTags.split(',').map(String::trim).filter(String::isNotEmpty), weak == "1",
+                    EntryKind.fromWire(kind), row[5].toInt())
             }
         }
     }
@@ -390,20 +440,22 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             settings = openedSettings
             if (started != generation) return@task
             refreshKeyProtection()
-            val group = withContext(Dispatchers.IO) { BucketSync(name, openedSettings, storage) }
+            val group = withContext(Dispatchers.IO) { BucketSync(name, openedSettings, storage, connectBucket) }
             // Existing SHA-256 password-change journals still finish through their original protocol.
             val useProfiles = name in openedSettings.selections || !adopt && !openedSettings.legacyB2 &&
                 withContext(Dispatchers.IO) { storage.markers(name).isEmpty() }
             if (useProfiles) {
                 var message = ""
+                var mergedOrHeld = false
                 var archiveFailure: Pair<BucketStamp, BucketStamp>? = null
                 val result = withContext(Dispatchers.IO + NonCancellable) {
                     val observed = storage.observed(name)
                     val local = observed?.candidate
                     val decision = group.inspect(local, storage.revisionFloor(name), offline) { started == generation }
                     val offered = decision.offered
-                    if (decision.fork && choice == null) return@withContext Pair(offered, null)
-                    val candidates = if (choice != null) {
+                    val autoMerge = choice == null && !adopt && decision.mergeCandidates.isNotEmpty() && storage.markers(name).isEmpty()
+                    if (decision.fork && choice == null && !autoMerge) return@withContext Pair(offered, null)
+                    val candidates = if (autoMerge) decision.mergeCandidates else if (choice != null) {
                         require(choiceVault == name && choice in offered) { "The copies changed. Unlock to check again." }
                         listOf(choice)
                     } else decision.choices
@@ -413,6 +465,12 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         else if (problems.isEmpty()) "No database found. Check the name, import a vault, or choose Create vault."
                         else problems.joinToString("\n") { "${it.profile.displayName} · ${it.message}" }
                     }
+                    val fetched = if (autoMerge) candidates.map { candidate ->
+                        check(started == generation) { "Unlock canceled" }
+                        group.candidate(candidate, local)
+                    }.also {
+                        group.recheckAliases(candidates) { started == generation }
+                    } else null
                     var selectedIndex = -1
                     var readError: Exception? = null
                     val reader = CandidateReader { index ->
@@ -421,7 +479,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         val candidate = candidates[index]
                         readError = null
                         selected = try {
-                            group.candidate(candidate, if (candidate.profile == null) local else null)
+                            fetched?.get(index) ?: group.candidate(candidate, local)
                         } catch (e: Exception) { readError = e; null }
                         selected
                     }
@@ -431,6 +489,49 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (e: UnreadableCopy) { throw readError ?: e }
                     val candidate = candidates[selectedIndex]
                     val bytes = checkNotNull(selected)
+                    var failedInputs = emptyList<BucketChoice>()
+                    if (fetched != null) {
+                        val order = listOf(selectedIndex) + candidates.indices.filter { it != selectedIndex }
+                        val inputs = order.map(candidates::get)
+                        val here = inputs.indexOfFirst { it.profile == null }.coerceAtLeast(0)
+                        val merged = storage.mergeAndCommit(name, pendingHandle, order.drop(1).map(fetched::get), here,
+                            MergeBase.Unlock(observed), admit = {
+                                check(started == generation && group.current()) { "Unlock canceled" }
+                                key.beginCommit()
+                            }, recordPeers = group::recordMerged)
+                        failedInputs = inputs.filterIndexed { index, _ -> merged.outcomes[index] == "unopened" }
+                        if (merged.bytes != null || merged.hold != null) {
+                            val base = inputs[merged.here]
+                            val baseBytes = fetched[order[merged.here]]
+                            mergedOrHeld = true
+                            if (merged.hold != null) {
+                                storage.acceptRevision(name, Core.revision(pendingHandle).toULong()) {
+                                    check(started == generation && group.current()) { "Unlock canceled" }
+                                    key.beginCommit()
+                                    repairNote = storage.finishRepair(name, observed, baseBytes, base.profile == null)
+                                    if (observed?.damaged != true && base.profile != null && !baseBytes.contentEquals(local)) {
+                                        if (local == null) storage.write(name, baseBytes) else storage.adopt(name, local, baseBytes)
+                                    }
+                                }
+                            }
+                            val settled = inputs.filter { merged.bytes != null || it != base }.map { it.stamp.digest }.toSet()
+                            group.opened(base, decision, false, offline, settled, resolvedFork = decision.fork && merged.bytes != null)
+                            for ((input, outcome) in inputs.zip(merged.outcomes)) {
+                                when {
+                                    outcome == "unopened" -> group.holdMerge(input.stamp.digest, false, "This copy could not be opened.")
+                                    outcome == "held" && input != base -> group.holdMerge(input.stamp.digest, true, checkNotNull(merged.hold))
+                                }
+                            }
+                            selected = merged.bytes ?: baseBytes
+                            val reported = inputs.filterIndexed { index, input ->
+                                merged.reports(index) && (input != base || merged.bytes != null)
+                            }.map { it.stamp.digest }.toSet()
+                            val names = group.targets.filter { group.observed[it.name]?.stamp?.digest in reported }
+                                .map { it.displayName }.ifEmpty { listOf("the other copy") }
+                            message = merged.message(names)
+                            return@withContext Pair(emptyList<BucketChoice>(), base)
+                        }
+                    }
                     val displaced = decision.choices.firstOrNull { it.profile == null && it.stamp != candidate.stamp }
                         ?.takeIf { decision.newest && candidate in decision.choices &&
                             (choice == null || failedDisplacement != (it.stamp to candidate.stamp)) }
@@ -454,7 +555,8 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                         return@withContext Pair(offered, null)
                     }
                     val fallback = Core.uploadsPaused(pendingHandle)
-                    group.opened(candidate, decision, fallback, offline)
+                    group.opened(candidate, decision, fallback, offline, failedInputs.map { it.stamp.digest }.toSet())
+                    failedInputs.forEach { group.holdMerge(it.stamp.digest, false, "This copy could not be opened.") }
                     val retained = if (displaced == null) "" else
                         " This device’s previous copy, revision ${displaced.stamp.revision}, is kept. Open Storage to keep it as a new vault."
                     message = when {
@@ -484,12 +586,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 heldRevision = Core.revision(pendingHandle).toULong()
                 handle = pendingHandle; pendingHandle = 0L
                 sessionSync = null
+                mergeProfiles = !adopt
                 unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
                 clearBucketChoices(); adoptName = null; confirmEmptyBucket = false
                 showBuckets(group)
                 status = listOfNotNull(message, repairNote).joinToString(" ")
                 Core.clear(handle); refresh()
-                if (!offline && !group.uploadsPaused && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
+                if (!mergedOrHeld && !offline && !group.uploadsPaused && group.rows.any { it.enabled && it.status == BucketStatus.Pending } && choice == null) {
                     withContext(Dispatchers.IO) { group.publishAll(checkNotNull(selected), pendingOnly = true, reachableOnly = true) { generation == started } }
                     if (generation == started) showBuckets(group)
                 }
@@ -541,6 +644,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             heldRevision = Core.revision(pendingHandle).toULong()
             showBuckets(group)
             sessionSync = cloudSession
+            mergeProfiles = false
             handle = pendingHandle; pendingHandle = 0L; unlocked = true; dirty = false; editing = false; pendingNames = emptySet()
             status = if (Core.source(handle) == 2) "Opened remote database" else "Opened local database"
             repairNote?.let { status += ". $it" }
@@ -587,7 +691,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             heldRevision = Core.revision(result.handle).toULong()
             heldFile = result.file
             val group = withContext(Dispatchers.IO) {
-                BucketSync(name, authorized, storage).also { group ->
+                BucketSync(name, authorized, storage, connectBucket).also { group ->
                     if (Core.source(result.handle) == 2) storage.acceptRevision(name, heldRevision) {
                         val local = storage.read(name)
                         check(local == null || local.contentEquals(result.file)) { "Vault changed. Reopen before saving." }
@@ -599,6 +703,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             check(started == generation) { "Creation canceled" }
             showBuckets(group)
             sessionSync = null
+            mergeProfiles = true
             handle = result.handle
             pending = null
             unlocked = true
@@ -634,7 +739,56 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         checklist = if (kind == EntryKind.Checklist) Core.checklist(handle) else null
         olderSecretFields = if (kind == EntryKind.Note || kind == EntryKind.Checklist)
             listOf(3, 4).filter { Core.hasField(handle, it) } else emptyList()
+        refreshSiblings()
     }
+    private fun refreshSiblings() {
+        maskSibling()
+        shownSibling = null
+        siblingProblem = null
+        siblings = if (currentEntryName.isNotEmpty() && entryKind != EntryKind.Unknown) {
+            try {
+                EntryVersion.read(Core.siblings(handle, currentEntryName, storage.writerStamp(dbName)))
+            } catch (e: Exception) {
+                siblingProblem = if (currentEntryName in pendingNames) "Save to review the other versions."
+                    else e.message ?: "Could not read the other versions."
+                emptyList()
+            }
+        } else emptyList()
+    }
+
+    private fun maskSibling() {
+        revealedSibling?.second?.fill(0)
+        revealedSibling = null
+    }
+
+    internal fun showSibling(selector: Long) = action {
+        maskSibling()
+        shownSibling = selector.takeUnless { it == shownSibling }
+    }
+
+    internal fun revealSibling(selector: Long, id: Int) = action {
+        check(shownSibling == selector)
+        val alreadyVisible = revealedSibling?.first == id
+        maskSibling()
+        if (!alreadyVisible) revealedSibling = id to Core.siblingField(handle, currentEntryName, selector, id)
+    }
+
+    internal fun settleSibling(selector: Long, newName: String?) = action {
+        check(!editing) { "Set or discard the working entry changes first." }
+        val original = currentEntryName
+        if (newName == null) Core.keepOne(handle, original, selector)
+        else Core.keepBoth(handle, original, selector, newName)
+        maskSibling()
+        pendingNames = pendingNames + listOfNotNull(original, newName)
+        dirty = true
+        if (!Core.query(handle, original)) {
+            Core.clear(handle)
+            inEntry = false
+        }
+        refresh()
+        status = "Entry version set. Save to keep it."
+    }
+
     private fun read(id: Int): String { val bytes = Core.getField(handle, id); return try { String(bytes, Charsets.UTF_8) } finally { bytes.fill(0) } }
     private fun action(block: () -> Unit) {
         if (busy || !unlocked) return
@@ -667,11 +821,13 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             status = if (editing) "Items set. Name or tags have unset edits." else "Items set."
         }
         checklist = Core.checklist(handle)
+        if (currentEntryName.isNotEmpty() && siblings.isNotEmpty()) refreshSiblings()
         onChanged()
     }
 
     fun leaveEntry() = action {
         val discarded = editing
+        maskSibling()
         Core.clear(handle)
         refresh()
         editing = false
@@ -726,6 +882,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteEntry(confirmedName: String) = action {
         if (deletableName != confirmedName || !Core.deleteSelected(handle, confirmedName)) return@action
         pendingNames = pendingNames + confirmedName
+        maskSibling()
         inEntry = false
         dirty = true
         refresh()
@@ -788,6 +945,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun maskRevealedFields() {
+        maskSibling()
         if (revealed.isEmpty()) return
         fields = fields.toMutableList().also { display -> revealed.forEach { display[it - 1] = "" } }
         revealed = emptySet()
@@ -945,20 +1103,102 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         val name = dbName
         val previous = heldRevision
         val saving = handle
-        savingHandle = saving
-        val encoded = try {
-            withContext(Dispatchers.IO) {
-                storage.save(name, saving, previous)
-            }
-        } finally {
-            savingHandle = 0L
-            if (saving != handle) Core.close(saving)
-        }
+        val encoded = pinnedSave(saving) { storage.save(name, saving, previous) }
         if (started != generation) return@task
         heldRevision = Core.revision(handle).toULong()
         heldFile = encoded
         dirty = editing; pendingNames = emptySet()
-        uploadSaved(name, encoded, started)
+        val group = buckets
+        if (mergeProfiles && group != null && withContext(Dispatchers.IO) { storage.markers(name).isEmpty() }) {
+            if (started == generation) publishSave(group, MergeBase.Save(encoded, heldRevision), saving, started)
+        } else if (started == generation) uploadSaved(name, encoded, started)
+    }
+
+    private suspend fun <T> pinnedSave(saving: Long, apply: () -> T): T {
+        savingHandle = saving
+        return try {
+            withContext(Dispatchers.IO + NonCancellable) { apply() }
+        } finally {
+            savingHandle = 0L
+            if (saving != handle) Core.close(saving)
+        }
+    }
+
+    private fun acceptMergedSave(encoded: ByteArray) {
+        heldRevision = Core.revision(handle).toULong()
+        heldFile = encoded
+        localBucketStamp = BucketStamp.of(encoded)
+        entryRowsVersion++
+        if (inEntry && !Core.query(handle, currentEntryName)) {
+            maskSibling()
+            inEntry = false
+            Core.clear(handle)
+        }
+        refresh()
+    }
+
+    private suspend fun publishSave(group: BucketSync, base: MergeBase.Save, saving: Long, started: Long) {
+        if (started != generation) return
+        status = "Saved locally"
+        val probed = withContext(Dispatchers.IO) { group.probeSave(base.bytes) { started == generation } }
+        if (started != generation) return
+        val wanted = probed.filter { it.needsMerge }
+        if (wanted.isNotEmpty() && (handle != saving || dirty || editing ||
+                changingPassword || recordedStrength != null || Core.revision(handle).toULong() != base.revision)) {
+            val names = ListFormatter.getInstance(Locale.getDefault()).format(wanted.map { it.profile.displayName })
+            status = "Saved. Not merged yet: save again to merge with $names."
+            return
+        }
+        val peers = group.mergeChoices(wanted)
+        var bytes = base.bytes
+        var note: String? = null
+        if (peers.isNotEmpty()) {
+            val inputs = peers.distinctBy { it.observed.stamp?.digest }
+            val merged = pinnedSave(saving) {
+                storage.mergeAndCommit(group.name, saving, inputs.map { checkNotNull(it.objectBeforeSave.bytes) }, 0,
+                    base, admit = {
+                        check(started == generation && group.current() && peers.all { it.profile in group.targets }) {
+                            "Storage changed. Reopen the vault before merging."
+                        }
+                    }, recordPeers = group::recordMerged)
+            }
+            if (started != generation) return
+            withContext(Dispatchers.IO) {
+                for ((copy, outcome) in inputs.zip(merged.outcomes.drop(1))) {
+                    if (started != generation) break
+                    val digest = checkNotNull(copy.observed.stamp).digest
+                    when (outcome) {
+                        "unopened" -> group.holdMerge(digest, false, "This copy could not be opened.")
+                        "held" -> group.holdMerge(digest, true, checkNotNull(merged.hold))
+                    }
+                }
+            }
+            if (started != generation) return
+            if (merged.bytes != null) {
+                bytes = merged.bytes
+                acceptMergedSave(bytes)
+            }
+            val reported = inputs.filterIndexed { index, _ -> merged.reports(index + 1) }
+                .map { it.observed.stamp?.digest }.toSet()
+            note = merged.message(peers.filter { it.observed.stamp?.digest in reported }.map { it.profile.displayName })
+        }
+        withContext(Dispatchers.IO) { group.publishProbed(bytes, probed) { started == generation } }
+        if (started == generation) {
+            showBuckets(group)
+            status = listOfNotNull(note, bucketSaveStatus(group)).joinToString(" ")
+        }
+    }
+
+    private fun bucketSaveStatus(group: BucketSync): String {
+        if (group.uploadsPaused) return "Saved locally. Uploads paused until you reopen the vault."
+        if (!group.current()) return "Saved locally. Storage settings changed. Reopen the vault before syncing."
+        val active = bucketRows.filter { it.enabled }
+        if (active.isEmpty()) return "Saved locally"
+        val synced = active.count { it.status == BucketStatus.Synced }
+        if (synced < active.size) return "Saved locally · $synced of ${active.size} buckets synced"
+        if (active.size == 1) return "Saved locally and to ${active.single().profile.displayName}"
+        val names = ListFormatter.getInstance(Locale.getDefault()).format(active.map { it.profile.displayName })
+        return "Saved locally. Synced to $names."
     }
 
     private suspend fun uploadSaved(name: String, encoded: ByteArray, started: Long) {
@@ -968,20 +1208,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) { group.publishAll(encoded) { started == generation } }
             if (started == generation) {
                 showBuckets(group)
-                val active = bucketRows.filter { it.enabled }
-                if (group.uploadsPaused) status = "Saved locally. Uploads paused until you reopen the vault."
-                else if (!group.current()) status = "Saved locally. Storage settings changed. Reopen the vault before syncing."
-                else if (active.isNotEmpty()) {
-                    val synced = active.count { it.status == BucketStatus.Synced }
-                    status = when {
-                        synced < active.size -> "Saved locally · $synced of ${active.size} buckets synced"
-                        active.size == 1 -> "Saved locally and to ${active.single().profile.displayName}"
-                        else -> {
-                            val names = ListFormatter.getInstance(Locale.ENGLISH).format(active.map { it.profile.displayName })
-                            "Saved locally. Synced to $names."
-                        }
-                    }
-                }
+                status = bucketSaveStatus(group)
             }
             return
         }
@@ -1025,12 +1252,15 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         generator = GeneratorOptions()
         if (handle != 0L && handle != savingHandle) Core.close(handle)
         sessionSync = null
+        mergeProfiles = false
         editingBucket = null
         setupBucket = BucketDraft()
         displacedCopy = null
+        canMergeDisplaced = false
         buckets = null; bucketRows = emptyList(); clearBucketChoices(); storagePanel = false
         localBucketStamp = null; heldFile = null; slots = null; recordedStrength = null; changingPassword = false; confirmEmptyBucket = false; adoptName = null
         checklist = null; olderSecretFields = emptyList()
+        maskSibling(); siblings = emptyList(); siblingProblem = null; shownSibling = null
         handle = 0; unlocked = false; fields = List(13) { "" }; revealed = emptySet(); query = ""; dirty = false; editing = false; pendingNames = emptySet(); currentEntryName = ""
         status = "Locked"
     }

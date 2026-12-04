@@ -3,6 +3,7 @@
 //! through a handle, so a stale one is an error and not a dangling pointer.
 
 mod bucket_sync;
+mod merging;
 mod repair;
 
 use crate::{
