@@ -92,7 +92,7 @@ fn main() {
 			},
 		))
 	};
-	let vault = match opened {
+	let mut vault = match opened {
 		Ok(vault) => vault,
 		Err(err) => {
 			eprintln!("{err}");

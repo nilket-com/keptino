@@ -3,7 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod reconcile;
-pub use reconcile::{MergeHold, MergeReport, Sibling, merge};
+pub use reconcile::{MergeHold, MergeReport, Sibling, merge, report_between};
 
 pub(crate) const ENTRY_ID: u8 = 14;
 pub(crate) const STAMP: u8 = 15;
@@ -29,6 +29,14 @@ pub struct Stamp {
 }
 
 impl Stamp {
+	pub fn wall_time_ms(self) -> u64 {
+		self.clock.0
+	}
+
+	pub fn is_writer(self, writer_file: &[u8; 16]) -> bool {
+		self.writer == Self::from_writer_file(writer_file).writer
+	}
+
 	fn clock_from(bytes: &[u8]) -> Option<Clock> {
 		let mut wall = [0; 8];
 		wall[..6].copy_from_slice(bytes.get(..6)?);
@@ -192,6 +200,31 @@ fn next_sibling<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
 		rest.split_at_checked(u32::from_le_bytes(len.try_into().unwrap()) as usize)?;
 	*bytes = tail;
 	Some(record)
+}
+
+pub(super) fn sibling_count(fields: &FieldAtlas) -> usize {
+	let mut encoded = fields.get(SIBLINGS).unwrap_or_default();
+	let mut count = 0;
+	while next_sibling(&mut encoded).is_some() {
+		count += 1;
+	}
+	count
+}
+
+impl<K: KeyStore> Database<K> {
+	/// Latest non-derived writer time, in milliseconds since the Unix epoch.
+	pub fn newest_writer_wall_time_ms(&self) -> Option<u64> {
+		let store = self.read();
+		let (position, _) = store.merge_record.as_ref()?;
+		let record = store.fields_at(*position);
+		let table = Writers::decode(record.get(WRITERS)?)?;
+		table
+			.0
+			.values()
+			.filter(|(_, flags)| flags & 1 == 0)
+			.map(|(clock, _)| clock.0)
+			.max()
+	}
 }
 
 fn observe_held_stamps(table: &mut Writers, fields: &FieldAtlas) {

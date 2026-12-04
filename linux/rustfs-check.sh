@@ -134,7 +134,7 @@ ok "bucket $bucket present"
 
 say 'Building the Linux driver'
 cargo build -q -p interop --bin linux-vault
-bin=target/debug/linux-vault
+bin=${CARGO_TARGET_DIR:-target}/debug/linux-vault
 
 # What setup.sh stores, minus the TPM: systemd-creds is replaced by a
 # script that prints the file, as the interop harness does.
@@ -299,92 +299,86 @@ linux read "$db" "$password" >"$work/read.out"
 grep -q '"lost"' "$work/read.out" && grep -q '"recovered"' "$work/read.out" || { echo "the bucket copy lacks the edits saved while it was missing"; exit 1; }
 ok "the action uploaded this device's copy, the bucket reads Synced, and saves reach it again"
 
-say "Diverged: the newest copy opens and this home's copy is set aside as the displaced copy (ADR 0092)"
-# A second home, with the same pepper and store, opens the bucket's copy.
+say 'Diverged: unlock merges both edits and leaves the bucket untouched (ADR 0096)'
 home2=$work/home2
 mkdir -p "$home2/.config/keptino"
 cp "$conf/"{pepper.cred,storage-provider,s3.cred} "$home2/.config/keptino/"
 linux2() {
 	env HOME="$home2" PATH="$work/bin:$PATH" "$bin" "$@" 2>>"$work/linux.log"
 }
-linux2 read "$db" "$password" | grep -q '"recovered"' || { echo "the second home did not open the bucket's copy"; tail -5 "$work/linux.log"; exit 1; }
-# This home saves with every switch off; the second saves twice to the
-# bucket. Neither holds the other's edit, and the bucket's is newer.
+linux2 read "$db" "$password" | grep -q '"recovered"'
 : >"$conf/$db.storage"
-printf '[{"name":"here","username":"g","password":"seven"}]' | linux write "$db" "$password"
-printf 's3\n' >"$conf/$db.storage"
+printf '[{"name":"here","password":"seven"}]' | linux write "$db" "$password"
 cp "$conf/$db.keptino" "$work/here.vault"
-printf '[{"name":"there","username":"h","password":"eight"}]' | linux2 write "$db" "$password"
+printf 's3\n' >"$conf/$db.storage"
+printf '[{"name":"there","password":"eight"}]' | linux2 write "$db" "$password"
 printf '[]' | linux2 write "$db" "$password"
-aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/there.b64"
-linux read "$db" "$password" >"$work/read.out"
-grep -q '"there"' "$work/read.out" && ! grep -q '"here"' "$work/read.out" || { echo "the newest copy did not open"; cat "$work/read.out"; tail -5 "$work/linux.log"; exit 1; }
-base64 -d "$work/there.b64" | cmp -s - "$conf/$db.keptino" || { echo "the newest copy was not kept on this device"; exit 1; }
-cmp -s "$conf/$db.keptino.displaced" "$work/here.vault" || { echo "this home's copy was not set aside byte for byte"; exit 1; }
-[[ $(stat -c %a "$conf/$db.keptino.displaced") == 600 ]] || { echo "the displaced copy is not private to its owner"; exit 1; }
-ok "the bucket's newer copy opened and this home's was set aside byte for byte"
-
-# The older copy put in the bucket is held at unlock and at a save.
-base64 -w0 "$work/here.vault" >"$work/here.b64"
-aws_curl PUT "$endpoint/$bucket/$db.keptino" "$work/here.b64" >/dev/null
-linux read "$db" "$password" | grep -q '"there"' || { echo "this home's copy did not open beside the older one"; tail -5 "$work/linux.log"; exit 1; }
-set +e
-printf '[{"name":"after","username":"i","password":"nine"}]' | linux write "$db" "$password"; rc=$?
-set -e
-[[ $rc == 3 ]] || { echo "a save beside the older copy did not report it (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
-cmp -s "$work/curl.out" "$work/here.b64" || { echo "a save wrote over the older copy"; exit 1; }
-cmp -s "$conf/$db.keptino.displaced" "$work/here.vault" || { echo "the displaced copy changed"; exit 1; }
-ok 'an older copy put in the bucket was held at unlock and at a save, and the displaced copy stayed'
-# Put the bucket back as this home last verified it: behind, caught up by
-# the next save.
-aws_curl PUT "$endpoint/$bucket/$db.keptino" "$work/there.b64" >/dev/null
+cp "$work/curl.out" "$work/there.b64"
+linux read "$db" "$password" >"$work/read.out"
+grep -q '"there"' "$work/read.out" && grep -q '"here"' "$work/read.out"
+cmp -s "$conf/$db.keptino.1" "$work/here.vault"
+[[ ! -e $conf/$db.keptino.displaced ]]
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+cmp -s "$work/curl.out" "$work/there.b64"
+rev=$(cat "$conf/$db.revision")
+linux read "$db" "$password" >/dev/null
+[[ $(cat "$conf/$db.revision") == "$rev" ]]
+printf '[]' | linux write "$db" "$password"
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+base64 -d "$work/curl.out" | cmp -s - "$conf/$db.keptino"
+ok 'both edits merged, old local file became a generation, and the next save uploaded'
 
 if [[ -n $own_node ]]; then
-	say 'Diverged with no local file: a ranked copy that cannot be kept here opens nothing (ADR 0092)'
-	# A second bucket on the check's own node, as an added profile.
+	say 'Save through two RustFS buckets: an unseen fork below the floor contributes its edits'
 	spare=$bucket-spare
 	code=$(aws_curl PUT "$endpoint/$spare")
 	[[ $code == 200 || $code == 409 ]] || { echo "cannot create the second bucket: HTTP $code"; exit 1; }
 	printf 's3\0%s\0%s\0%s\0%s\0%s' "$endpoint" "$spare" "$region" "$access_key" "$secret_key" >"$conf/storage-spare.cred"
 	db2=fork$$
-	printf '[{"name":"base","username":"j","password":"ten"}]' | linux2 create "$db2" "$password"
+	printf '[{"name":"base","password":"ten"}]' | linux create "$db2" "$password"
 	aws_curl GET "$endpoint/$bucket/$db2.keptino" >/dev/null
-	aws_curl PUT "$endpoint/$spare/$db2.keptino" "$work/curl.out" >/dev/null
-	printf '[{"name":"newer","username":"k","password":"eleven"}]' | linux2 write "$db2" "$password"
-	aws_curl GET "$endpoint/$bucket/$db2.keptino" >/dev/null; cp "$work/curl.out" "$work/newer.b64"
-	# This home has no copy and verified both buckets empty.
+	cp "$work/curl.out" "$work/base.b64"
+	aws_curl PUT "$endpoint/$spare/$db2.keptino" "$work/base.b64" >/dev/null
+	linux2 read "$db2" "$password" | grep -q '"base"'
+	conf2=$home2/.config/keptino
+	: >"$conf2/$db2.storage"
+	printf '[{"name":"remote fork","password":"eleven"}]' | linux2 write "$db2" "$password"
+	base64 -w0 "$conf2/$db2.keptino" >"$work/fork.b64"
 	printf 's3\nspare\n' >"$conf/$db2.storage"
-	printf 's3 absent\nspare absent\n' >"$conf/$db2.verified"
-	cp "$conf/$db2.verified" "$work/verified2.before"
-	mkdir -p "$conf/.$db2.keptino/stuck"
-	set +e
-	linux read "$db2" "$password" >/dev/null; rc=$?
-	set -e
-	[[ $rc == 4 ]] || { echo "an unlock that could not keep its copy did not fail (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
-	grep -q "could not be kept on this device" "$work/linux.log" || { echo "the refusal did not name the failed write"; tail -5 "$work/linux.log"; exit 1; }
-	[[ ! -e $conf/$db2.keptino && ! -e $conf/$db2.revision ]] || { echo "a failed unlock left a vault file or advanced the floor"; exit 1; }
-	cmp -s "$conf/$db2.verified" "$work/verified2.before" || { echo "a failed unlock changed the verified lines"; exit 1; }
-	rm -r "$conf/.$db2.keptino"
-	linux read "$db2" "$password" | grep -q '"newer"' || { echo "the newest copy did not open once it could be kept"; tail -5 "$work/linux.log"; exit 1; }
-	base64 -d "$work/newer.b64" | cmp -s - "$conf/$db2.keptino" || { echo "the newest copy was not kept here byte for byte"; exit 1; }
-	ok 'a ranked copy that could not be kept opened nothing and left the floor and lines; kept, it opened'
+	cp "$conf/$db2.verified" "$work/verified2"
+	printf 'spare %s\n' "$(awk '$1=="s3" {print $2}' "$work/verified2")" >>"$conf/$db2.verified"
+	printf '[{"name":"more saves here","password":"twelve"}]' | linux write "$db2" "$password"
+	printf '[]' | linux write "$db2" "$password"
+	before=$(cat "$conf/$db2.revision")
+	hook="$hook_curl -X PUT --data-binary '@$work/fork.b64' '$endpoint/$spare/$db2.keptino'"
+	printf '[{"name":"first local save","password":"thirteen"}]' | KEPTINO_INTEROP_BETWEEN="$hook" linux write "$db2" "$password"
+	[[ $(cat "$conf/$db2.revision") == "$((before + 2))" ]]
+	for target in "$bucket" "$spare"; do
+		aws_curl GET "$endpoint/$target/$db2.keptino" >/dev/null
+		base64 -d "$work/curl.out" | cmp -s - "$conf/$db2.keptino"
+	done
+	linux read "$db2" "$password" >"$work/merged.out"
+	grep -q '"remote fork"' "$work/merged.out" && grep -q '"more saves here"' "$work/merged.out"
+	grep -q '"first local save"' "$work/merged.out"
+	ok 'the older fork merged after the first local save and the same result reached both buckets'
 else
 	echo "note: two buckets are checked only on a node this script starts"
 fi
 
-say 'Conflict: an object changed between the open and the save is not overwritten'
-aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null; cp "$work/curl.out" "$work/before.b64"
-plant="cd '$PWD' && curl -sS -o /dev/null -X PUT --aws-sigv4 'aws:amz:$region:s3' ${curl_ca[*]} -u '$access_key:$secret_key' --data-binary '@$work/first.b64' '$endpoint/$bucket/$db.keptino'"
+say 'Unreadable object: a save leaves it in the bucket'
+aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
+cp "$work/curl.out" "$work/before.b64"
+printf 'not a vault' >"$work/unreadable"
+plant="$hook_curl -X PUT --data-binary '@$work/unreadable' '$endpoint/$bucket/$db.keptino'"
 set +e
-printf '[{"name":"third","username":"c","password":"three"}]' | KEPTINO_INTEROP_BETWEEN="$plant" linux write "$db" "$password"
+printf '[{"name":"third","password":"three"}]' | KEPTINO_INTEROP_BETWEEN="$plant" linux write "$db" "$password"
 rc=$?
 set -e
-[[ $rc == 3 ]] || { echo "the conflicting write was not refused (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
-grep -q "Custom S3 holds a copy not synced here" "$work/linux.log" || { echo "the refusal did not name the conflict"; tail -5 "$work/linux.log"; exit 1; }
+[[ $rc == 3 ]] || { echo "the unreadable object was not held (exit $rc)"; tail -5 "$work/linux.log"; exit 1; }
 aws_curl GET "$endpoint/$bucket/$db.keptino" >/dev/null
-cmp -s "$work/curl.out" "$work/first.b64" || { echo "the planted copy was overwritten"; exit 1; }
-ok 'the save over a changed object stayed local'
+cmp -s "$work/curl.out" "$work/unreadable" || { echo "the unreadable copy was overwritten"; exit 1; }
+ok 'the save beside an unreadable object stayed local'
 
 say 'Write precondition: does this store honor If-Match?'
 code=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT --aws-sigv4 "aws:amz:$region:s3" "${curl_ca[@]}" -u "$access_key:$secret_key" \

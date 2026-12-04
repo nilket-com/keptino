@@ -1,6 +1,6 @@
 use crate::gui::keypad::{Layer, Target};
 use crate::storage::keys::KeysOutcome;
-use crate::storage::persistence::{OpenedVault, Refusal};
+use crate::storage::persistence::{OpenedVault, Refusal, SaveStage, SaveToken};
 use iced::widget::text_editor;
 use libkeptino::vault::EntryKind;
 use zeroize::Zeroizing;
@@ -134,6 +134,17 @@ pub enum Message {
 	Save,
 	ShowHealth,
 	SaveResult(String),
+	SaveStage(
+		SaveToken,
+		std::sync::Arc<std::sync::Mutex<Option<SaveStage>>>,
+	),
+	SiblingTab(Option<usize>),
+	SiblingReveal,
+	KeepVersion,
+	SplitVersion,
+	SplitName(String),
+	ConfirmSplit,
+	CancelSplit,
 	ShowKeys,
 	KeysPasswordInput(Zeroizing<String>),
 	KeysConfirmInput(Zeroizing<String>),
@@ -175,6 +186,7 @@ pub enum Message {
 	StorageReplaceCanceled,
 	/// Locks and offers that bucket's copy at unlock.
 	StorageOpenCopy(String),
+	StorageMergeDisplaced,
 	/// Uploads this device's copy to a bucket that lost its synced copy
 	/// (ADR 0091).
 	StorageRecover(String),

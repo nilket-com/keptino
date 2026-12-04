@@ -6,7 +6,7 @@
 //! [`KeyStore`]: `memfd_secret` pages on Linux, locked pages on Android.
 
 pub(crate) mod merge_record;
-pub use merge_record::{MergeHold, MergeReport, Sibling, Stamp, merge};
+pub use merge_record::{MergeHold, MergeReport, Sibling, Stamp, merge, report_between};
 
 use crate::{
 	checklist::Checklist,
@@ -82,6 +82,24 @@ impl std::fmt::Display for OpenError {
 }
 
 impl std::error::Error for OpenError {}
+
+/// Why another copy could not be opened under the current protection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenPeerError {
+	Protection,
+	Open(OpenError),
+}
+
+impl std::fmt::Display for OpenPeerError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Protection => f.write_str("This copy uses different vault protection."),
+			Self::Open(error) => error.fmt(f),
+		}
+	}
+}
+
+impl std::error::Error for OpenPeerError {}
 
 /// Bytes sealed under a shared key with a caller-supplied context as
 /// associated data. Cloning copies the ciphertext only.
@@ -676,6 +694,7 @@ pub struct ListRow {
 	pub tags: Zeroizing<String>,
 	pub weak: bool,
 	pub kind: EntryKind,
+	pub siblings: usize,
 }
 
 impl ListRow {
@@ -695,6 +714,7 @@ impl ListRow {
 				&& !password.is_empty()
 				&& crate::health::estimate_bits(password) < crate::health::WEAK_BITS,
 			kind,
+			siblings: 0,
 		}
 	}
 }
@@ -851,21 +871,18 @@ impl<K: KeyStore> Store<K> {
 	/// written back as it was read. To put an entry of another kind under a
 	/// name, the stored one is deleted first.
 	pub fn set_password_entry(&mut self, entry: PasswordEntry<K>) -> bool {
-		let name = entry.get_name().to_owned();
+		let name = entry.get_name();
 		let kind = entry.kind();
-		if !self.replaces(&name, kind).is_stored() {
+		if !self.replaces(name, kind).is_stored() {
 			return false;
 		}
-		let tags = entry.get_tags().to_owned();
-		let row = K::INDEX_LIST_ROWS
-			.then(|| ListRow::new(entry.get_username(), &tags, &entry.get_password(), kind));
 		let mut bytes = entry.serialize();
+		let mut fields = FieldAtlas::deserialize(&bytes).expect("entry fields are valid");
 		if self.merge_record.is_some() {
-			let mut fields = FieldAtlas::deserialize(&bytes).expect("entry fields are valid");
-			self.reserve_entry_fields(&name, &mut fields);
+			self.reserve_entry_fields(name, &mut fields);
 			bytes = fields.serialize();
 		}
-		self.store_password_record(&name, &tags, kind, &bytes, row);
+		self.store_parsed_password(&fields, &bytes);
 		true
 	}
 
@@ -902,12 +919,16 @@ impl<K: KeyStore> Store<K> {
 		let tags = fields.get_str(field::TAGS).unwrap_or_default();
 		let kind = EntryKind::of(fields);
 		let row = K::INDEX_LIST_ROWS.then(|| {
-			ListRow::new(
+			let mut row = ListRow::new(
 				fields.get_str(field::USERNAME).unwrap_or_default(),
 				tags,
 				fields.get_str(field::PASSWORD).unwrap_or_default(),
 				kind,
-			)
+			);
+			if kind != EntryKind::Unknown {
+				row.siblings = merge_record::sibling_count(fields);
+			}
+			row
 		});
 		self.store_password_record(name, tags, kind, record, row);
 	}
@@ -1176,6 +1197,39 @@ impl<K: KeyStore> Database<K> {
 			}
 			Err(err) => Err((key, err)),
 		}
+	}
+
+	/// Authenticates another copy with the current key, inside the core.
+	pub fn open_peer(&self, envelope: &Envelope) -> Result<Self, OpenPeerError> {
+		use base64ct::{Base64, Encoding};
+		let store = self.read();
+		let pairs = store.meta_pairs();
+		let salt = store
+			.get_meta_entry("salt")
+			.and_then(|entry| Base64::decode_vec(entry.get_value()).ok());
+		let slots = crate::roaming::slots_from_meta(
+			pairs
+				.iter()
+				.map(|(name, value)| (name.as_str(), value.as_str())),
+		);
+		let cost = store.opened_kdf.unwrap_or(KdfParams::BUILD_DEFAULT);
+		let cost = KdfParams::from_meta(&pairs.into_iter().collect(), cost);
+		if salt.as_deref() != Some(&envelope.salt)
+			|| cost != Some(envelope.kdf)
+			|| slots.as_ref().ok() != Some(&envelope.slots)
+		{
+			return Err(OpenPeerError::Protection);
+		}
+		let key = self
+			.master_key
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.with_key(K::from_bytes)
+			.map_err(|err| OpenPeerError::Open(OpenError::Memory(err.to_string())))?;
+		Self::open(envelope, key).map_err(|(key, err)| {
+			key.zeroize();
+			OpenPeerError::Open(err)
+		})
 	}
 
 	fn read(&self) -> std::sync::RwLockReadGuard<'_, Store<K>> {

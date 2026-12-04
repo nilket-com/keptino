@@ -35,7 +35,9 @@ impl std::fmt::Display for MergeHold {
 			Self::LaterKind => {
 				f.write_str("Changed by a later Keptino on both devices. Update Keptino to merge.")
 			}
-			Self::NameInUse(name) => write!(f, "More than one entry would be named {name:?}."),
+			Self::NameInUse(name) => {
+				write!(f, "More than one entry would be named {:?}.", name.as_str())
+			}
 			Self::EmptyName => f.write_str("Enter a name for the entry."),
 			Self::SiblingNotFound => f.write_str("That entry version is no longer available."),
 			Self::DamagedHistorySetting => f.write_str("The vault has a damaged history setting."),
@@ -69,6 +71,23 @@ pub fn merge<K: KeyStore>(
 	here: &Database<K>,
 	there: &Database<K>,
 ) -> Result<(Database<K>, MergeReport), MergeHold> {
+	with_stores(here, there, |store, other| {
+		let (merged, report) = merge_stores(store, other)?;
+		let key = here
+			.master_key
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.with_key(K::from_bytes)
+			.map_err(|_| MergeHold::Memory)?;
+		Ok((Database::with_store(key, merged), report))
+	})
+}
+
+fn with_stores<K: KeyStore, T>(
+	here: &Database<K>,
+	there: &Database<K>,
+	use_stores: impl FnOnce(&Store<K>, &Store<K>) -> T,
+) -> T {
 	let (store, other) = match Arc::as_ptr(&here.store).cmp(&Arc::as_ptr(&there.store)) {
 		Ordering::Less => (here.read(), Some(there.read())),
 		Ordering::Equal => (here.read(), None),
@@ -77,14 +96,47 @@ pub fn merge<K: KeyStore>(
 			(here.read(), Some(other))
 		}
 	};
-	let (merged, report) = merge_stores(&store, other.as_deref().unwrap_or(&store))?;
-	let key = here
-		.master_key
-		.read()
-		.unwrap_or_else(|e| e.into_inner())
-		.with_key(K::from_bytes)
-		.map_err(|_| MergeHold::Memory)?;
-	Ok((Database::with_store(key, merged), report))
+	use_stores(&store, other.as_deref().unwrap_or(&store))
+}
+
+/// Counts the changes from a saved input to the final result of several merges.
+pub fn report_between<K: KeyStore>(
+	here: &Database<K>,
+	result: &Database<K>,
+) -> Result<MergeReport, MergeHold> {
+	with_stores(here, result, |here, result| {
+		let a = Copy::read(here)?;
+		let b = Copy::read(result)?;
+		let mut index = MergeIndex::default();
+		a.index(0, &mut index)?;
+		b.index(1, &mut index)?;
+		let mut report = MergeReport::default();
+		for [left, right] in index.stamped.values() {
+			let left_count = a.read_candidates(left)?.len();
+			let right_count = b.read_candidates(right)?.len();
+			let left = left.first().map(|&position| content_at(here, position));
+			let right = right.first().map(|&position| content_at(result, position));
+			report.count(left.as_ref(), right.as_ref(), left_count, right_count);
+		}
+		for (_, [left, right]) in index.opaque {
+			let mut records = Vec::new();
+			for (store, positions, side) in [(here, left, 1), (result, right, 2)] {
+				for position in positions {
+					let (_, bytes) = store.entries.get(position).expect("indexed record");
+					records.push((bytes, side));
+				}
+			}
+			records.sort_unstable_by(|(a, left), (b, right)| (**a).cmp(&**b).then(left.cmp(right)));
+			for records in records.chunk_by(|(a, _), (b, _)| **a == **b) {
+				match records.iter().fold(0, |sides, (_, side)| sides | side) {
+					1 => report.removed += 1,
+					2 => report.added += 1,
+					_ => {}
+				}
+			}
+		}
+		Ok(report)
+	})
 }
 
 struct Copy<'a, K: KeyStore> {
@@ -223,6 +275,33 @@ enum Candidate {
 	Later(Zeroizing<Vec<u8>>),
 }
 
+fn content_at<K: KeyStore>(store: &Store<K>, position: u32) -> Candidate {
+	let (_, bytes) = store.entries.get(position).expect("indexed record");
+	if store.kinds[&position] == EntryKind::Unknown {
+		Candidate::Later(bytes)
+	} else {
+		Candidate::Known(FieldAtlas::deserialize(&bytes).expect("opened record"))
+	}
+}
+
+impl MergeReport {
+	fn count(
+		&mut self,
+		original: Option<&Candidate>,
+		result: Option<&Candidate>,
+		before: usize,
+		after: usize,
+	) {
+		match (original, result) {
+			(_, Some(_)) if after > 1 && after > before => self.changed_on_two_devices += 1,
+			(Some(old), Some(new)) if !old.same_as(new) => self.updated += 1,
+			(None, Some(_)) => self.added += 1,
+			(Some(_), None) => self.removed += 1,
+			_ => {}
+		}
+	}
+}
+
 impl Candidate {
 	fn same_as(&self, other: &Self) -> bool {
 		match (self, other) {
@@ -281,14 +360,7 @@ fn merge_stores<K: KeyStore>(
 		let left_writes = a.read_candidates(&left)?;
 		let mut right_writes = b.read_candidates(&right)?;
 		let left_count = left_writes.len();
-		let original = left.first().map(|&pos| {
-			let (_, bytes) = here.entries.get(pos).expect("indexed record");
-			if here.kinds[&pos] == EntryKind::Unknown {
-				Candidate::Later(bytes)
-			} else {
-				Candidate::Known(FieldAtlas::deserialize(&bytes).expect("opened record"))
-			}
-		});
+		let original = left.first().map(|&pos| content_at(here, pos));
 		let mut kept = BTreeMap::new();
 		for (stamp, value) in left_writes {
 			if let Some(other) = right_writes.remove(&stamp) {
@@ -304,15 +376,10 @@ fn merge_stores<K: KeyStore>(
 		);
 		let count = kept.len();
 		let Some((_, primary)) = kept.pop_last() else {
-			report.removed += usize::from(original.is_some());
+			report.count(original.as_ref(), None, left_count, 0);
 			continue;
 		};
-		match original {
-			_ if count > 1 && count > left_count => report.changed_on_two_devices += 1,
-			Some(old) if !old.same_as(&primary) => report.updated += 1,
-			None => report.added += 1,
-			Some(_) => {}
-		}
+		report.count(original.as_ref(), Some(&primary), left_count, count);
 		used_ids.insert(id);
 		match primary {
 			Candidate::Known(mut primary) => {

@@ -377,6 +377,10 @@ impl Remote {
 		self.provider
 	}
 
+	pub(super) fn is_current(&self, dir: &Path) -> bool {
+		credential_file_hash(dir, &self.profile).is_ok_and(|hash| hash == self.credential_file)
+	}
+
 	/// The session credential, after checking that setup has not replaced
 	/// the profile's credential file since unlock.
 	fn session_credentials(&self, dir: &Path) -> Result<Zeroizing<Vec<u8>>> {

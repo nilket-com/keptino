@@ -755,3 +755,52 @@ fn a_cap_can_drop_an_event_before_a_later_clear() {
 	assert_eq!(stamps(&left), [newest]);
 	assert_eq!(stamps(&right), [older, newest]);
 }
+
+#[test]
+fn report_counts_net_result_and_peer_open_uses_the_held_protection() {
+	let (here, a, b) = (create(), create(), create());
+	let first = stamp(3, 1);
+	let second = stamp(4, 2);
+	install(&a, 1, fields("mail", "A", first), []);
+	install(&b, 1, fields("mail", "B", second), []);
+	let partial = joined(&here, &a);
+	let merged = joined(&partial, &b);
+	assert_eq!(
+		report_between(&here, &merged).unwrap(),
+		MergeReport {
+			changed_on_two_devices: 1,
+			..MergeReport::default()
+		}
+	);
+	assert_eq!(merged.newest_writer_wall_time_ms(), Some(4));
+	assert_eq!(first.wall_time_ms(), 3);
+	assert!(first.is_writer(&stamp(1, 1).writer_file()));
+	assert!(!first.is_writer(&second.writer_file()));
+	record_edit(&merged, |record| {
+		let mut table = Writers::decode(record.get(WRITERS).unwrap()).unwrap();
+		table.observe(stamp(100, 4), 1);
+		record.set(WRITERS, &table.encode());
+	});
+	assert_eq!(merged.newest_writer_wall_time_ms(), Some(4));
+
+	let bytes = save(&a, None).0;
+	let mut envelope = Envelope::parse(&bytes, KdfParams::DEBUG).unwrap();
+	let peer = here
+		.open_peer(&envelope)
+		.map_err(|err| err.to_string())
+		.unwrap();
+	assert_eq!(peer.names(), ["mail"]);
+	peer.zeroize();
+	assert!(here.is_master_key(&KEY));
+	envelope.kdf = KdfParams::RELEASE;
+	assert_eq!(
+		here.open_peer(&envelope).err(),
+		Some(OpenPeerError::Protection)
+	);
+	envelope.kdf = KdfParams::DEBUG;
+	envelope.ciphertext[0] ^= 1;
+	assert!(matches!(
+		here.open_peer(&envelope),
+		Err(OpenPeerError::Open(OpenError::Decryption))
+	));
+}

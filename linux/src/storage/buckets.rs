@@ -28,6 +28,14 @@ pub(super) enum Store {
 }
 
 impl Store {
+	fn is_current(&self, dir: &Path) -> bool {
+		match self {
+			Self::Remote(remote) => remote.is_current(dir),
+			#[cfg(test)]
+			Self::Memory(_) => true,
+		}
+	}
+
 	pub(super) fn connect(dir: &Path, profile: &str) -> Result<Self, String> {
 		Remote::connect(dir, profile).map(Self::Remote)
 	}
@@ -144,6 +152,7 @@ pub enum Status {
 	/// that is not a vault.
 	Conflict(Option<Other>),
 	OtherVault(Option<Other>),
+	MergeHeld(Option<Other>, String),
 	/// Held a copy verified here and now holds nothing for this vault: the
 	/// revision of that copy, when this device still holds it (ADR 0091).
 	Missing(Option<u64>),
@@ -355,6 +364,7 @@ pub(super) struct Session {
 	/// The copy in each bucket the operator confirmed replacing in this
 	/// session: the one write over a copy not behind this session's.
 	replaced: BTreeMap<String, Digest>,
+	switch_changes: BTreeMap<String, u64>,
 }
 
 impl Session {
@@ -375,6 +385,7 @@ impl Session {
 			paused: gathered.paused,
 			base: None,
 			replaced: BTreeMap::new(),
+			switch_changes: BTreeMap::new(),
 		};
 		let verified = profiles::verified(&session.dir, db_name).unwrap_or_default();
 		for (name, store, fetch) in gathered.buckets {
@@ -416,6 +427,7 @@ impl Session {
 			paused: None,
 			base: None,
 			replaced: BTreeMap::new(),
+			switch_changes: BTreeMap::new(),
 		};
 		session.set_base(Arc::clone(&bytes));
 		let revision = session
@@ -445,6 +457,7 @@ impl Session {
 			paused: None,
 			base: None,
 			replaced: BTreeMap::new(),
+			switch_changes: BTreeMap::new(),
 		}
 	}
 
@@ -476,6 +489,7 @@ impl Session {
 			paused: Some("Test session".into()),
 			base: None,
 			replaced: BTreeMap::new(),
+			switch_changes: BTreeMap::new(),
 		}
 	}
 
@@ -523,9 +537,11 @@ impl Session {
 	pub(super) fn replaceable(&self, profile: &str) -> bool {
 		let found = self.found.get(profile).and_then(Fetch::summary);
 		match (self.status.get(profile), found, &self.base) {
-			(Some(Status::Conflict(Some(_))), Some(found), Some((_, base))) => {
-				found.salt == base.salt && found.revision != base.revision
-			}
+			(
+				Some(Status::Conflict(Some(_)) | Status::MergeHeld(Some(_), _)),
+				Some(found),
+				Some((_, base)),
+			) => found.salt == base.salt && found.revision != base.revision,
 			_ => false,
 		}
 	}
@@ -542,9 +558,41 @@ impl Session {
 			self.base = Some((bytes, summary));
 		}
 	}
+
+	pub(super) fn note_switch(&mut self, profile: &str) {
+		*self.switch_changes.entry(profile.to_owned()).or_default() += 1;
+	}
+
+	pub(super) fn mark_merge_holds(&mut self, failures: BTreeMap<String, MergeFailure>) {
+		for (name, failure) in failures {
+			let copy = self
+				.found
+				.get(&name)
+				.and_then(Fetch::summary)
+				.filter(|_| failure.authenticated)
+				.map(other);
+			self.status
+				.insert(name, Status::MergeHeld(copy, failure.reason));
+		}
+	}
+}
+
+/// Only an authenticated held copy may still be opened or explicitly replaced.
+pub(super) struct MergeFailure {
+	pub reason: String,
+	pub authenticated: bool,
+}
+
+fn other(summary: Summary) -> Other {
+	Other {
+		revision: summary.revision,
+		modified: summary.modified,
+		digest: summary.digest,
+	}
 }
 
 /// What one bucket's part of a save came to.
+#[derive(Clone)]
 enum Outcome {
 	Written,
 	Held(Status),
@@ -589,6 +637,7 @@ impl Report {
 				Status::Pending(reason) => format!("{name} pending: {reason}"),
 				Status::OtherVault(_) => format!("{name} holds another vault"),
 				Status::Missing(_) => format!("{name} no longer holds this vault"),
+				Status::MergeHeld(_, reason) => format!("{name} held: {reason}"),
 				_ => format!("{name} holds a copy not synced here"),
 			});
 		}
@@ -604,220 +653,411 @@ fn list(names: &[String]) -> String {
 	}
 }
 
-/// Uploads a save to every switched-on bucket at once (ADR 0088). Each
-/// bucket goes only over what was last verified there, or over the
-/// predecessor of a pending rekey; the rest are held and reported.
-pub(super) async fn save(
-	session: &Arc<Mutex<Session>>,
-	bytes: Arc<Vec<u8>>,
-	lineage: &Lineage,
-) -> Report {
-	let written = sync::digest(&bytes);
-	let summary = Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT)
-		.ok()
-		.map(|envelope| Summary::of(&bytes, &envelope));
-	let (dir, db_name, connect, mut stores, replaced) = {
-		let session = session.lock().unwrap_or_else(|e| e.into_inner());
-		(
-			session.dir.clone(),
-			session.db_name.clone(),
-			Arc::clone(&session.connect),
-			session.stores.clone(),
-			session.replaced.clone(),
-		)
-	};
-	let switches = match profiles::switches(&dir, &db_name) {
-		Ok(switches) => switches,
-		Err(err) => {
-			session.lock().unwrap_or_else(|e| e.into_inner()).paused = Some(err.clone());
-			return Report {
-				synced: Vec::new(),
-				problems: vec![("sync".into(), Status::Pending(err))],
-				settled: false,
-			};
-		}
-	};
-	let verified = match profiles::verified(&dir, &db_name) {
-		Ok(verified) => verified,
-		Err(err) => {
-			session.lock().unwrap_or_else(|e| e.into_inner()).paused = Some(err.clone());
-			return Report {
-				synced: Vec::new(),
-				problems: vec![("sync".into(), Status::Pending(err))],
-				settled: false,
-			};
-		}
-	};
-	let mut jobs = Vec::new();
-	let mut problems = Vec::new();
-	for name in &switches.on {
-		if !stores.contains_key(name) {
-			match connect(&dir, name) {
-				Ok(store) => {
-					stores.insert(name.clone(), store);
-				}
-				Err(err) => {
-					problems.push((name.clone(), Status::Pending(err)));
-					continue;
-				}
-			}
-		}
-		let store = stores[name].clone();
-		let seen = switches.verified(&verified, name);
-		let consented = replaced.get(name).copied();
-		let (dir, db_name, bytes) = (&dir, &db_name, &bytes);
-		jobs.push(async move {
-			let (fetch, outcome) = one(
-				dir,
-				db_name,
-				name,
-				&store,
-				bytes,
-				summary.as_ref(),
-				seen,
-				consented,
-				lineage,
-			)
-			.await;
-			(name.clone(), fetch, outcome)
-		});
-	}
-	let outcomes = join_all(jobs).await;
+/// An encrypted snapshot of the objects a save may use. A batch has no vault key.
+pub(super) struct SaveBatch {
+	dir: PathBuf,
+	db_name: String,
+	probes: Vec<Probe>,
+	problems: Vec<(String, Status)>,
+	verified: BTreeMap<String, Verified>,
+}
 
-	let mut synced = Vec::new();
-	// Read again: a switch may have changed a line while the save ran. A
-	// file damaged meanwhile is left as it is, and sync pauses.
-	let reread = profiles::verified(&dir, &db_name);
-	let readable = reread.is_ok();
-	let mut lines = reread.as_ref().cloned().unwrap_or(verified);
-	let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-	if let Err(err) = reread {
-		session.paused = Some(err.clone());
-		problems.push(("sync".into(), Status::Pending(err)));
+struct Probe {
+	name: String,
+	store: Store,
+	switch_change: u64,
+	fetched: Fetched,
+	fetch: Fetch,
+	action: SaveAction,
+}
+
+enum SaveAction {
+	Upload,
+	Merge,
+	Held(Outcome),
+}
+
+impl SaveBatch {
+	fn current(&self, sync: &Arc<Mutex<Session>>, probe: &Probe) -> bool {
+		let session = sync.lock().unwrap_or_else(|e| e.into_inner());
+		session
+			.switch_changes
+			.get(&probe.name)
+			.copied()
+			.unwrap_or_default()
+			== probe.switch_change
+			&& profiles::switches(&self.dir, &self.db_name)
+				.is_ok_and(|switches| switches.on.contains(&probe.name))
+			&& probe.store.is_current(&self.dir)
 	}
-	session.stores = stores;
-	for (name, fetch, outcome) in outcomes {
-		if let Some(fetch) = fetch {
-			session.found.insert(name.clone(), fetch);
+
+	pub(super) fn needs_merge(&self) -> bool {
+		self.probes
+			.iter()
+			.any(|probe| matches!(probe.action, SaveAction::Merge))
+	}
+
+	pub(super) fn merge_names(&self) -> String {
+		let names: Vec<_> = self
+			.probes
+			.iter()
+			.filter(|probe| matches!(probe.action, SaveAction::Merge))
+			.map(|probe| profiles::shown(&probe.name))
+			.collect();
+		list(&names)
+	}
+
+	pub(super) fn peers(
+		&mut self,
+		sync: &Arc<Mutex<Session>>,
+	) -> Vec<(String, Arc<Vec<u8>>, Digest)> {
+		let mut peers = Vec::new();
+		for i in 0..self.probes.len() {
+			let probe = &self.probes[i];
+			if !matches!(probe.action, SaveAction::Merge) {
+				continue;
+			}
+			if self.current(sync, probe) {
+				let summary = probe.fetch.summary().expect("merge candidate");
+				peers.push((
+					probe.name.clone(),
+					probe.fetch.bytes().expect("merge candidate"),
+					summary.digest,
+				));
+			} else {
+				self.probes[i].action = SaveAction::Held(Outcome::Skipped);
+			}
 		}
-		match outcome {
-			Outcome::Written => {
-				lines.insert(name.clone(), Verified::Object(written));
-				session.status.insert(
-					name.clone(),
-					Status::Synced(summary.and_then(|copy| copy.revision)),
-				);
-				synced.push(name);
-			}
-			Outcome::Held(status) => problems.push((name, status)),
-			Outcome::Diverged(status, line) => {
-				if let Some(line) = line {
-					lines.insert(name.clone(), line);
-				}
-				problems.push((name, status));
-			}
-			Outcome::Skipped => {}
+		peers
+	}
+
+	pub(super) fn accept_merge(&mut self, name: &str) {
+		if let Some(probe) = self.probes.iter_mut().find(|probe| probe.name == name) {
+			probe.action = SaveAction::Upload;
 		}
 	}
-	for (name, status) in &problems {
-		session.status.insert(name.clone(), status.clone());
+
+	pub(super) fn hold_merge(&mut self, name: &str, failure: MergeFailure) {
+		if let Some(probe) = self.probes.iter_mut().find(|probe| probe.name == name) {
+			let held = probe
+				.fetch
+				.summary()
+				.filter(|_| failure.authenticated)
+				.map(other);
+			probe.action = SaveAction::Held(Outcome::Held(Status::MergeHeld(held, failure.reason)));
+		}
 	}
-	let recorded = readable
-		&& match profiles::write_verified(&dir, &db_name, &lines) {
-			Ok(()) => true,
-			Err(err) => {
-				let err = format!("Cannot record what the buckets hold: {err}");
-				crate::logger::error(&err);
-				problems.push(("sync".into(), Status::Pending(err)));
-				false
-			}
+
+	pub(super) async fn upload(self, sync: &Arc<Mutex<Session>>, bytes: Arc<Vec<u8>>) -> Report {
+		if self.probes.is_empty() && self.problems.iter().any(|(name, _)| name == "sync") {
+			return Report {
+				synced: Vec::new(),
+				problems: self.problems,
+				settled: false,
+			};
+		}
+		let written = sync::digest(&bytes);
+		let summary = Envelope::parse(&bytes, KdfParams::BUILD_DEFAULT)
+			.ok()
+			.map(|envelope| Summary::of(&bytes, &envelope));
+		let mut jobs = Vec::new();
+		for probe in &self.probes {
+			let bytes = &bytes;
+			let batch = &self;
+			jobs.push(async move {
+				let outcome = match &probe.action {
+					SaveAction::Held(outcome) => outcome.clone(),
+					SaveAction::Merge => Outcome::Held(Status::MergeHeld(
+						probe.fetch.summary().map(other),
+						"Save again to merge.".into(),
+					)),
+					SaveAction::Upload => batch.put(sync, probe, bytes, written).await,
+				};
+				(probe.name.clone(), Some(probe.fetch.clone()), outcome)
+			});
+		}
+		let outcomes = join_all(jobs).await;
+		let SaveBatch {
+			dir,
+			db_name,
+			probes,
+			mut problems,
+			verified,
+		} = self;
+		let stores = probes.into_iter().map(|probe| (probe.name, probe.store));
+		let mut synced = Vec::new();
+		// Read again: a switch may have changed a line while the save ran. A
+		// file damaged meanwhile is left as it is, and sync pauses.
+		let local_lock = persistence::local_writes(&dir);
+		let reread = match &local_lock {
+			Ok(_) => profiles::verified(&dir, &db_name),
+			Err(err) => Err(err.to_string()),
 		};
-	if let Some(summary) = summary {
-		session.base = Some((Arc::clone(&bytes), summary));
+		let readable = reread.is_ok();
+		let mut lines = reread.as_ref().cloned().unwrap_or(verified);
+		let mut session = sync.lock().unwrap_or_else(|e| e.into_inner());
+		if let Err(err) = reread {
+			session.paused = Some(err.clone());
+			problems.push(("sync".into(), Status::Pending(err)));
+		}
+		session.stores.extend(stores);
+		for (name, fetch, outcome) in outcomes {
+			if let Some(fetch) = fetch {
+				session.found.insert(name.clone(), fetch);
+			}
+			match outcome {
+				Outcome::Written => {
+					lines.insert(name.clone(), Verified::Object(written));
+					session.status.insert(
+						name.clone(),
+						Status::Synced(summary.and_then(|copy| copy.revision)),
+					);
+					synced.push(name);
+				}
+				Outcome::Held(status) => problems.push((name, status)),
+				Outcome::Diverged(status, line) => {
+					if let Some(line) = line {
+						lines.insert(name.clone(), line);
+					}
+					problems.push((name, status));
+				}
+				Outcome::Skipped => {}
+			}
+		}
+		for (name, status) in &problems {
+			session.status.insert(name.clone(), status.clone());
+		}
+		let recorded = readable
+			&& match profiles::write_verified(&dir, &db_name, &lines) {
+				Ok(()) => true,
+				Err(err) => {
+					let err = format!("Cannot record what the buckets hold: {err}");
+					crate::logger::error(&err);
+					problems.push(("sync".into(), Status::Pending(err)));
+					false
+				}
+			};
+		if let Some(summary) = summary {
+			session.base = Some((Arc::clone(&bytes), summary));
+		}
+		// A pending rekey is finished only when every switched-on bucket took
+		// this save and that is on record, and no bucket, switched off
+		// included, was last verified holding a copy from before: switched on
+		// again, that one is caught up as the rekey's predecessor.
+		let settled = problems.is_empty()
+			&& recorded
+			&& !lines
+				.values()
+				.any(|line| matches!(line, Verified::Object(digest) if *digest != written));
+		Report {
+			synced,
+			problems,
+			settled,
+		}
 	}
-	// A pending rekey is finished only when every switched-on bucket took
-	// this save and that is on record, and no bucket, switched off
-	// included, was last verified holding a copy from before: switched on
-	// again, that one is caught up as the rekey's predecessor.
-	let settled = problems.is_empty()
-		&& recorded
-		&& !lines
-			.values()
-			.any(|line| matches!(line, Verified::Object(digest) if *digest != written));
-	Report {
-		synced,
-		problems,
-		settled,
+
+	async fn put(
+		&self,
+		sync: &Arc<Mutex<Session>>,
+		probe: &Probe,
+		bytes: &[u8],
+		written: Digest,
+	) -> Outcome {
+		if !self.current(sync, probe) {
+			return Outcome::Skipped;
+		}
+		if probe
+			.fetch
+			.summary()
+			.is_some_and(|copy| copy.digest == written)
+		{
+			return Outcome::Written;
+		}
+		// The batch waited for every probe. Compare again next to any
+		// unconditional PUT, including when the batch needed no merge.
+		if !probe.fetched.conditional {
+			let current = match probe.store.fetch(&self.dir, &self.db_name).await {
+				Ok(current) => current,
+				Err(err) => return Outcome::Held(Status::Pending(err)),
+			};
+			if current.bytes.as_deref().map(sync::digest)
+				!= probe.fetched.bytes.as_deref().map(sync::digest)
+			{
+				return Outcome::Held(Status::Conflict(None));
+			}
+			if !self.current(sync, probe) {
+				return Outcome::Skipped;
+			}
+		}
+		match probe
+			.store
+			.upload(&self.dir, &self.db_name, bytes, &probe.fetched)
+			.await
+		{
+			Ok(()) => Outcome::Written,
+			Err(UploadError::Changed) => Outcome::Held(Status::Conflict(None)),
+			Err(UploadError::Failed(err)) => Outcome::Held(Status::Pending(err)),
+		}
 	}
 }
 
-/// One bucket's part of a save: fetch, ask the core, upload or hold. The
-/// switch is read again before each request.
+pub(super) fn same_protection(a: &Envelope, b: &Envelope) -> bool {
+	a.salt == b.salt && a.kdf == b.kdf && a.slots == b.slots
+}
+
+/// Fetches every destination before an upload can go out. The fetch that
+/// classifies an object is also the source of its eventual precondition.
+pub(super) async fn probe_save(
+	sync: &Arc<Mutex<Session>>,
+	bytes: &[u8],
+	lineage: &Lineage,
+	merge: bool,
+) -> SaveBatch {
+	let (dir, db_name, connect, stores, replaced, switch_changes) = {
+		let session = sync.lock().unwrap_or_else(|e| e.into_inner());
+		let (dir, db_name) = session.place();
+		(
+			dir,
+			db_name,
+			Arc::clone(&session.connect),
+			session.stores.clone(),
+			session.replaced.clone(),
+			session.switch_changes.clone(),
+		)
+	};
+	let pending = profiles::switches(&dir, &db_name)
+		.and_then(|switches| Ok((switches, profiles::verified(&dir, &db_name)?)));
+	let (switches, verified) = match pending {
+		Ok(value) => value,
+		Err(err) => {
+			sync.lock().unwrap_or_else(|e| e.into_inner()).paused = Some(err.clone());
+			return SaveBatch {
+				dir,
+				db_name,
+				probes: Vec::new(),
+				problems: vec![("sync".into(), Status::Pending(err))],
+				verified: BTreeMap::new(),
+			};
+		}
+	};
+	let ours = Envelope::parse(bytes, KdfParams::BUILD_DEFAULT).ok();
+	let summary = ours.as_ref().map(|envelope| Summary::of(bytes, envelope));
+	let written = sync::digest(bytes);
+	let mut probes = Vec::new();
+	let mut problems = Vec::new();
+	let jobs = switches.on.iter().map(|name| {
+		let store = stores
+			.get(name)
+			.cloned()
+			.map_or_else(|| connect(&dir, name), Ok);
+		let verified = switches.verified(&verified, name);
+		let consent = replaced.get(name).copied();
+		let switch_change = switch_changes.get(name).copied().unwrap_or_default();
+		let (dir, db_name, ours) = (&dir, &db_name, &ours);
+		async move {
+			let store = store.map_err(Status::Pending)?;
+			if !profiles::switches(dir, db_name).is_ok_and(|now| now.on.contains(name)) {
+				return Ok(None);
+			}
+			let fetched = store.fetch(dir, db_name).await.map_err(Status::Pending)?;
+			let fetch = Fetch::of(Ok(fetched.clone()));
+			let eligible = merge
+				&& matches!(&fetch, Fetch::Object { summary, bytes }
+					if summary.digest != written && verified != Verified::Object(summary.digest)
+						&& consent != Some(summary.digest)
+					&& ours.as_ref().is_some_and(|ours| Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
+						.is_ok_and(|envelope| same_protection(ours, &envelope))));
+			let action = if eligible {
+				SaveAction::Merge
+			} else {
+				classify_save(
+					dir,
+					db_name,
+					&fetch,
+					summary.as_ref(),
+					verified,
+					consent,
+					lineage,
+					written,
+				)
+			};
+			Ok(Some(Probe {
+				name: name.clone(),
+				store,
+				switch_change,
+				fetched,
+				fetch,
+				action,
+			}))
+		}
+	});
+	for (name, result) in switches.on.iter().zip(join_all(jobs).await) {
+		match result {
+			Ok(Some(probe)) => probes.push(probe),
+			Ok(None) => {}
+			Err(err) => problems.push((name.clone(), err)),
+		}
+	}
+	SaveBatch {
+		dir,
+		db_name,
+		probes,
+		problems,
+		verified,
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn one(
+fn classify_save(
 	dir: &Path,
 	db_name: &str,
-	name: &str,
-	store: &Store,
-	bytes: &[u8],
+	fetch: &Fetch,
 	ours: Option<&Summary>,
 	verified: Verified,
 	replaced: Option<Digest>,
 	lineage: &Lineage,
-) -> (Option<Fetch>, Outcome) {
-	let written = sync::digest(bytes);
-	let still_on =
-		|| profiles::switches(dir, db_name).is_ok_and(|s| s.on.iter().any(|n| n == name));
-	if !still_on() {
-		return (None, Outcome::Skipped);
-	}
-	let fetched = match store.fetch(dir, db_name).await {
-		Ok(fetched) => fetched,
-		Err(err) => return (None, Outcome::Held(Status::Pending(err))),
-	};
-	let fetch = Fetch::of(Ok(fetched.clone()));
+	written: Digest,
+) -> SaveAction {
+	let hold = |status| SaveAction::Held(Outcome::Held(status));
 	let Some(found) = fetch.found() else {
-		return (Some(fetch), Outcome::Held(Status::Conflict(None)));
+		return hold(Status::Conflict(None));
 	};
-	// Already there, from this save or one just like it.
 	if fetch.summary().is_some_and(|copy| copy.digest == written) {
-		return (Some(fetch), Outcome::Written);
+		return SaveAction::Upload;
 	}
 	if lineage.foreign(fetch.summary().as_ref(), ours) {
-		let status = Status::of(State::OtherVault, &fetch);
-		return (Some(fetch), Outcome::Held(status));
+		return hold(Status::of(State::OtherVault, fetch));
 	}
-	// Another side of this vault at this save's revision or later is never
-	// written over, whatever was last verified there, unless the operator
-	// confirmed replacing exactly that copy in this session.
 	if let (Some(copy), Some(ours)) = (fetch.summary(), ours)
 		&& sync::not_behind(&copy, ours)
 		&& replaced != Some(copy.digest)
 	{
-		let status = Status::of(State::Conflict, &fetch);
-		let line = sync::hold_line(verified, copy.digest);
-		return (Some(fetch), Outcome::Diverged(status, line));
+		return SaveAction::Held(Outcome::Diverged(
+			Status::of(State::Conflict, fetch),
+			sync::hold_line(verified, copy.digest),
+		));
 	}
+	let verified = match (replaced, fetch.summary()) {
+		(Some(digest), Some(copy)) if digest == copy.digest => Verified::Object(digest),
+		_ => verified,
+	};
 	match sync::before_upload(verified, &found, lineage.predecessor) {
-		Write::Hold(State::Missing) => {
-			(Some(fetch), Outcome::Held(missing(dir, db_name, verified)))
-		}
-		Write::Hold(state) => {
-			let status = Status::held(state, &fetch, ours);
-			(Some(fetch), Outcome::Held(status))
-		}
-		Write::IfAbsent | Write::IfMatches(_) => {
-			if !still_on() {
-				return (Some(fetch), Outcome::Skipped);
-			}
-			let outcome = match store.upload(dir, db_name, bytes, &fetched).await {
-				Ok(()) => Outcome::Written,
-				Err(UploadError::Changed) => Outcome::Held(Status::Conflict(None)),
-				Err(UploadError::Failed(err)) => Outcome::Held(Status::Pending(err)),
-			};
-			(Some(fetch), outcome)
-		}
+		Write::Hold(State::Missing) => hold(missing(dir, db_name, verified)),
+		Write::Hold(state) => hold(Status::held(state, fetch, ours)),
+		Write::IfAbsent | Write::IfMatches(_) => SaveAction::Upload,
 	}
+}
+
+#[cfg(test)]
+pub(super) async fn save(
+	sync: &Arc<Mutex<Session>>,
+	bytes: Arc<Vec<u8>>,
+	lineage: &Lineage,
+) -> Report {
+	probe_save(sync, &bytes, lineage, false)
+		.await
+		.upload(sync, bytes)
+		.await
 }
 
 /// Switches a bucket on for the vault and checks it at once against the
@@ -1111,6 +1351,7 @@ pub(super) mod memory {
 		pub object: Mutex<Option<Vec<u8>>>,
 		pub reachable: Mutex<bool>,
 		pub requests: Mutex<usize>,
+		pub unconditional: Mutex<bool>,
 		/// An object another writer puts here just before the next upload,
 		/// for a conditional upload that loses the race.
 		pub race: Mutex<Option<Vec<u8>>>,
@@ -1159,7 +1400,7 @@ pub(super) mod memory {
 			Ok(Fetched {
 				etag: object.as_deref().map(Self::etag),
 				bytes: object,
-				conditional: true,
+				conditional: !*self.unconditional.lock().unwrap(),
 			})
 		}
 

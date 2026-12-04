@@ -1,0 +1,858 @@
+//! The local commit, key-free bucket probe, and second commit of a merge.
+use super::*;
+use crate::storage::buckets::{MergeFailure, SaveBatch};
+use libkeptino::vault::{MergeHold, MergeReport, OpenPeerError, merge, report_between};
+
+#[derive(Clone)]
+pub struct SaveToken(Arc<Mutex<Session>>);
+
+struct Committed {
+	bytes: Arc<Vec<u8>>,
+	revision: u64,
+}
+
+pub struct PendingSave {
+	first: Committed,
+	batch: SaveBatch,
+	rekey: Option<RekeyMarker>,
+}
+
+impl PendingSave {
+	pub fn retry_message(&self) -> String {
+		format!(
+			"Saved. Not merged yet: save again to merge with {}.",
+			self.batch.merge_names()
+		)
+	}
+}
+
+pub enum SaveStage {
+	Done(String, bool),
+	Merge(Box<PendingSave>),
+}
+
+pub struct Wipe(Option<Database>);
+
+impl Wipe {
+	pub(super) fn new(db: Database) -> Self {
+		Self(Some(db))
+	}
+
+	pub(super) fn take(mut self) -> Database {
+		self.0.take().expect("vault is present")
+	}
+}
+
+impl std::ops::Deref for Wipe {
+	type Target = Database;
+
+	fn deref(&self) -> &Database {
+		self.0.as_ref().expect("vault is present")
+	}
+}
+
+impl Drop for Wipe {
+	fn drop(&mut self) {
+		if let Some(db) = self.0.take() {
+			db.zeroize();
+		}
+	}
+}
+
+fn floor(dir: &Path, name: &str) -> Option<u64> {
+	fs::read_to_string(dir.join(format!("{name}.revision")))
+		.ok()?
+		.trim()
+		.parse()
+		.ok()
+}
+
+fn remember(dir: &Path, name: &str, revision: u64) {
+	if floor(dir, name).is_none_or(|seen| revision > seen)
+		&& let Err(err) = write_atomic(
+			&dir.join(format!(".{name}.revision")),
+			&dir.join(format!("{name}.revision")),
+			revision.to_string().as_bytes(),
+		) {
+		error(&format!("Cannot record the vault revision: {err}"));
+	}
+}
+
+fn same_local(dir: &Path, name: &str, expected: Digest) -> bool {
+	read_bounded(&dir.join(format!("{name}.keptino")))
+		.is_ok_and(|bytes| sync::digest(&bytes) == expected)
+}
+
+fn write_database(
+	db: &Database,
+	dir: &Path,
+	name: &str,
+	marker: Option<&RekeyMarker>,
+	merged: bool,
+) -> Result<Committed, SaveFailure> {
+	let bytes = db.save_with(
+		WRITE_AAD_FORMAT,
+		KdfParams::BUILD_DEFAULT,
+		read_writer(dir, name),
+		|bytes, writer, revision| {
+			if let Some(marker) = marker {
+				let marker = RekeyMarker {
+					revision,
+					..marker.clone()
+				};
+				marker
+					.write_in(dir, name)
+					.map_err(|_| SaveFailure::Refused("Cannot record the rekey.".into()))?;
+			}
+			if let Some(writer) = writer {
+				write_writer(dir, name, &writer)?;
+			}
+			commit_local(dir, name, bytes)?;
+			if merged && !same_local(dir, name, sync::digest(bytes)) {
+				return Err(SaveFailure::Unverified);
+			}
+			Ok(())
+		},
+	)?;
+	let revision = db.revision().expect("the saved revision");
+	remember(dir, name, revision);
+	Ok(Committed {
+		bytes: Arc::new(bytes),
+		revision,
+	})
+}
+
+impl OpenedVault {
+	pub fn owns_save(&self, token: &SaveToken) -> bool {
+		Arc::ptr_eq(&self.sync, &token.0)
+	}
+
+	/// The first save commits before the returned future polls any bucket.
+	pub fn start_save(&self) -> (SaveToken, impl Future<Output = SaveStage> + use<>) {
+		let sync = Arc::clone(&self.sync);
+		let token = SaveToken(Arc::clone(&sync));
+		let rekey = Arc::clone(&self.rekey);
+		let marker = rekey.lock().unwrap_or_else(|e| e.into_inner()).clone();
+		let (dir, name) = self.lock_sync().place();
+		let local = (|| {
+			let _writes = local_writes(&dir)?;
+			if self.write_unverified.load(Ordering::Acquire) {
+				return Err(SaveFailure::Unverified);
+			}
+			policy::check_revision(self.database.revision(), floor(&dir, &name)).map_err(|_| {
+				SaveFailure::Refused(
+					"Another session saved this vault. Reopen before saving.".into(),
+				)
+			})?;
+			write_database(&self.database, &dir, &name, marker.as_ref(), false)
+		})();
+		if matches!(local, Err(SaveFailure::Unverified)) {
+			self.pause_unverified();
+		}
+		let unverified = Arc::clone(&self.write_unverified);
+		(token, async move {
+			let first = match local {
+				Ok(local) => local,
+				Err(err) => return SaveStage::Done(format!("Not saved: {err}"), false),
+			};
+			let paused = {
+				let mut session = sync.lock().unwrap_or_else(|e| e.into_inner());
+				session.set_base(Arc::clone(&first.bytes));
+				session.paused.clone()
+			};
+			if let Some(reason) = paused {
+				return SaveStage::Done(format!("Saved locally only. {reason}"), false);
+			}
+			let batch =
+				buckets::probe_save(&sync, &first.bytes, &Lineage::of(marker.as_ref()), true).await;
+			if batch.needs_merge() {
+				SaveStage::Merge(Box::new(PendingSave {
+					first,
+					batch,
+					rekey: marker,
+				}))
+			} else {
+				send_save(
+					sync,
+					rekey,
+					marker,
+					name,
+					unverified,
+					batch,
+					first.bytes,
+					None,
+				)
+				.await
+			}
+		})
+	}
+
+	/// The headless harness drives the same transitions as the window.
+	pub async fn save_synced(&mut self) -> Result<String, String> {
+		let (_, started) = self.start_save();
+		let stage = match started.await {
+			SaveStage::Merge(batch) => self.finish_save_merge(*batch).await,
+			done => done,
+		};
+		match stage {
+			SaveStage::Done(message, true) => Ok(message),
+			SaveStage::Done(message, false) => Err(message),
+			SaveStage::Merge(_) => unreachable!("only the first stage can request a merge"),
+		}
+	}
+
+	pub fn finish_save_merge(
+		&mut self,
+		mut pending: PendingSave,
+	) -> impl Future<Output = SaveStage> + use<> {
+		let result = self.apply_save_merge(&mut pending);
+		let sync = Arc::clone(&self.sync);
+		let rekey = Arc::clone(&self.rekey);
+		let unverified = Arc::clone(&self.write_unverified);
+		let (_, name) = self.lock_sync().place();
+		async move {
+			match result {
+				Ok((bytes, note)) => {
+					send_save(
+						sync,
+						rekey,
+						pending.rekey,
+						name,
+						unverified,
+						pending.batch,
+						bytes,
+						note,
+					)
+					.await
+				}
+				Err(reason) => SaveStage::Done(reason, false),
+			}
+		}
+	}
+
+	fn apply_save_merge(
+		&mut self,
+		pending: &mut PendingSave,
+	) -> Result<(Arc<Vec<u8>>, Option<String>), String> {
+		if self.write_unverified.load(Ordering::Acquire)
+			|| self.database.revision() != Some(pending.first.revision)
+		{
+			return Err(pending.retry_message());
+		}
+		let (dir, name) = self.lock_sync().place();
+		let mut opened = Vec::new();
+		for (profile, bytes, digest) in pending.batch.peers(&self.sync) {
+			match parse_envelope(&bytes, "Bucket")
+				.and_then(|envelope| open_peer(&self.database, &envelope))
+			{
+				Ok(peer) => opened.push((profile, digest, peer)),
+				Err(reason) => pending.batch.hold_merge(
+					&profile,
+					MergeFailure {
+						reason,
+						authenticated: false,
+					},
+				),
+			}
+		}
+		if opened.is_empty() {
+			return Ok((Arc::clone(&pending.first.bytes), None));
+		}
+		let named = opened
+			.iter()
+			.map(|(profile, _, _)| profiles::shown(profile))
+			.collect::<Vec<_>>();
+		let staged = match combine(&self.database, opened.iter().map(|(_, _, copy)| &**copy)) {
+			Ok(staged) => staged,
+			Err(error) => {
+				for (profile, _, _) in &opened {
+					pending.batch.hold_merge(
+						profile,
+						MergeFailure {
+							reason: error.to_string(),
+							authenticated: true,
+						},
+					);
+				}
+				return Ok((
+					Arc::clone(&pending.first.bytes),
+					Some(hold_line(&named, &error)),
+				));
+			}
+		};
+		let line = merge_line(&named, staged.1, &staged.0);
+		let verified = opened
+			.iter()
+			.map(|(profile, digest, _)| (profile.clone(), *digest))
+			.collect::<Vec<_>>();
+		let saved = (|| {
+			let _writes = local_writes(&dir)?;
+			if !same_local(&dir, &name, sync::digest(&pending.first.bytes))
+				|| policy::check_revision(Some(pending.first.revision), floor(&dir, &name)).is_err()
+			{
+				return Err(SaveFailure::Refused(
+					"This device's copy changed. Reopen before merging.".into(),
+				));
+			}
+			let saved = write_merged(&staged.0, &dir, &name)?;
+			match record_peers(&dir, &name, &verified) {
+				Ok(()) => {
+					for (profile, _) in &verified {
+						pending.batch.accept_merge(profile);
+					}
+				}
+				Err(reason) => {
+					for (profile, _) in &verified {
+						pending.batch.hold_merge(
+							profile,
+							MergeFailure {
+								reason: reason.clone(),
+								authenticated: true,
+							},
+						);
+					}
+				}
+			}
+			Ok(saved)
+		})();
+		let saved = match saved {
+			Ok(saved) => saved,
+			Err(error) => {
+				if matches!(error, SaveFailure::Unverified) {
+					self.pause_unverified();
+				}
+				return Err(format!("Saved locally. Merge was not saved: {error}"));
+			}
+		};
+		self.adopt_merge(staged.0, &saved);
+		Ok((saved.bytes, Some(line)))
+	}
+
+	fn adopt_merge(&mut self, db: Wipe, saved: &Committed) {
+		mem::replace(&mut self.database, db.take()).zeroize();
+		self.lock_sync().set_base(Arc::clone(&saved.bytes));
+	}
+
+	fn pause_unverified(&self) {
+		self.write_unverified.store(true, Ordering::Release);
+		self.lock_sync().paused = Some(SaveFailure::Unverified.to_string());
+	}
+
+	pub fn writer_file(&self) -> Option<[u8; 16]> {
+		let (dir, name) = self.lock_sync().place();
+		read_writer(&dir, &name)
+	}
+
+	pub fn has_mergeable_displaced(&self, shown: Digest) -> bool {
+		let (dir, name) = self.lock_sync().place();
+		let Ok(bytes) = displaced_shown(&dir, &name, shown) else {
+			return false;
+		};
+		let Ok(envelope) = parse_envelope(&bytes, "Displaced") else {
+			return false;
+		};
+		self.database.salt() == Some(envelope.salt)
+			&& vault_cost(&self.database) == envelope.kdf
+			&& keys::slots_of(&self.database) == envelope.slots
+	}
+
+	pub fn merge_displaced(&mut self, shown: Digest) -> Result<String, String> {
+		if self.write_unverified.load(Ordering::Acquire) {
+			return Err(SaveFailure::Unverified.to_string());
+		}
+		let (dir, name, expected) = {
+			let sync = self.lock_sync();
+			let (dir, name) = sync.place();
+			let expected = sync
+				.base
+				.as_ref()
+				.map(|(_, summary)| summary.digest)
+				.ok_or("The copy on this device is unknown. Reopen before merging.")?;
+			(dir, name, expected)
+		};
+		let bytes = displaced_shown(&dir, &name, shown)?;
+		let peer = open_peer(&self.database, &parse_envelope(&bytes, "Displaced")?)?;
+		let names = ["the displaced copy".to_owned()];
+		let (staged, report) =
+			combine(&self.database, [&*peer]).map_err(|err| hold_line(&names, &err))?;
+		let line = merge_line(&names, report, &staged);
+		let (saved, removal) = {
+			let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
+			displaced_shown(&dir, &name, shown)?;
+			if !same_local(&dir, &name, expected)
+				|| policy::check_revision(self.database.revision(), floor(&dir, &name)).is_err()
+			{
+				return Err("This device's copy changed. Reopen before merging.".into());
+			}
+			let saved = match write_merged(&staged, &dir, &name) {
+				Ok(saved) => saved,
+				Err(err) => {
+					if matches!(err, SaveFailure::Unverified) {
+						self.pause_unverified();
+					}
+					return Err(err.to_string());
+				}
+			};
+			let removal =
+				displaced_shown(&dir, &name, shown).and_then(|_| remove_displaced(&dir, &name));
+			(saved, removal)
+		};
+		self.adopt_merge(staged, &saved);
+		Ok(match removal {
+			Ok(()) => line,
+			Err(reason) => format!("{line} {reason} Check {name}.keptino.displaced in Storage."),
+		})
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_save(
+	sync: Arc<Mutex<Session>>,
+	rekey: Arc<Mutex<Option<RekeyMarker>>>,
+	marker: Option<RekeyMarker>,
+	name: String,
+	unverified: Arc<AtomicBool>,
+	batch: SaveBatch,
+	bytes: Arc<Vec<u8>>,
+	note: Option<String>,
+) -> SaveStage {
+	if unverified.load(Ordering::Acquire) {
+		return SaveStage::Done(SaveFailure::Unverified.to_string(), false);
+	}
+	let report = batch.upload(&sync, bytes).await;
+	if marker.is_some() && report.settled {
+		let mut pending = rekey.lock().unwrap_or_else(|e| e.into_inner());
+		if *pending == marker {
+			*pending = None;
+			let (dir, _) = sync.lock().unwrap_or_else(|err| err.into_inner()).place();
+			RekeyMarker::remove_in(&dir, &name);
+		}
+	}
+	let status = report.message(None);
+	let message = note.map_or_else(|| status.clone(), |note| format!("{note} {status}"));
+	if report.problems.is_empty() {
+		info(&status);
+	} else {
+		warn("Saved locally. One or more buckets need attention in Storage.");
+	}
+	SaveStage::Done(message, report.problems.is_empty())
+}
+
+pub(super) fn open_peer(here: &Database, envelope: &Envelope) -> Result<Wipe, String> {
+	here.open_peer(envelope)
+		.map(Wipe::new)
+		.map_err(|error| match error {
+			OpenPeerError::Protection => error.to_string(),
+			OpenPeerError::Open(_) => "This copy could not be opened.".into(),
+		})
+}
+
+pub(super) fn combine<'a>(
+	here: &Database,
+	copies: impl IntoIterator<Item = &'a Database>,
+) -> Result<(Wipe, MergeReport), MergeHold> {
+	let mut staged: Option<Wipe> = None;
+	for copy in copies {
+		let (next, _) = merge(staged.as_deref().unwrap_or(here), copy)?;
+		staged = Some(Wipe::new(next));
+	}
+	let staged = staged.expect("at least one peer");
+	let report = report_between(here, &staged)?;
+	Ok((staged, report))
+}
+
+fn write_merged(db: &Database, dir: &Path, name: &str) -> Result<Committed, SaveFailure> {
+	db.set_meta_entry(MetaEntry::new("db_name", name));
+	write_database(db, dir, name, None, true)
+}
+
+fn record_peers(dir: &Path, name: &str, verified: &[(String, Digest)]) -> Result<(), String> {
+	let mut lines = profiles::verified(dir, name)?;
+	for (profile, digest) in verified {
+		lines.insert(profile.clone(), Verified::Object(*digest));
+	}
+	profiles::write_verified(dir, name, &lines)
+		.map_err(|err| format!("Cannot record what the bucket holds: {err}"))
+}
+
+pub(super) fn hold_line(names: &[String], error: &MergeHold) -> String {
+	let step = match error {
+		MergeHold::NameInUse(_) => "Copy one to another name, delete the old one, then save.",
+		MergeHold::LaterKind => "Update Keptino on this device.",
+		_ => "This copy needs a look.",
+	};
+	format!("Not merged with {}: {error} {step}", names.join(" and "))
+}
+
+pub(super) fn merge_line(names: &[String], report: MergeReport, db: &Database) -> String {
+	let counts = [
+		(report.added, "added"),
+		(report.updated, "updated"),
+		(report.removed, "removed"),
+		(report.changed_on_two_devices, "changed on two devices"),
+	]
+	.into_iter()
+	.filter(|(count, _)| *count != 0)
+	.map(|(count, action)| format!("{count} {action}"))
+	.collect::<Vec<_>>();
+	let names = names.join(" and ");
+	let mut line = if counts.is_empty() {
+		format!("Merged with {names}; nothing changed here.")
+	} else {
+		format!("Merged with {names}: {}.", counts.join(", "))
+	};
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap_or_default();
+	if let Some(time) = db
+		.newest_writer_wall_time_ms()
+		.filter(|time| u128::from(*time) > now.as_millis() + 86_400_000)
+	{
+		line.push_str(&format!(
+			" A device's clock runs ahead: this vault holds a change dated {}.",
+			local_date(i64::try_from(time / 1_000).ok()),
+		));
+	}
+	line
+}
+
+/// The same candidates the unlock screen would offer for an unresolved fork.
+pub(super) fn fork_plan(
+	refusal: &Refusal,
+	local: Option<&(Arc<Vec<u8>>, Summary)>,
+	gathered: &Gathered,
+) -> Option<Plan> {
+	let Refusal::Choose { reason, copies } = refusal else {
+		return None;
+	};
+	if reason != FORK_HELP || copies.iter().any(|copy| copy.other_vault) {
+		return None;
+	}
+	let order = copies
+		.iter()
+		.map(|copy| match &copy.pick {
+			Pick::Local(_) => local.map(|(bytes, _)| (Arc::clone(bytes), Where::Local)),
+			Pick::Profile(name, _) => gathered
+				.buckets
+				.iter()
+				.find(|(profile, _, _)| profile == name)
+				.and_then(|(_, _, fetch)| fetch.bytes())
+				.map(|bytes| (bytes, Where::Bucket(name.clone()))),
+			Pick::Replacing { .. } => None,
+		})
+		.collect::<Option<Vec<_>>>()?;
+	let states = gathered
+		.buckets
+		.iter()
+		.map(|(profile, _, fetch)| {
+			let state = match fetch {
+				Fetch::Unreachable(_) => State::Pending,
+				Fetch::Absent
+					if matches!(
+						gathered.switches.verified(&gathered.verified, profile),
+						Verified::Object(_)
+					) =>
+				{
+					State::Missing
+				}
+				Fetch::Absent => State::Behind,
+				Fetch::Unreadable | Fetch::Object { .. } => State::Conflict,
+			};
+			(profile.clone(), state)
+		})
+		.collect();
+	Some(Plan {
+		order,
+		states,
+		records: BTreeMap::new(),
+		picked: false,
+		ranked: None,
+		guarded: true,
+	})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn unlock(
+	dir: PathBuf,
+	name: &str,
+	local: Option<&(Arc<Vec<u8>>, Summary)>,
+	observed: Option<&vault_file::Local>,
+	mut plan: Plan,
+	copies: Vec<(Envelope, Source)>,
+	first: libkeptino::vault::OpenedCopy<SecretMemory>,
+	gathered: Gathered,
+	connect: buckets::Connect,
+	rekey: Option<RekeyMarker>,
+) -> Result<OpenedVault, Refusal> {
+	let mut failed_digests = BTreeMap::new();
+	let mut opened = vec![(first.index, Wipe::new(first.database))];
+	for (index, (envelope, _)) in copies.iter().enumerate().skip(first.index + 1) {
+		match open_peer(&opened[0].1, envelope) {
+			Ok(peer) => opened.push((index, peer)),
+			Err(reason) => {
+				failed_digests.insert(sync::digest(&plan.order[index].0), reason);
+			}
+		}
+	}
+	for (bytes, _) in &plan.order[..first.index] {
+		failed_digests.insert(sync::digest(bytes), "This copy could not be opened.".into());
+	}
+	let mut failures: BTreeMap<_, _> = gathered
+		.buckets
+		.iter()
+		.filter_map(|(profile, _, fetch)| {
+			let summary = fetch.summary()?;
+			let reason = failed_digests.get(&summary.digest)?;
+			Some((
+				profile.clone(),
+				MergeFailure {
+					reason: reason.clone(),
+					authenticated: false,
+				},
+			))
+		})
+		.collect();
+	let here = opened
+		.iter()
+		.position(|(i, _)| plan.order[*i].1 == Where::Local)
+		.unwrap_or_default();
+	let (here_index, here) = opened.remove(here);
+	if let Some((_, states, records)) = plan
+		.ranked
+		.as_ref()
+		.and_then(|ranked| ranked.settled.get(here_index))
+	{
+		plan.states = states.clone();
+		plan.records = records.clone();
+	}
+	let mut recorded = Vec::new();
+	let mut authenticated = Vec::new();
+	let mut names = Vec::new();
+	for index in std::iter::once(here_index).chain(opened.iter().map(|(index, _)| *index)) {
+		let (bytes, place) = &plan.order[index];
+		let digest = sync::digest(bytes);
+		authenticated.push(digest);
+		if let Where::Bucket(profile) = place {
+			recorded.push((profile.clone(), digest));
+			names.push(profiles::shown(profile));
+		}
+	}
+	// A single open authenticates those bytes in every bucket holding them.
+	// Such aliases share the input's hold, or its verified line on success.
+	for (name, _, fetch) in &gathered.buckets {
+		if let Some(summary) = fetch.summary()
+			&& authenticated.contains(&summary.digest)
+			&& !recorded.iter().any(|(profile, _)| profile == name)
+		{
+			recorded.push((name.clone(), summary.digest));
+		}
+	}
+	let mut floor_copies = Vec::with_capacity(opened.len() + 1);
+	floor_copies.push(here.revision());
+	floor_copies.extend(opened.iter().map(|(_, peer)| peer.revision()));
+	let result = if opened.is_empty() {
+		None
+	} else {
+		match combine(&here, opened.iter().map(|(_, peer)| &**peer)) {
+			Ok(result) => Some(result),
+			Err(error) => {
+				for (profile, _) in &recorded {
+					failures.insert(
+						profile.clone(),
+						MergeFailure {
+							reason: error.to_string(),
+							authenticated: true,
+						},
+					);
+				}
+				let held_names = recorded
+					.iter()
+					.map(|(profile, _)| profiles::shown(profile))
+					.collect::<Vec<_>>();
+				let note = hold_line(&held_names, &error);
+				return keep_one_at_unlock(
+					name,
+					dir,
+					local,
+					observed,
+					plan,
+					here_index,
+					here,
+					gathered,
+					connect,
+					rekey,
+					failures,
+					Some(note),
+				)
+				.await;
+			}
+		}
+	};
+	drop(opened);
+	let Some((staged, report)) = result else {
+		return keep_one_at_unlock(
+			name, dir, local, observed, plan, here_index, here, gathered, connect, rekey, failures,
+			None,
+		)
+		.await;
+	};
+	for (profile, digest) in &recorded {
+		recheck_bucket(&gathered, &dir, name, profile, *digest).await?;
+	}
+	let note = merge_line(&names, report, &staged);
+	let saved = {
+		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
+		let path = dir.join(format!("{name}.keptino"));
+		let unchanged = if let Some(observed) = observed {
+			repair_file::unchanged(&path, observed.guard)
+		} else {
+			matches!(fs::symlink_metadata(&path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+		};
+		if !unchanged {
+			return Err("This device's copy changed while the vault was unlocking. Nothing was changed; unlock again.".into());
+		}
+		for revision in floor_copies {
+			check_revision(revision, floor(&dir, name), name)?;
+		}
+		if observed.is_some() && local.is_none() {
+			repair_file::preserve_damaged(&path)
+				.map_err(|err| format!("Cannot keep the damaged copy: {err}"))?;
+		}
+		let saved = write_merged(&staged, &dir, name).map_err(|err| err.to_string())?;
+		match record_peers(&dir, name, &recorded) {
+			Ok(()) => {
+				for (profile, _) in recorded {
+					plan.states.insert(profile, State::Behind);
+				}
+			}
+			Err(reason) => {
+				for (profile, _) in recorded {
+					failures.insert(
+						profile,
+						MergeFailure {
+							reason: reason.clone(),
+							authenticated: true,
+						},
+					);
+				}
+			}
+		}
+		saved
+	};
+	let mut session = Session::new(dir, name, connect, gathered, &plan.states);
+	session.mark_merge_holds(failures);
+	session.set_base(saved.bytes);
+	Ok(OpenedVault {
+		database: staged.take(),
+		sync: Arc::new(Mutex::new(session)),
+		rekey: Arc::new(Mutex::new(rekey)),
+		newest: None,
+		repair_note: (observed.is_some() && local.is_none())
+			.then(|| "The damaged copy was kept beside the vault.".into()),
+		write_unverified: Arc::default(),
+		merge_note: Some(note),
+	})
+}
+
+async fn recheck_bucket(
+	gathered: &Gathered,
+	dir: &Path,
+	name: &str,
+	profile: &str,
+	digest: Digest,
+) -> Result<(), Refusal> {
+	let now = match gathered.buckets.iter().find(|(name, _, _)| name == profile) {
+		Some((_, Ok(store), _)) => buckets::digest_now(store, dir, name).await.ok().flatten(),
+		_ => None,
+	};
+	if now == Some(digest) {
+		Ok(())
+	} else {
+		Err(format!(
+			"{} changed while the vault was unlocking. Nothing was changed; unlock again.",
+			profiles::shown(profile)
+		)
+		.into())
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn keep_one_at_unlock(
+	name: &str,
+	dir: PathBuf,
+	local: Option<&(Arc<Vec<u8>>, Summary)>,
+	observed: Option<&vault_file::Local>,
+	mut plan: Plan,
+	index: usize,
+	here: Wipe,
+	gathered: Gathered,
+	connect: buckets::Connect,
+	rekey: Option<RekeyMarker>,
+	failures: BTreeMap<String, MergeFailure>,
+	note: Option<String>,
+) -> Result<OpenedVault, Refusal> {
+	let (bytes, at) = plan.order[index].clone();
+	let revision = here.revision();
+	check_revision(revision, floor(&dir, name), name)?;
+	if let Where::Bucket(profile) = &at {
+		recheck_bucket(&gathered, &dir, name, profile, sync::digest(&bytes)).await?;
+	}
+	let held = note.is_some();
+	let ranked = plan.ranked.is_some();
+	let install_index = if held || !ranked {
+		plan.order = vec![(Arc::clone(&bytes), at.clone())];
+		plan.ranked = None;
+		0
+	} else {
+		index
+	};
+	plan.records
+		.retain(|name, _| !held && !failures.contains_key(name));
+	plan.guarded = true;
+	let installed = install_observed(&dir, name, &plan, install_index, local, observed)?;
+	if let Some(reason) = installed.not_kept {
+		return Err(reason.into());
+	}
+	{
+		let _writes = local_writes(&dir).map_err(|err| err.to_string())?;
+		check_revision(revision, floor(&dir, name), name)?;
+		if let Some(revision) = revision {
+			remember(&dir, name, revision);
+		}
+		if !plan.records.is_empty()
+			&& let Ok(lines) = profiles::verified(&dir, name)
+			&& let Err(error) = profiles::write_verified(&dir, name, &lines_after(&plan, lines))
+		{
+			warn(&format!("Cannot record what the buckets hold: {error}"));
+		}
+	}
+	here.set_meta_entry(MetaEntry::new("db_name", name));
+	let mut session = Session::new(dir, name, connect, gathered, &plan.states);
+	if !held && index > 0 {
+		session.paused = Some("The first copy failed authentication and may be corrupt or tampered with; opened another.".into());
+	}
+	session.mark_merge_holds(failures);
+	session.set_base(bytes);
+	let newest = ranked.then(|| Newest {
+		first: index == 0,
+		from: match at {
+			Where::Local => None,
+			Where::Bucket(profile) => Some(profile),
+		},
+		revision,
+		modified: here.modified_ts(),
+		displaced: installed.displaced,
+	});
+	Ok(OpenedVault {
+		database: here.take(),
+		sync: Arc::new(Mutex::new(session)),
+		rekey: Arc::new(Mutex::new(rekey)),
+		newest,
+		repair_note: installed.repair_note,
+		write_unverified: Arc::default(),
+		merge_note: note,
+	})
+}
+
+#[cfg(test)]
+pub(super) mod tests;

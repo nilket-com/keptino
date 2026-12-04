@@ -8,7 +8,7 @@ use crate::storage::KdfParams;
 use crate::storage::{
 	PasswordEntry,
 	buckets::{self, Status},
-	persistence::{self, CopyChoice, Displaced, OpenedVault, Pick, Refusal},
+	persistence::{self, CopyChoice, Displaced, OpenedVault, Pick, Refusal, SaveStage, SaveToken},
 	profiles, strength,
 };
 use iced::{
@@ -23,9 +23,10 @@ use iced::{
 use libkeptino::bitcoin::derive::{DescriptorMatch, PublicView, ViewError};
 use libkeptino::checklist::{Checklist, MAX_ITEMS};
 use libkeptino::generator::{self, Classes, Kind};
-use libkeptino::vault::{EntryKind, Replace};
+use libkeptino::vault::{EntryKind, Replace, Sibling};
 use libkeptino::{bitcoin, health};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -243,6 +244,7 @@ pub struct StorageScreen {
 	pub default: String,
 	/// This device's copy set aside when another opened (ADR 0092).
 	pub displaced: Option<Displaced>,
+	pub merge_displaced: bool,
 	/// The name typed for keeping the displaced copy as a new vault.
 	pub keep_name: String,
 	/// Discard was pressed on the displaced copy; the next press confirms.
@@ -251,13 +253,16 @@ pub struct StorageScreen {
 
 impl StorageScreen {
 	fn new(vault: &OpenedVault) -> Self {
+		let displaced = vault.displaced();
 		Self {
 			rows: vault.storage_rows(),
 			confirm_replace: None,
 			busy: false,
 			default: profiles::device_default(&persistence::base_path())
 				.unwrap_or_else(|_| "an unreadable setting".into()),
-			displaced: vault.displaced(),
+			displaced,
+			merge_displaced: displaced
+				.is_some_and(|copy| vault.has_mergeable_displaced(copy.digest)),
 			keep_name: String::new(),
 			confirm_discard: false,
 		}
@@ -352,6 +357,7 @@ pub struct Row {
 	pub tags: Vec<Zeroizing<String>>,
 	pub weak: bool,
 	pub kind: EntryKind,
+	pub has_siblings: bool,
 }
 
 fn load_rows(db: &crate::storage::Database) -> Vec<Row> {
@@ -369,6 +375,7 @@ fn load_rows(db: &crate::storage::Database) -> Vec<Row> {
 				.collect(),
 			weak: row.weak,
 			kind: row.kind,
+			has_siblings: row.siblings != 0,
 		});
 	});
 	rows
@@ -419,6 +426,12 @@ struct UnlockedState {
 	status: String,
 	vault: OpenedVault,
 	saving: bool,
+	protection_changed_during_save: bool,
+	versions: Vec<Sibling<crate::storage::SecretMemory>>,
+	version_writer: Option<[u8; 16]>,
+	version_selected: Option<usize>,
+	version_secrets: BTreeMap<u8, Zeroizing<String>>,
+	split_name: Option<String>,
 	/// Delete was pressed once; the next press removes the entry.
 	confirm_delete: bool,
 	/// The health report on screen in place of the editor, if any.
@@ -485,6 +498,12 @@ impl UnlockedState {
 			status: vault.status_after(vault.newest().map(components::newest_line).as_deref()),
 			vault,
 			saving: false,
+			protection_changed_during_save: false,
+			versions: Vec::new(),
+			version_writer: None,
+			version_selected: None,
+			version_secrets: BTreeMap::new(),
+			split_name: None,
 			confirm_delete: false,
 			health: None,
 			keys: None,
@@ -521,6 +540,124 @@ impl UnlockedState {
 			.or((!names.is_empty()).then_some(0));
 		self.list_open = true;
 		self.close_generator();
+	}
+
+	fn load_versions(&mut self, select: bool) {
+		self.versions = self
+			.opened
+			.as_deref()
+			.filter(|name| {
+				self.rows
+					.iter()
+					.any(|row| row.name == *name && row.has_siblings)
+			})
+			.and_then(|name| self.vault.database.siblings(name).ok())
+			.filter(|versions| versions.len() > 1)
+			.unwrap_or_default();
+		self.versions
+			.sort_unstable_by_key(|version| std::cmp::Reverse(version.stamp));
+		self.version_writer = (!self.versions.is_empty())
+			.then(|| self.vault.writer_file())
+			.flatten();
+		self.version_selected = (select && !self.versions.is_empty()).then_some(0);
+		self.version_secrets.clear();
+		self.split_name = None;
+	}
+
+	fn refresh_after_merge(&mut self) {
+		let open = self
+			.opened
+			.as_deref()
+			.and_then(|name| self.vault.database.get_password_entry_by_name(name));
+		self.refresh_list();
+		self.show(open);
+		if self.storage.is_some() {
+			self.storage = Some(Box::new(StorageScreen::new(&self.vault)));
+		}
+	}
+
+	fn update_versions(&mut self, message: &Message) -> bool {
+		match message {
+			Message::SiblingTab(tab) => {
+				self.confirm_delete = false;
+				if self.draft && tab.is_some() {
+					self.status =
+						"Set or revert the open entry before viewing another version.".into();
+				} else {
+					self.version_selected = tab.filter(|&tab| tab < self.versions.len());
+					self.version_secrets.clear();
+					self.split_name = None;
+					self.close_generator();
+				}
+			}
+			Message::SiblingReveal => {
+				if self.version_secrets.is_empty() {
+					if let Some(version) = self
+						.version_selected
+						.and_then(|index| self.versions.get(index))
+					{
+						self.version_secrets.extend(
+							components::version_secret_fields(version.entry.kind())
+								.iter()
+								.map(|&(_, id)| (id, version.entry.get_field(id))),
+						);
+					}
+				} else {
+					self.version_secrets.clear();
+				}
+			}
+			Message::SplitVersion => self.split_name = Some(String::new()),
+			Message::SplitName(name) => {
+				if let Some(input) = &mut self.split_name {
+					input.clone_from(name);
+				}
+			}
+			Message::CancelSplit => self.split_name = None,
+			Message::KeepVersion | Message::ConfirmSplit => {
+				let Some(original) = self.opened.clone() else {
+					return true;
+				};
+				let Some(version) = self.version_selected.and_then(|tab| self.versions.get(tab))
+				else {
+					return true;
+				};
+				let (result, selected) = if matches!(message, Message::KeepVersion) {
+					(
+						self.vault.database.keep_one(&original, version.stamp),
+						version.entry.get_name().to_owned(),
+					)
+				} else {
+					let Some(name) = self.split_name.as_deref() else {
+						return true;
+					};
+					(
+						self.vault
+							.database
+							.keep_both(&original, version.stamp, name),
+						name.to_owned(),
+					)
+				};
+				match result {
+					Ok(()) => {
+						self.unsaved = true;
+						self.set_count += 1;
+						self.set_names.insert(selected.clone(), self.set_count);
+						if original != selected
+							&& self.vault.database.entry_kind(&original).is_none()
+						{
+							self.set_names.remove(&original);
+						}
+						self.refresh_list();
+						self.open(&selected);
+						self.status =
+							"Version kept. Save before locking to keep these changes.".into();
+					}
+					Err(error) => self.status = error.to_string(),
+				}
+			}
+			_ => return false,
+		}
+		true
 	}
 
 	/// Whether the chip in effect lets this entry's row through.
@@ -585,6 +722,7 @@ impl UnlockedState {
 		self.inspect = None;
 		self.checklist_add.zeroize();
 		self.close_generator();
+		self.load_versions(true);
 		if std::mem::take(&mut self.draft) {
 			" Unset edits were discarded."
 		} else {
@@ -823,6 +961,11 @@ impl UnlockedState {
 				finding: !self.query.trim().is_empty(),
 			}),
 			phrase_generator: self.phrase_generator_open.then(|| self.holds_backup()),
+			versions: &self.versions,
+			version_selected: self.version_selected,
+			version_secrets: &self.version_secrets,
+			split_name: self.split_name.as_deref(),
+			writer_file: self.version_writer,
 			generator: self.generator_open.then_some(components::GeneratorView {
 				choice: &self.generator,
 				preview: self.preview.as_ref().map(|secret| secret.as_str()),
@@ -875,6 +1018,7 @@ impl UnlockedState {
 				name: &row.name,
 				username: &row.username,
 				kind: row.kind,
+				has_siblings: row.has_siblings,
 				flag: if self.set_names.contains_key(&row.name) {
 					Some("set")
 				} else if row.weak {
@@ -1128,6 +1272,9 @@ impl UnlockedState {
 				self.unsaved = true;
 				// A set can add or drop the tag or name the find matches.
 				self.refresh_list();
+				if !is_opened || is_new {
+					self.load_versions(false);
+				}
 				self.status = if is_new {
 					"New entry set. Save to keep it.".into()
 				} else {
@@ -1148,7 +1295,16 @@ impl UnlockedState {
 						format!("Set or revert the edits to '{name}' before deleting it.");
 				} else if !self.confirm_delete {
 					self.confirm_delete = true;
-					self.status = format!("Delete '{name}'? Press Delete again to confirm.");
+					let extra = if self
+						.rows
+						.iter()
+						.any(|row| row.name == name && row.has_siblings)
+					{
+						" This deletes its other versions too."
+					} else {
+						""
+					};
+					self.status = format!("Delete '{name}'?{extra} Press Delete again to confirm.");
 				} else {
 					self.confirm_delete = false;
 					if db.delete_password_entry(&name) {
@@ -1841,10 +1997,85 @@ fn touches_entry(message: &Message) -> bool {
 	)
 }
 
+fn save_task(
+	token: SaveToken,
+	future: impl Future<Output = SaveStage> + Send + 'static,
+) -> Task<Message> {
+	Task::perform(future, move |stage| {
+		Message::SaveStage(token.clone(), Arc::new(Mutex::new(Some(stage))))
+	})
+}
+
 fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> {
 	let AppState::Unlocked(state) = app_state else {
 		unreachable!("update_unlocked called with locked state")
 	};
+	let message = match message {
+		Message::SaveStage(token, stage) => {
+			if !state.vault.owns_save(&token) {
+				return Task::none();
+			}
+			match stage.lock().unwrap_or_else(|err| err.into_inner()).take() {
+				Some(SaveStage::Merge(batch)) => {
+					if state.draft
+						|| state.unsaved
+						|| state.protection_changed_during_save
+						|| state.keys.as_ref().is_some_and(|keys| keys.busy)
+					{
+						Message::SaveResult(batch.retry_message())
+					} else {
+						let revision = state.vault.database.revision();
+						let uploading = state.vault.finish_save_merge(*batch);
+						if state.vault.database.revision() != revision {
+							state.refresh_after_merge();
+						}
+						return save_task(token, uploading);
+					}
+				}
+				Some(SaveStage::Done(message, _)) => {
+					if !message.starts_with("Not saved") && !state.draft && !state.unsaved {
+						state.load_versions(state.version_selected.is_some());
+					}
+					Message::SaveResult(message)
+				}
+				None => return Task::none(),
+			}
+		}
+		Message::StorageMergeDisplaced => {
+			if state.saving
+				|| state.draft
+				|| state.unsaved
+				|| state.keys.as_ref().is_some_and(|keys| keys.busy)
+			{
+				state.status =
+					"Save or revert your edits before merging the displaced copy.".into();
+				return Task::none();
+			}
+			let Some(shown) = state
+				.storage
+				.as_ref()
+				.filter(|screen| screen.merge_displaced)
+				.and_then(|screen| screen.displaced)
+			else {
+				return Task::none();
+			};
+			state.status = match state.vault.merge_displaced(shown.digest) {
+				Ok(message) => {
+					state.refresh_after_merge();
+					message
+				}
+				Err(err) => err,
+			};
+			return Task::none();
+		}
+		message => message,
+	};
+	if state.update_versions(&message) {
+		return Task::none();
+	}
+	if state.version_selected.is_some() && touches_entry(&message) {
+		return Task::none();
+	}
 	let UnlockedState {
 		is_password_visible,
 		is_pin_visible,
@@ -1929,6 +2160,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		status,
 		vault,
 		saving,
+		protection_changed_during_save,
 		confirm_delete: _,
 		health,
 		keys,
@@ -2123,6 +2355,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				Err(err) => *status = err,
 			}
 			screen.displaced = vault.displaced();
+			screen.merge_displaced = screen
+				.displaced
+				.is_some_and(|copy| vault.has_mergeable_displaced(copy.digest));
 		}
 		Message::StorageDiscard => {
 			if let Some(screen) = storage.as_mut()
@@ -2150,6 +2385,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				.discard_displaced(shown.digest)
 				.unwrap_or_else(|err| err);
 			screen.displaced = vault.displaced();
+			screen.merge_displaced = screen
+				.displaced
+				.is_some_and(|copy| vault.has_mergeable_displaced(copy.digest));
 		}
 		Message::StorageReplaceConfirmed => {
 			let Some(screen) = storage.as_mut() else {
@@ -2174,7 +2412,9 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			}
 			let Some(choice) = storage.as_ref().and_then(|screen| {
 				let row = screen.rows.iter().find(|row| row.profile == profile)?;
-				let (Status::Conflict(Some(copy)) | Status::OtherVault(Some(copy))) = &row.status
+				let (Status::Conflict(Some(copy))
+				| Status::OtherVault(Some(copy))
+				| Status::MergeHeld(Some(copy), _)) = &row.status
 				else {
 					return None;
 				};
@@ -2243,6 +2483,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				return Task::none();
 			}
 			screen.busy = true;
+			*protection_changed_during_save |= *saving;
 			*status = if screen.slots.is_empty() {
 				"Checking the password, then deriving the new key.".to_string()
 			} else {
@@ -2326,6 +2567,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				return Task::none();
 			}
 			screen.busy = true;
+			*protection_changed_during_save |= *saving;
 			*status = if screen.slots.is_empty() {
 				"Checking the password, then deriving the new key.".to_string()
 			} else {
@@ -2397,6 +2639,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				return Task::none();
 			}
 			screen.busy = true;
+			*protection_changed_during_save |= *saving;
 			*status = "Touch your security key when it blinks.".to_string();
 			let confirmed = screen.needs_confirm;
 			let database = db.clone();
@@ -2519,10 +2762,12 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				return Task::none();
 			}
 			*saving = true;
+			*protection_changed_during_save = false;
 			*unsaved = false;
 			*saving_names = set_names.clone();
 			*status = "Saving Database...".to_string();
-			return Task::perform(vault.save(), Message::SaveResult);
+			let (token, started) = vault.start_save();
+			return save_task(token, started);
 		}
 		Message::SaveResult(msg) => {
 			*saving = false;
@@ -2677,6 +2922,166 @@ mod tests {
 		app
 	}
 
+	#[test]
+	fn sibling_tabs_hide_secrets_and_settling_marks_the_vault_unsaved() {
+		use libkeptino::{
+			format::Envelope,
+			vault::{KeyStore, merge},
+		};
+		let key = [99; 32];
+		let base = crate::storage::Database::new(
+			crate::storage::SecretMemory::from_bytes(&key).unwrap(),
+			"siblings",
+			&[3; 32],
+		);
+		let mut entry = PasswordEntry::new();
+		entry.set_name("mail");
+		entry.set_password("base");
+		assert!(base.set_password_entry(entry));
+		let bytes = base.encode(false, KdfParams::DEBUG).unwrap();
+		let envelope = Envelope::parse(&bytes, KdfParams::DEBUG).unwrap();
+		let fork = |value| {
+			let db = base.open_peer(&envelope).unwrap();
+			let mut entry = db.get_password_entry_by_name("mail").unwrap();
+			entry.set_password(value);
+			assert!(db.set_password_entry(entry));
+			db.encode(false, KdfParams::DEBUG).unwrap();
+			db
+		};
+		let db = merge(&fork("one"), &fork("two")).unwrap().0;
+		let vault = OpenedVault::for_test(db);
+		let mut app = AppState::Unlocked(Box::new(UnlockedState::new(vault)));
+		let AppState::Unlocked(state) = &mut app else {
+			unreachable!()
+		};
+		state.open("mail");
+		assert!(state.rows[0].has_siblings);
+		assert_eq!(state.versions.len(), 2);
+		assert_eq!(state.version_selected, Some(0));
+		assert!(state.version_secrets.is_empty());
+		let _ = update(&mut app, Message::SiblingTab(None));
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		let AppState::Unlocked(state) = &app else {
+			unreachable!()
+		};
+		assert!(
+			state
+				.status
+				.contains("This deletes its other versions too.")
+		);
+		assert!(
+			state
+				.vault
+				.database
+				.get_password_entry_by_name("mail")
+				.is_some()
+		);
+		let _ = update(&mut app, Message::SiblingTab(Some(0)));
+		let _ = update(&mut app, Message::SiblingReveal);
+		let AppState::Unlocked(state) = &app else {
+			unreachable!()
+		};
+		assert_eq!(
+			state.version_secrets[&libkeptino::format::field::PASSWORD].as_str(),
+			state.versions[0].entry.get_password().as_str()
+		);
+		let _ = update(&mut app, Message::SiblingTab(Some(1)));
+		let AppState::Unlocked(state) = &app else {
+			unreachable!()
+		};
+		assert!(state.version_secrets.is_empty());
+		let _ = update(&mut app, Message::SplitVersion);
+		let _ = update(&mut app, Message::ConfirmSplit);
+		let AppState::Unlocked(state) = &app else {
+			unreachable!()
+		};
+		assert!(state.status.contains("Enter a name"));
+		assert!(!state.unsaved);
+		let _ = update(&mut app, Message::SplitName("mail backup".into()));
+		let _ = update(&mut app, Message::ConfirmSplit);
+		let AppState::Unlocked(state) = &app else {
+			unreachable!()
+		};
+		assert!(state.unsaved);
+		assert_eq!(state.vault.database.names(), ["mail", "mail backup"]);
+	}
+
+	#[test]
+	fn editor_copy_then_delete_clears_a_bucket_name_clash() {
+		let fixture = persistence::MergeFixture::new("editor-name-clash");
+		let mut app =
+			AppState::Unlocked(Box::new(UnlockedState::new(fixture.open_with_name_clash())));
+		let AppState::Unlocked(state) = &mut app else {
+			unreachable!()
+		};
+		state.open("mail");
+		let _ = update(
+			&mut app,
+			Message::PasswordEntryNameInput("local mail".into()),
+		);
+		let _ = update(&mut app, Message::PasswordEntrySet);
+		let AppState::Unlocked(state) = &mut app else {
+			unreachable!()
+		};
+		assert_eq!(state.vault.database.names(), ["base", "local mail", "mail"]);
+		assert!(
+			!state
+				.rows
+				.iter()
+				.find(|row| row.name == "local mail")
+				.unwrap()
+				.has_siblings
+		);
+		let hold = fixture.save(&mut state.vault).unwrap_err();
+		assert!(hold.contains("Copy one to another name, delete the old one, then save."));
+		state.open("mail");
+
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		let _ = update(&mut app, Message::PasswordEntryDelete);
+		let AppState::Unlocked(state) = &mut app else {
+			unreachable!()
+		};
+		assert_eq!(state.vault.database.names(), ["base", "local mail"]);
+		fixture.save(&mut state.vault).unwrap();
+		assert_eq!(
+			*state
+				.vault
+				.database
+				.get_password_entry_by_name("local mail")
+				.unwrap()
+				.get_password(),
+			"local"
+		);
+		assert_eq!(
+			*state
+				.vault
+				.database
+				.get_password_entry_by_name("mail")
+				.unwrap()
+				.get_password(),
+			"peer"
+		);
+		assert!(fixture.buckets_match_local());
+	}
+
+	#[test]
+	fn a_save_callback_from_before_locking_cannot_change_a_new_session() {
+		let old = unlocked();
+		let AppState::Unlocked(old) = &old else {
+			unreachable!()
+		};
+		let (token, _) = old.vault.start_save();
+		let mut new = unlocked();
+		let stage = Arc::new(Mutex::new(Some(SaveStage::Done(
+			"stale callback".into(),
+			true,
+		))));
+		let _ = update(&mut new, Message::SaveStage(token, stage));
+		let AppState::Unlocked(new) = &new else {
+			unreachable!()
+		};
+		assert_ne!(new.status, "stale callback");
+	}
 	#[test]
 	fn hidden_fields_reveal_edit_hide_and_save_without_losing_secrets() {
 		let mut app = unlocked();

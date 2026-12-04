@@ -482,6 +482,7 @@ pub struct RowView<'a> {
 	pub name: &'a str,
 	pub username: &'a str,
 	pub kind: EntryKind,
+	pub has_siblings: bool,
 	/// `set` or `weak`, in amber, at the row's end.
 	pub flag: Option<&'static str>,
 }
@@ -532,6 +533,11 @@ pub struct EditorView<'a> {
 	/// The Generate strip under the recovery phrase is open; true when the
 	/// entry already holds a backup, so the phrase goes into a new entry.
 	pub phrase_generator: Option<bool>,
+	pub versions: &'a [libkeptino::vault::Sibling<crate::storage::SecretMemory>],
+	pub version_selected: Option<usize>,
+	pub version_secrets: &'a std::collections::BTreeMap<u8, Zeroizing<String>>,
+	pub split_name: Option<&'a str>,
+	pub writer_file: Option<[u8; 16]>,
 	pub status: &'a str,
 }
 
@@ -595,13 +601,23 @@ pub fn editor_screen(view: EditorView<'_>) -> Element<'_, Message> {
 	.spacing(8)
 	.align_y(Center);
 
-	let body = column![
-		find_row,
-		entry_fields(&view),
-		container(action_row(&view)).padding(Padding::ZERO.top(8)),
-	]
-	.spacing(BODY_SPACING)
-	.padding([BODY_PADDING, 16.0]);
+	let mut body = column![find_row];
+	if !view.versions.is_empty() {
+		body = body.push(version_tabs(&view));
+	}
+	let fields = if let Some(version) = view
+		.version_selected
+		.and_then(|index| view.versions.get(index))
+	{
+		version_fields(&view, &version.entry)
+	} else {
+		entry_fields(&view)
+	};
+	let body = body
+		.push(fields)
+		.push(container(action_row(&view)).padding(Padding::ZERO.top(8)))
+		.spacing(BODY_SPACING)
+		.padding([BODY_PADDING, 16.0]);
 
 	let mut layers = stack![container(body).width(Fill).height(Fill)];
 	if let Some(list) = &view.list {
@@ -619,6 +635,137 @@ pub fn editor_screen(view: EditorView<'_>) -> Element<'_, Message> {
 		layers.width(Fill).height(Fill),
 		status_line(view.status, &times),
 	]
+	.into()
+}
+
+fn version_tabs<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+	let mut tabs = row![].spacing(6);
+	for (index, version) in view.versions.iter().enumerate() {
+		let date = local_date(i64::try_from(version.stamp.wall_time_ms() / 1_000).ok());
+		let label = if view
+			.writer_file
+			.is_some_and(|file| version.stamp.is_writer(&file))
+		{
+			format!("{date} · this device")
+		} else {
+			date
+		};
+		let selected = view.version_selected == Some(index);
+		tabs = tabs.push(
+			button(text(label).size(14))
+				.style(outline_style(
+					if selected {
+						colors::CYAN
+					} else {
+						colors::COBALT
+					},
+					colors::TEXT,
+				))
+				.on_press(Message::SiblingTab(Some(index))),
+		);
+	}
+	column![
+		row![
+			text("Changed on two devices").color(colors::AMBER),
+			space::horizontal(),
+			outline_button(
+				"Edit entry",
+				Message::SiblingTab(None),
+				colors::COBALT,
+				colors::TEXT
+			),
+		]
+		.align_y(Center),
+		scrollable(tabs).direction(scrollable::Direction::Horizontal(
+			scrollable::Scrollbar::default()
+		)),
+	]
+	.spacing(6)
+	.into()
+}
+
+pub(super) fn version_secret_fields(kind: EntryKind) -> &'static [(&'static str, u8)] {
+	use libkeptino::format::field;
+	match kind {
+		EntryKind::Bitcoin => &[
+			("Recovery phrase", field::PASSWORD),
+			("Passphrase", field::PIN),
+			("Descriptor", field::DESCRIPTOR),
+			("Note", field::NOTE),
+		],
+		EntryKind::Note => &[("Note", field::NOTE)],
+		EntryKind::Checklist => &[("Checklist", field::NOTE)],
+		_ => &[
+			("Password", field::PASSWORD),
+			("PIN", field::PIN),
+			("Note", field::NOTE),
+		],
+	}
+}
+
+fn version_fields<'a>(view: &EditorView<'a>, entry: &'a PasswordEntry) -> Element<'a, Message> {
+	let mut fields = column![].spacing(10);
+	for (label, value) in [
+		("Name", entry.get_name()),
+		("Username", entry.get_username()),
+		("URL", entry.get_url()),
+		("Tags", entry.get_tags()),
+		("Fingerprint", entry.get_fingerprint()),
+		("Path", entry.get_derivation_path()),
+	] {
+		if !value.is_empty() {
+			fields = fields.push(labeled_row(label, row![text(value)]));
+		}
+	}
+	for &(label, id) in version_secret_fields(entry.kind()) {
+		let value = view
+			.version_secrets
+			.get(&id)
+			.map_or("Hidden", |value| value.as_str());
+		fields = fields.push(labeled_row(label, row![text(value).font(Font::MONOSPACE)]));
+	}
+	let reveal = if view.version_secrets.is_empty() {
+		"Reveal secrets"
+	} else {
+		"Hide secrets"
+	};
+	let actions = if let Some(name) = view.split_name {
+		row![
+			styled_text_input("new entry name", name)
+				.on_input(Message::SplitName)
+				.on_submit(Message::ConfirmSplit),
+			outline_button(
+				"Keep as a new entry",
+				Message::ConfirmSplit,
+				colors::CYAN,
+				colors::TEXT
+			),
+			outline_button("Cancel", Message::CancelSplit, colors::COBALT, colors::TEXT),
+		]
+	} else {
+		row![
+			outline_button(reveal, Message::SiblingReveal, colors::COBALT, colors::TEXT),
+			space::horizontal(),
+			outline_button(
+				"Keep this version",
+				Message::KeepVersion,
+				colors::CYAN,
+				colors::TEXT
+			),
+			outline_button(
+				"Keep as a new entry",
+				Message::SplitVersion,
+				colors::COBALT,
+				colors::TEXT
+			),
+		]
+	};
+	column![
+		scrollable(fields).height(Fill),
+		actions.spacing(8).align_y(Center)
+	]
+	.spacing(8)
+	.height(Fill)
 	.into()
 }
 
@@ -787,6 +934,9 @@ fn list_row<'a>(row_view: &RowView<'a>, cursor: bool, open: bool) -> Element<'a,
 	]
 	.spacing(12)
 	.align_y(Center);
+	if row_view.has_siblings {
+		face = face.push(text("Changed on two devices").size(12).color(colors::AMBER));
+	}
 	face = face.push(
 		container(
 			text(row_view.flag.unwrap_or_default())
@@ -1688,6 +1838,16 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	} else {
 		view.unsaved.clone().unwrap_or_default()
 	};
+	if view.version_selected.is_some() {
+		return row![
+			space::horizontal(),
+			text(marker).size(13).color(colors::AMBER),
+			outline_button("Save", Message::Save, colors::COBALT, colors::TEXT),
+		]
+		.spacing(10)
+		.align_y(Center)
+		.into();
+	}
 	let mut left = row![
 		outline_button(
 			"New",
@@ -2521,6 +2681,14 @@ fn displaced_section<'a>(screen: &'a StorageScreen, displaced: &Displaced) -> El
 	]
 	.spacing(10)
 	.align_y(Center);
+	if screen.merge_displaced {
+		actions = actions.push(outline_button(
+			"Merge into this vault",
+			Message::StorageMergeDisplaced,
+			colors::COBALT,
+			colors::TEXT,
+		));
+	}
 	if !screen.keep_name.is_empty() {
 		actions = actions.push(outline_button(
 			"Keep as a new vault",
@@ -2591,6 +2759,7 @@ pub fn storage_line(status: &Status) -> String {
 		Status::OtherVault(copy) => {
 			format!("Holds another vault under this name: {}.", other(copy))
 		}
+		Status::MergeHeld(_, reason) => format!("Merge held. {reason}"),
 		Status::Missing(Some(revision)) => {
 			format!("No copy of this vault now. Revision {revision} was synced here.")
 		}
@@ -2634,12 +2803,15 @@ pub fn storage_screen<'a>(screen: &'a StorageScreen, status: &'a str) -> Element
 		let color = match row.status {
 			Status::Off | Status::Synced(_) => colors::MUTED,
 			Status::Behind | Status::Pending(_) => colors::SKY,
-			Status::Conflict(_) | Status::OtherVault(_) | Status::Missing(_) => colors::AMBER,
+			Status::Conflict(_)
+			| Status::OtherVault(_)
+			| Status::Missing(_)
+			| Status::MergeHeld(..) => colors::AMBER,
 		};
 		let mut actions = row![].spacing(10);
 		if matches!(
 			row.status,
-			Status::Conflict(Some(_)) | Status::OtherVault(Some(_))
+			Status::Conflict(Some(_)) | Status::OtherVault(Some(_)) | Status::MergeHeld(Some(_), _)
 		) {
 			actions = actions.push(outline_button(
 				"Open this copy",
@@ -3202,17 +3374,7 @@ fn timestamps(entry: &PasswordEntry) -> [String; 2] {
 }
 
 /// Seconds since the Unix epoch as a local date and time, or "unknown".
-pub(crate) fn local_date(seconds: Option<i64>) -> String {
-	seconds
-		.and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-		.map(|instant| {
-			instant
-				.to_zoned_datetime(jiff::tz::TimeZone::system())
-				.strftime("%Y-%m-%d %H:%M")
-				.to_string()
-		})
-		.unwrap_or_else(|| "unknown".to_string())
-}
+pub(crate) use crate::storage::persistence::local_date;
 
 #[cfg(test)]
 mod tests {

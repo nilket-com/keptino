@@ -367,7 +367,12 @@ impl RekeyMarker {
 		})
 	}
 
+	#[cfg(test)]
 	pub fn write(&self, db_name: &str) -> std::io::Result<()> {
+		self.write_in(&base_path(), db_name)
+	}
+
+	pub(super) fn write_in(&self, dir: &std::path::Path, db_name: &str) -> std::io::Result<()> {
 		let predecessor = self
 			.predecessor
 			.map(|hash| hash.to_hex().to_string())
@@ -379,8 +384,8 @@ impl RekeyMarker {
 			self.revision,
 			earlier.join(" ")
 		);
-		let path = marker_path(db_name);
-		let temp = base_path().join(format!(".{db_name}.keptino.rekey"));
+		let path = dir.join(format!("{db_name}.keptino.rekey"));
+		let temp = dir.join(format!(".{db_name}.keptino.rekey"));
 		{
 			use std::io::Write;
 			use std::os::unix::fs::OpenOptionsExt;
@@ -398,7 +403,11 @@ impl RekeyMarker {
 	}
 
 	pub fn remove(db_name: &str) {
-		if fs::remove_file(marker_path(db_name)).is_ok() {
+		Self::remove_in(&base_path(), db_name);
+	}
+
+	pub(super) fn remove_in(dir: &std::path::Path, db_name: &str) {
+		if fs::remove_file(dir.join(format!("{db_name}.keptino.rekey"))).is_ok() {
 			info("Rekey finished; the bucket holds the new copy.");
 		}
 	}

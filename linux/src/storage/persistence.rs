@@ -4,7 +4,11 @@
 //! The file format, the cryptography, the database model and the selection
 //! rules are `libkeptino`'s; this module supplies the I/O around them.
 
+mod merging;
 mod repair_file;
+#[cfg(test)]
+pub use merging::tests::Fixture as MergeFixture;
+pub use merging::{SaveStage, SaveToken};
 #[path = "../../../platform/vault_file.rs"]
 mod vault_file;
 
@@ -89,6 +93,18 @@ fn check_revision(
 	})
 }
 
+pub(crate) fn local_date(seconds: Option<i64>) -> String {
+	seconds
+		.and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+		.map(|instant| {
+			instant
+				.to_zoned_datetime(jiff::tz::TimeZone::system())
+				.strftime("%Y-%m-%d %H:%M")
+				.to_string()
+		})
+		.unwrap_or_else(|| "unknown".to_string())
+}
+
 pub(crate) fn base_path() -> PathBuf {
 	let mut apath = env::home_dir().unwrap_or_default();
 	apath.push(".config/keptino/");
@@ -133,6 +149,7 @@ pub struct OpenedVault {
 	newest: Option<Newest>,
 	repair_note: Option<String>,
 	write_unverified: Arc<AtomicBool>,
+	merge_note: Option<String>,
 }
 
 /// What opened when copies of the vault diverged (ADR 0092), for the line
@@ -171,6 +188,7 @@ impl OpenedVault {
 	/// The status line after unlock, after `opened`, the line naming the
 	/// copy that opened, if there is one.
 	pub fn status_after(&self, opened: Option<&str>) -> String {
+		let opened = self.merge_note.as_deref().or(opened);
 		let opened = match (opened, self.repair_note.as_deref()) {
 			(Some(line), Some(note)) => Some(format!("{line} {note}")),
 			(line, note) => line.or(note).map(str::to_owned),
@@ -194,6 +212,7 @@ impl OpenedVault {
 						Some(format!("{name} holds a copy not synced here"))
 					}
 					buckets::Status::OtherVault(_) => Some(format!("{name} holds another vault")),
+					buckets::Status::MergeHeld(_, reason) => Some(format!("{name} held: {reason}")),
 					buckets::Status::Missing(_) => {
 						Some(format!("{name} no longer holds this vault"))
 					}
@@ -262,6 +281,7 @@ impl OpenedVault {
 		profile: String,
 		on: bool,
 	) -> impl Future<Output = Result<(), String>> + use<> {
+		self.lock_sync().note_switch(&profile);
 		let sync = Arc::clone(&self.sync);
 		let lineage = self.lineage();
 		let unverified = Arc::clone(&self.write_unverified);
@@ -345,112 +365,6 @@ impl OpenedVault {
 		});
 	}
 
-	pub fn save(&self) -> impl Future<Output = String> + use<> {
-		let saving = self.save_reporting();
-		async move { saving.await.0 }
-	}
-
-	/// Saves, and answers `Ok` only when every switched-on bucket now holds
-	/// the save: for harnesses that check a sync landed.
-	pub fn save_synced(&self) -> impl Future<Output = Result<String, String>> + use<> {
-		let saving = self.save_reporting();
-		async move {
-			match saving.await {
-				(message, true) => Ok(message),
-				(message, false) => Err(message),
-			}
-		}
-	}
-
-	/// The save's status line, and whether every switched-on bucket took it.
-	fn save_reporting(&self) -> impl Future<Output = (String, bool)> + use<> {
-		let db = &self.database;
-		let db_name = db.meta("db_name").unwrap_or_default();
-		let sync = Arc::clone(&self.sync);
-		let rekey = Arc::clone(&self.rekey);
-		let pending = rekey.lock().unwrap_or_else(|e| e.into_inner()).clone();
-		// Keep the authenticated store alive through the local commit. The UI
-		// may clear its keys as soon as this method returns the upload future.
-		let local = (|| {
-			let dir = base_path();
-			let _writes = local_writes(&dir).map_err(SaveFailure::from)?;
-			if self.write_unverified.load(Ordering::Acquire) {
-				return Err(SaveFailure::Unverified);
-			}
-			let previous = db.revision();
-			policy::check_revision(previous, last_seen_revision(&db_name)).map_err(|_| {
-				SaveFailure::Refused(
-					"Another session saved this vault. Reopen before saving.".into(),
-				)
-			})?;
-			let encoded = db.save_with(
-				WRITE_AAD_FORMAT,
-				KdfParams::BUILD_DEFAULT,
-				read_writer(&dir, &db_name),
-				|bytes, writer, revision| {
-					if let Some(marker) = &pending {
-						let marker = RekeyMarker {
-							revision,
-							..marker.clone()
-						};
-						marker
-							.write(&db_name)
-							.map_err(|_| SaveFailure::Refused("Cannot record the rekey.".into()))?;
-					}
-					if let Some(writer) = writer {
-						write_writer(&dir, &db_name, &writer)?;
-					}
-					if let Err(err) = commit_local(&dir, &db_name, bytes) {
-						if matches!(err, SaveFailure::Unverified) {
-							self.write_unverified.store(true, Ordering::Release);
-							self.lock_sync().paused = Some(err.to_string());
-						}
-						return Err(err);
-					}
-					Ok(())
-				},
-			)?;
-			if let Some(revision) = db.revision() {
-				remember_revision(&db_name, revision);
-			}
-			Ok(encoded)
-		})();
-		let unverified = Arc::clone(&self.write_unverified);
-		async move {
-			let bytes = match local {
-				Ok(bytes) => Arc::new(bytes),
-				Err(err) => return (format!("Not saved: {err}"), false),
-			};
-			if unverified.load(Ordering::Acquire) {
-				return (SaveFailure::Unverified.to_string(), false);
-			}
-			let paused = {
-				let mut session = sync.lock().unwrap_or_else(|e| e.into_inner());
-				if session.paused.is_some() {
-					session.set_base(Arc::clone(&bytes));
-				}
-				session.paused.clone()
-			};
-			if let Some(reason) = paused {
-				let msg = format!("Saved locally only. {reason}");
-				error(&msg);
-				return (msg, false);
-			}
-			let report = buckets::save(&sync, bytes, &Lineage::of(pending.as_ref())).await;
-			if pending.is_some() && report.settled {
-				*rekey.lock().unwrap_or_else(|e| e.into_inner()) = None;
-				RekeyMarker::remove(&db_name);
-			}
-			let msg = report.message(None);
-			if report.problems.is_empty() {
-				info(&msg);
-			} else {
-				warn(&msg);
-			}
-			(msg, report.problems.is_empty())
-		}
-	}
-
 	/// A vault whose buckets stand as given, in the files of `dir`: for
 	/// tests of the Storage panel.
 	#[cfg(test)]
@@ -476,6 +390,7 @@ impl OpenedVault {
 			newest: None,
 			repair_note: None,
 			write_unverified: Arc::default(),
+			merge_note: None,
 		}
 	}
 
@@ -488,6 +403,7 @@ impl OpenedVault {
 			newest: None,
 			repair_note: None,
 			write_unverified: Arc::default(),
+			merge_note: None,
 		}
 	}
 }
@@ -782,6 +698,7 @@ pub async fn create(
 		newest: None,
 		repair_note: None,
 		write_unverified: Arc::default(),
+		merge_note: None,
 	})
 }
 
@@ -1252,15 +1169,26 @@ async fn open(
 		info("Finishing a rekey: a bucket may still hold the copy from before it.");
 	}
 	let lineage = Lineage::of(pending_rekey.as_ref());
-	let mut plan = plan(
+	let mut fork = None;
+	let decision = plan(
 		db_name,
 		local.as_ref(),
 		&gathered,
 		last_seen_revision(db_name),
 		&lineage,
 		pick.as_ref(),
-	)
-	.map_err(|refusal| match refusal {
+	);
+	let mut plan = match decision {
+		Err(refusal @ Refusal::Choose { .. }) if pick.is_none() => {
+			if let Some(merge_plan) = merging::fork_plan(&refusal, local.as_ref(), &gathered) {
+				fork = Some(refusal);
+				Ok(merge_plan)
+			} else {
+				Err(refusal)
+			}
+		}
+		other => other,
+	}.map_err(|refusal| match refusal {
 		Refusal::Message(reason) if damaged => {
 			let help = format!(
 				"This vault file is damaged beyond its repair data. Earlier saves may be beside it as {db_name}.keptino.1 to .3."
@@ -1287,6 +1215,14 @@ async fn open(
 			Ok((parse_envelope(bytes, "Bucket")?, source))
 		})
 		.collect::<Result<Vec<_>, String>>()?;
+	let alongside = copies.first().is_some_and(|(first, _)| {
+		copies
+			.iter()
+			.all(|(copy, _)| buckets::same_protection(first, copy))
+	});
+	if !alongside && let Some(refusal) = fork.take() {
+		return Err(refusal);
+	}
 	// One derivation serves every copy that shares a salt, a cost and key
 	// slots; the password is wiped when the closure drops.
 	let UnlockInput { password, pin } = input;
@@ -1330,6 +1266,21 @@ async fn open(
 		}
 		other => other.to_string(),
 	})?;
+	if !plan.picked && alongside && (plan.ranked.is_some() || fork.is_some()) {
+		return merging::unlock(
+			dir,
+			db_name,
+			local.as_ref(),
+			observed.as_ref(),
+			plan,
+			copies,
+			opened,
+			gathered,
+			connect,
+			pending_rekey,
+		)
+		.await;
+	}
 	let database = opened.database;
 	// Where each bucket stands depends on which ranked copy opened.
 	if let Some((_, states, records)) = plan
@@ -1463,6 +1414,7 @@ async fn open(
 		newest,
 		repair_note: installed.repair_note,
 		write_unverified: Arc::default(),
+		merge_note: None,
 	})
 }
 
@@ -2015,7 +1967,7 @@ fn master_key_derivation(
 pub(super) const GENERATIONS: usize = 3;
 
 /// Keep the same inode for every writer, including other processes.
-fn local_writes(dir: &Path) -> io::Result<fs::File> {
+pub(super) fn local_writes(dir: &Path) -> io::Result<fs::File> {
 	let lock = fs::OpenOptions::new()
 		.read(true)
 		.write(true)
