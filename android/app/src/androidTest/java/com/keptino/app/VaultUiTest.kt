@@ -1,5 +1,6 @@
 package com.keptino.app
 
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -61,6 +62,7 @@ class VaultUiTest {
 
     @Test fun unlockWithStaleShardsPreservesContradictoryEvidence() {
         val credential = DeviceCredential.fromArguments()
+        credential.dismissEmulatorLock()
         val name = "shards-" + java.util.UUID.randomUUID()
         val master = args.getString("password")!!
         val pepper = pepper()
@@ -96,10 +98,12 @@ class VaultUiTest {
             fun unlock(file: ByteArray, expectDamage: Boolean) {
                 storage.write(name, file)
                 ActivityScenario.launch(MainActivity::class.java).use {
+                    compose.waitUntil(30_000) {
+                        compose.onAllNodesWithText("Vault name").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                    }
                     compose.onNodeWithText("Vault name").performTextReplacement(name)
                     compose.onNodeWithText("Master password").performTextReplacement(master)
-                    androidx.test.espresso.Espresso.closeSoftKeyboard()
-                    compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                    compose.onNodeWithText("Unlock").assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
                     credential.enterPin()
                     val text = if (expectDamage) "damaged beyond" else "The vault file was repaired."
                     compose.waitUntil(60_000) { compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }

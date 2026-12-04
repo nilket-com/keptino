@@ -125,12 +125,19 @@ with session as serial:
         """A secure lock screen is required for a Keystore key bound to the device credential.
         The emulator must have no credential yet: this script owns the dedicated AVD's lock."""
         shell('input', 'keyevent', 'KEYCODE_WAKEUP')
-        shell('wm', 'dismiss-keyguard', check=False)
-        # SystemUI can still own the lock screen immediately after boot completes.
-        # Leave it before setting the PIN so the activity can receive its own prompt.
-        for _ in range(40):
-            if re.search(r'^\s*(?:showing|mIsShowing)=false\s*$', shell('dumpsys', 'window', 'policy').stdout, re.M):
-                break
+        # Keyguard can briefly report that it is hidden before SystemUI finishes
+        # starting. Wait for the unsecured keyguard before installing the PIN.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            policy = shell('dumpsys', 'window', 'policy').stdout
+            keyguard = re.search(r'^([ \t]*)KeyguardServiceDelegate:?[ \t]*\n((?:\1[ \t]+[^\n]*\n)+)', policy, re.M)
+            if keyguard:
+                state = dict(re.findall(r'^\s*(\w+)=(true|false)\s*$', keyguard[2], re.M))
+                ready = state.get('systemReady', state.get('systemIsReady')) == 'true'
+                if ready and state.get('showing', state.get('mIsShowing')) == 'false' and state.get('secure') != 'true':
+                    break
+                if ready and state.get('secure') != 'true':
+                    shell('wm', 'dismiss-keyguard', check=False)
             time.sleep(.5)
         else:
             raise RuntimeError('Unlock the dedicated emulator before starting the credential tests.')

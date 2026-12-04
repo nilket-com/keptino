@@ -1,11 +1,13 @@
 package com.keptino.app
 
+import android.app.KeyguardManager
 import android.os.SystemClock
 import android.widget.EditText
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
 import org.junit.Assume.assumeTrue
 
 /**
@@ -70,6 +72,24 @@ class DeviceCredential private constructor(private val pin: String) {
 
     fun awaitPrompt(timeoutMs: Long = 30_000) = waitFor("did not appear", timeoutMs) { promptShowing() }
     fun awaitDismissed(timeoutMs: Long = 30_000) = waitFor("did not close", timeoutMs) { !promptShowing() }
+
+    /** Leave the emulator's lock screen if installing its test PIN caused it to lock. */
+    fun dismissEmulatorLock() {
+        val keyguard = InstrumentationRegistry.getInstrumentation().targetContext.getSystemService(KeyguardManager::class.java)
+        if (!keyguard.isKeyguardLocked) return
+        device.wakeUp()
+        device.executeShellCommand("wm dismiss-keyguard")
+        val pinView = By.res("com.android.systemui", "keyguard_pin_view")
+        if (device.wait(Until.hasObject(pinView), 10_000) && keyguard.isKeyguardLocked) {
+            for (digit in pin) {
+                checkNotNull(device.findObject(By.res("com.android.systemui", "key$digit"))) { "Emulator PIN keypad is incomplete" }.click()
+            }
+            device.findObject(By.res("com.android.systemui", "key_enter"))?.click()
+        }
+        val deadline = SystemClock.uptimeMillis() + 15_000
+        while (keyguard.isKeyguardLocked && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(100)
+        check(!keyguard.isKeyguardLocked) { "The dedicated emulator's lock screen did not dismiss." }
+    }
 
     /** Waits for the prompt, types the PIN and confirms it. */
     fun enterPin() {
