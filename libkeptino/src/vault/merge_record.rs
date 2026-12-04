@@ -1,12 +1,18 @@
-//! Entry identities, stamps, and the sealed evidence needed by a later merge.
+//! Entry identities, stamps, and the sealed evidence used by a merge.
 use super::*;
 use std::collections::BTreeSet;
+
+mod reconcile;
+pub use reconcile::{MergeHold, MergeReport, Sibling, merge};
 
 pub(crate) const ENTRY_ID: u8 = 14;
 pub(crate) const STAMP: u8 = 15;
 pub(crate) const DIGEST: u8 = 16;
+const SIBLINGS: u8 = 17;
 const VAULT_ID: u8 = 32;
 const WRITERS: u8 = 33;
+const HISTORY_SETTING: u8 = 34;
+const CHANGE_LOG: u8 = 35;
 pub(super) const KIND: &str = "merge";
 const NAME: &str = "Keptino merge record";
 const MAX_WALL: u64 = (1 << 48) - 1;
@@ -15,8 +21,9 @@ type EntryId = [u8; 16];
 type WriterId = [u8; 8];
 type Clock = (u64, u16);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Stamp {
+/// The identity of a write, ordered by clock and then writer id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stamp {
 	clock: Clock,
 	writer: WriterId,
 }
@@ -179,17 +186,21 @@ fn derived(fields: &FieldAtlas, id: EntryId, digest: &[u8; 8], old: Option<Stamp
 	}
 }
 
+fn next_sibling<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+	let (len, rest) = bytes.split_at_checked(4)?;
+	let (record, tail) =
+		rest.split_at_checked(u32::from_le_bytes(len.try_into().unwrap()) as usize)?;
+	*bytes = tail;
+	Some(record)
+}
+
 fn observe_held_stamps(table: &mut Writers, fields: &FieldAtlas) {
 	if let Some(stamp) = fields.get(STAMP).and_then(Stamp::decode) {
 		table.observe(stamp, 0);
 	}
-	let mut siblings = fields.get(17).unwrap_or_default();
+	let mut siblings = fields.get(SIBLINGS).unwrap_or_default();
 	while !siblings.is_empty() {
-		let Some((len, rest)) = siblings.split_at_checked(4) else {
-			break;
-		};
-		let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
-		let Some((bytes, tail)) = rest.split_at_checked(len) else {
+		let Some(bytes) = next_sibling(&mut siblings) else {
 			break;
 		};
 		if let Ok(sibling) = FieldAtlas::deserialize(bytes)
@@ -197,7 +208,6 @@ fn observe_held_stamps(table: &mut Writers, fields: &FieldAtlas) {
 		{
 			table.observe(stamp, 0);
 		}
-		siblings = tail;
 	}
 }
 
@@ -461,30 +471,25 @@ pub(crate) fn fuzz(data: &[u8]) {
 		assert_eq!(&*table.encode(), data);
 	}
 	let _ = history_setting(data);
-	let _ = events(data);
+	let _ = visit_events(data, |_, _| ());
 }
 
-#[cfg(any(test, feature = "fuzzing"))]
-fn history_setting(bytes: &[u8]) -> Option<()> {
+fn history_setting(bytes: &[u8]) -> Option<Stamp> {
 	match bytes {
-		[0, stamp @ ..] => {
-			Stamp::decode(stamp)?;
-		}
+		[0, stamp @ ..] => Stamp::decode(stamp),
 		[1 | 2, rest @ ..] if rest.len() == 32 => {
-			Stamp::decode(&rest[..16])?;
 			Stamp::decode(&rest[16..])?;
+			Stamp::decode(&rest[..16])
 		}
-		_ => return None,
+		_ => None,
 	}
-	Some(())
 }
 
-#[cfg(any(test, feature = "fuzzing"))]
-fn events(mut bytes: &[u8]) -> Option<()> {
+fn visit_events<'a>(mut bytes: &'a [u8], mut visit: impl FnMut(Stamp, &'a [u8])) -> Option<()> {
 	while let Some((&len, rest)) = bytes.split_first() {
 		let (event, tail) = rest.split_at_checked(len.into())?;
 		let (&action, contents) = event.split_first()?;
-		Stamp::decode(contents.get(..16)?)?;
+		let stamp = Stamp::decode(contents.get(..16)?)?;
 		match action {
 			0 => return None,
 			4 => {
@@ -497,9 +502,15 @@ fn events(mut bytes: &[u8]) -> Option<()> {
 			1..=63 if contents.len() < 32 => return None,
 			_ => {}
 		}
+		visit(stamp, &bytes[..1 + usize::from(len)]);
 		bytes = tail;
 	}
 	Some(())
+}
+
+#[cfg(test)]
+fn events(bytes: &[u8]) -> Option<()> {
+	visit_events(bytes, |_, _| ())
 }
 
 #[cfg(test)]
@@ -651,13 +662,25 @@ mod tests {
 				);
 			}
 			assert_eq!(table.0.len(), known);
-			let saved = save(&one, &mut None);
+			let saved = one.encode(false, envelope.kdf).unwrap();
 			let reopened = open(&saved, TestKey(key));
 			assert_eq!(
 				*one.serialize(),
 				*reopened.serialize(),
 				"{name}: changed again on reopen"
 			);
+			let (merged, report) = super::merge(&two, &reopened).unwrap();
+			assert_eq!(report, MergeReport::default(), "{name}");
+			for other in [
+				super::merge(&reopened, &two).unwrap().0,
+				super::merge(&merged, &merged).unwrap().0,
+				super::merge(&merged, &two).unwrap().0,
+			] {
+				assert_eq!(*merged.serialize(), *other.serialize(), "{name}");
+			}
+			for (name, _) in reopened.read().known_records() {
+				assert_eq!(merged.siblings(name).unwrap().len(), 1, "{name}");
+			}
 			checked += 1;
 		}
 		assert_eq!(checked, if release { 3 } else { 5 });
@@ -1180,6 +1203,41 @@ mod tests {
 		let again = open(&save(&rebuilt, &mut None), fixture_key(&SALT));
 		assert_eq!(merge(&again).get(VAULT_ID), None);
 		assert_eq!(fields(&again, "bank").get(17), bank.get(17));
+	}
+
+	#[test]
+	fn committed_merge_fixture_holds_on_conflicting_log_and_replays_after_repair() {
+		let file = std::fs::read(fixture_path()).unwrap();
+		let open_fixture = || open(&file, fixture_key(&SALT));
+		let a = open_fixture();
+		let b = open_fixture();
+		assert_eq!(
+			super::merge(&a, &b).err(),
+			Some(MergeHold::DamagedChangeLog)
+		);
+		for vault in [&a, &b] {
+			let mut store = vault.write();
+			let id = store.merge_record.as_ref().unwrap().0;
+			let mut record = store.fields_at(id);
+			let mut log = record.take(CHANGE_LOG).unwrap();
+			let unknown_stamp = 1 + usize::from(log[0]) + 2;
+			let other = Stamp {
+				clock: (1_700_000_000_002, 1),
+				writer: [2; 8],
+			};
+			log[unknown_stamp..unknown_stamp + 16].copy_from_slice(&*other.encode());
+			record.set(CHANGE_LOG, &log);
+			store.entries.set(id, TAG_PASSWORD, &record.serialize());
+		}
+		let (result, _) = super::merge(&a, &b).unwrap();
+		assert_eq!(result.siblings("bank").unwrap().len(), 2);
+		for other in [
+			super::merge(&b, &a).unwrap().0,
+			super::merge(&result, &a).unwrap().0,
+			super::merge(&result, &result).unwrap().0,
+		] {
+			assert_eq!(*result.serialize(), *other.serialize());
+		}
 	}
 
 	#[test]

@@ -6,6 +6,7 @@
 //! [`KeyStore`]: `memfd_secret` pages on Linux, locked pages on Android.
 
 pub(crate) mod merge_record;
+pub use merge_record::{MergeHold, MergeReport, Sibling, Stamp, merge};
 
 use crate::{
 	checklist::Checklist,
@@ -666,6 +667,7 @@ pub struct Store<K: KeyStore> {
 	kinds: BTreeMap<u32, EntryKind>,
 	list_rows: BTreeMap<u32, ListRow>,
 	merge_record: Option<(u32, String)>,
+	opened_kdf: Option<KdfParams>,
 }
 
 /// Display metadata retained by heads that render a list.
@@ -725,6 +727,7 @@ impl<K: KeyStore> Store<K> {
 			kinds: BTreeMap::new(),
 			list_rows: BTreeMap::new(),
 			merge_record: None,
+			opened_kdf: None,
 		})
 	}
 
@@ -752,26 +755,17 @@ impl<K: KeyStore> Store<K> {
 							return Err(OpenError::Format(FormatError::Damaged));
 						}
 					}
-					let name = fields.get_str(field::NAME).unwrap_or_default().to_owned();
+					let name = fields.get_str(field::NAME).unwrap_or_default();
 					if salt.is_some() && fields.get_str(field::KIND) == Some(merge_record::KIND) {
 						let id = store.next_id;
 						store.next_id += 1;
 						store.entries.set(id, TAG_PASSWORD, record);
-						merge_records.push((id, name));
+						merge_records.push((id, name.to_owned()));
 						continue;
 					}
-					let tags = fields.get_str(field::TAGS).unwrap_or_default().to_owned();
 					// Sealed as parsed: no per-entry key page is touched until
 					// an entry is actually opened.
 					let kind = EntryKind::of(&fields);
-					let row = K::INDEX_LIST_ROWS.then(|| {
-						ListRow::new(
-							fields.get_str(field::USERNAME).unwrap_or_default(),
-							&tags,
-							fields.get_str(field::PASSWORD).unwrap_or_default(),
-							kind,
-						)
-					});
 					// A record of a later kind is kept exactly as it was
 					// written (ADR 0078): the order of its fields, or a
 					// field given twice, may mean something to the build
@@ -784,7 +778,7 @@ impl<K: KeyStore> Store<K> {
 						parsed = fields.serialize();
 						&parsed[..]
 					};
-					store.store_password_record(&name, &tags, kind, kept, row);
+					store.store_parsed_password(&fields, kept);
 				}
 				_ => return Err(OpenError::Format(FormatError::Damaged)),
 			}
@@ -901,6 +895,21 @@ impl<K: KeyStore> Store<K> {
 		}
 		self.kinds.insert(id, kind);
 		self.entries.set(id, TAG_PASSWORD, record);
+	}
+
+	fn store_parsed_password(&mut self, fields: &FieldAtlas, record: &[u8]) {
+		let name = fields.get_str(field::NAME).unwrap_or_default();
+		let tags = fields.get_str(field::TAGS).unwrap_or_default();
+		let kind = EntryKind::of(fields);
+		let row = K::INDEX_LIST_ROWS.then(|| {
+			ListRow::new(
+				fields.get_str(field::USERNAME).unwrap_or_default(),
+				tags,
+				fields.get_str(field::PASSWORD).unwrap_or_default(),
+				kind,
+			)
+		});
+		self.store_password_record(name, tags, kind, record, row);
 	}
 
 	fn password(&self, id: u32) -> Option<PasswordEntry<K>> {
@@ -1161,7 +1170,10 @@ impl<K: KeyStore> Database<K> {
 			return Err((key, OpenError::Decryption));
 		};
 		match Store::deserialize_with_salt(&database, Some(&envelope.salt)) {
-			Ok(store) => Ok(Self::with_store(key, store)),
+			Ok(mut store) => {
+				store.opened_kdf = Some(envelope.kdf);
+				Ok(Self::with_store(key, store))
+			}
 			Err(err) => Err((key, err)),
 		}
 	}
@@ -1374,11 +1386,12 @@ impl<K: KeyStore> Database<K> {
 
 	/// Wipes the master key and every record; the database is empty after.
 	pub fn zeroize(&self) {
+		let mut store = self.write();
 		self.master_key
 			.read()
 			.unwrap_or_else(|e| e.into_inner())
 			.zeroize();
-		self.write().zeroize();
+		store.zeroize();
 	}
 }
 

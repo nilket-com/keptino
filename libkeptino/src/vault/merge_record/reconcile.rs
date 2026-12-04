@@ -1,0 +1,782 @@
+//! Merge opened copies using their held writes and writer tables.
+use super::*;
+use std::cmp::Ordering;
+
+const LOG_MAX_EVENTS: usize = 256;
+const LOG_MAX_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeHold {
+	Protection,
+	MissingMergeRecord,
+	UnsavedEntry,
+	DamagedSiblings,
+	ConflictingWrite,
+	LaterKind,
+	NameInUse(Zeroizing<String>),
+	EmptyName,
+	SiblingNotFound,
+	DamagedHistorySetting,
+	DamagedChangeLog,
+	Memory,
+	TooLarge,
+}
+
+impl std::fmt::Display for MergeHold {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Protection => f.write_str("The copies use different vault protection."),
+			Self::MissingMergeRecord => f.write_str("Open both vault copies before merging."),
+			Self::UnsavedEntry => f.write_str("Save the vault before merging."),
+			Self::DamagedSiblings => f.write_str("The vault has damaged entry versions."),
+			Self::ConflictingWrite => {
+				f.write_str("Two copies contain different content for one write.")
+			}
+			Self::LaterKind => {
+				f.write_str("Changed by a later Keptino on both devices. Update Keptino to merge.")
+			}
+			Self::NameInUse(name) => write!(f, "More than one entry would be named {name:?}."),
+			Self::EmptyName => f.write_str("Enter a name for the entry."),
+			Self::SiblingNotFound => f.write_str("That entry version is no longer available."),
+			Self::DamagedHistorySetting => f.write_str("The vault has a damaged history setting."),
+			Self::DamagedChangeLog => f.write_str("The vault has a damaged change log."),
+			Self::Memory => f.write_str("Secret memory is unavailable."),
+			Self::TooLarge => f.write_str("The merged vault exceeds the file format limits."),
+		}
+	}
+}
+
+impl std::error::Error for MergeHold {}
+
+/// Changes relative to the first input. Each entry contributes to one count at most.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeReport {
+	pub changed_on_two_devices: usize,
+	pub updated: usize,
+	pub added: usize,
+	pub removed: usize,
+}
+
+/// One selectable version of an entry. The entry's secret fields remain sealed.
+pub struct Sibling<K: KeyStore> {
+	pub stamp: Stamp,
+	pub entry: PasswordEntry<K>,
+}
+
+/// Combines two saved, opened copies of one vault. The result owns a fresh
+/// store and its own copy of the first input's key. The inputs are read only.
+pub fn merge<K: KeyStore>(
+	here: &Database<K>,
+	there: &Database<K>,
+) -> Result<(Database<K>, MergeReport), MergeHold> {
+	let (store, other) = match Arc::as_ptr(&here.store).cmp(&Arc::as_ptr(&there.store)) {
+		Ordering::Less => (here.read(), Some(there.read())),
+		Ordering::Equal => (here.read(), None),
+		Ordering::Greater => {
+			let other = there.read();
+			(here.read(), Some(other))
+		}
+	};
+	let (merged, report) = merge_stores(&store, other.as_deref().unwrap_or(&store))?;
+	let key = here
+		.master_key
+		.read()
+		.unwrap_or_else(|e| e.into_inner())
+		.with_key(K::from_bytes)
+		.map_err(|_| MergeHold::Memory)?;
+	Ok((Database::with_store(key, merged), report))
+}
+
+struct Copy<'a, K: KeyStore> {
+	store: &'a Store<K>,
+	record: FieldAtlas,
+	table: Writers,
+	meta: BTreeMap<String, MetaEntry>,
+}
+
+impl<'a, K: KeyStore> Copy<'a, K> {
+	fn read(store: &'a Store<K>) -> Result<Self, MergeHold> {
+		let (record, _) = store
+			.merge_record
+			.as_ref()
+			.ok_or(MergeHold::MissingMergeRecord)?;
+		let record = store.fields_at(*record);
+		let table = Writers::decode(record.get(WRITERS).unwrap_or_default())
+			.ok_or(MergeHold::MissingMergeRecord)?;
+		let meta = store.index_by_name.iter().filter_map(|(key, &id)| {
+			let name = key.strip_prefix("meta\0")?;
+			Some((name.to_owned(), MetaEntry::from(store.fields_at(id))))
+		});
+		Ok(Self {
+			store,
+			record,
+			table,
+			meta: meta.collect(),
+		})
+	}
+
+	fn index(&self, side: usize, index: &mut MergeIndex) -> Result<(), MergeHold> {
+		for (&position, &kind) in &self.store.kinds {
+			let (_, bytes) = self.store.entries.get(position).expect("indexed record");
+			let fields = FieldAtlas::deserialize(&bytes).expect("opened record");
+			let id = read_id(&fields);
+			let covered = read_stamp(&fields).filter(|&stamp| self.table.covers(stamp));
+			if kind == EntryKind::Unknown && (id.is_none() || covered.is_none()) {
+				index
+					.opaque
+					.entry(*blake3::hash(&bytes).as_bytes())
+					.or_default()[side]
+					.push(position);
+			} else {
+				let id = id.ok_or(MergeHold::UnsavedEntry)?;
+				index.stamped.entry(id).or_default()[side].push(position);
+			}
+		}
+		Ok(())
+	}
+
+	fn read_candidates(&self, records: &[u32]) -> Result<BTreeMap<Stamp, Candidate>, MergeHold> {
+		let mut candidates = BTreeMap::new();
+		for &position in records {
+			let (_, bytes) = self.store.entries.get(position).expect("indexed record");
+			let fields = FieldAtlas::deserialize(&bytes).expect("opened record");
+			if self.store.kinds[&position] == EntryKind::Unknown {
+				let stamp = read_stamp(&fields).expect("stamped record");
+				if let Some(old) = candidates.insert(stamp, Candidate::Later(bytes))
+					&& !old.same_as(&candidates[&stamp])
+				{
+					return Err(MergeHold::LaterKind);
+				}
+			} else {
+				for (stamp, fields) in known_siblings(fields, &self.table)? {
+					if candidates.insert(stamp, Candidate::Known(fields)).is_some() {
+						return Err(MergeHold::DamagedSiblings);
+					}
+				}
+			}
+		}
+		Ok(candidates)
+	}
+
+	fn effective_cost(&self) -> Option<KdfParams> {
+		let value = |name| self.meta.get(name)?.get_value().parse().ok();
+		if ["kdf_m", "kdf_t", "kdf_p"]
+			.iter()
+			.all(|name| !self.meta.contains_key(*name))
+		{
+			return self.store.opened_kdf;
+		}
+		let cost = KdfParams {
+			m_cost: value("kdf_m")?,
+			t_cost: value("kdf_t")?,
+			p_cost: value("kdf_p")?,
+		};
+		Some(cost)
+	}
+}
+
+fn read_id(fields: &FieldAtlas) -> Option<EntryId> {
+	fields.get(ENTRY_ID)?.try_into().ok()
+}
+
+fn read_stamp(fields: &FieldAtlas) -> Option<Stamp> {
+	fields.get(STAMP).and_then(Stamp::decode)
+}
+
+fn known_siblings(
+	mut primary: FieldAtlas,
+	table: &Writers,
+) -> Result<Vec<(Stamp, FieldAtlas)>, MergeHold> {
+	if primary.get(STAMP).is_none() {
+		return Err(MergeHold::UnsavedEntry);
+	}
+	let kind = EntryKind::of(&primary);
+	let frames = primary.take(SIBLINGS);
+	primary.take(ENTRY_ID);
+	let mut siblings = frames.as_deref().map_or(&[][..], |bytes| bytes.as_slice());
+	let mut writes = Vec::new();
+	let mut stamps = BTreeSet::new();
+	loop {
+		let stamp = read_stamp(&primary)
+			.filter(|&stamp| table.covers(stamp) && stamps.insert(stamp))
+			.ok_or(MergeHold::DamagedSiblings)?;
+		if EntryKind::of(&primary) != kind
+			|| primary.get(DIGEST) != Some(&*digest(&primary))
+			|| primary.get(SIBLINGS).is_some()
+			|| (field::NAME..=field::DERIVATION_PATH)
+				.any(|id| primary.get(id).is_some() && primary.get_str(id).is_none())
+		{
+			return Err(MergeHold::DamagedSiblings);
+		}
+		writes.push((stamp, primary));
+		if siblings.is_empty() {
+			return Ok(writes);
+		}
+		let bytes = next_sibling(&mut siblings).ok_or(MergeHold::DamagedSiblings)?;
+		primary = FieldAtlas::deserialize(bytes).map_err(|_| MergeHold::DamagedSiblings)?;
+		primary.take(ENTRY_ID);
+	}
+}
+
+enum Candidate {
+	Known(FieldAtlas),
+	Later(Zeroizing<Vec<u8>>),
+}
+
+impl Candidate {
+	fn same_as(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Known(a), Self::Known(b)) => a.get(DIGEST) == b.get(DIGEST),
+			(Self::Later(a), Self::Later(b)) => **a == **b,
+			_ => false,
+		}
+	}
+
+	fn same_write(self, other: Self) -> Result<Self, MergeHold> {
+		match (self, other) {
+			(Self::Known(a), Self::Known(b)) => {
+				if a.get(DIGEST) != b.get(DIGEST) {
+					return Err(MergeHold::ConflictingWrite);
+				}
+				if (18..=31).any(|id| a.get(id) != b.get(id)) {
+					return Err(MergeHold::LaterKind);
+				}
+				let modified = |fields: &FieldAtlas| {
+					fields
+						.get_str(field::MODIFIED_TS)
+						.and_then(|value| value.parse::<i64>().ok())
+				};
+				let keep_a = modified(&a)
+					.cmp(&modified(&b))
+					.then_with(|| (*b.serialize()).cmp(&*a.serialize()))
+					.is_ge();
+				Ok(Self::Known(if keep_a { a } else { b }))
+			}
+			(Self::Later(a), Self::Later(b)) if *a == *b => Ok(Self::Later(a)),
+			_ => Err(MergeHold::LaterKind),
+		}
+	}
+}
+
+#[derive(Default)]
+struct MergeIndex {
+	stamped: BTreeMap<EntryId, [Vec<u32>; 2]>,
+	opaque: BTreeMap<[u8; 32], [Vec<u32>; 2]>,
+}
+
+fn merge_stores<K: KeyStore>(
+	here: &Store<K>,
+	there: &Store<K>,
+) -> Result<(Store<K>, MergeReport), MergeHold> {
+	let a = Copy::read(here)?;
+	let b = Copy::read(there)?;
+	let mut result = Store::try_new().map_err(|_| MergeHold::Memory)?;
+	let meta_order = merge_meta(&a, &b, &mut result)?;
+	let mut index = MergeIndex::default();
+	a.index(0, &mut index)?;
+	b.index(1, &mut index)?;
+	let mut report = MergeReport::default();
+	let mut used_ids = BTreeSet::new();
+	for (id, [left, right]) in index.stamped {
+		let left_writes = a.read_candidates(&left)?;
+		let mut right_writes = b.read_candidates(&right)?;
+		let left_count = left_writes.len();
+		let original = left.first().map(|&pos| {
+			let (_, bytes) = here.entries.get(pos).expect("indexed record");
+			if here.kinds[&pos] == EntryKind::Unknown {
+				Candidate::Later(bytes)
+			} else {
+				Candidate::Known(FieldAtlas::deserialize(&bytes).expect("opened record"))
+			}
+		});
+		let mut kept = BTreeMap::new();
+		for (stamp, value) in left_writes {
+			if let Some(other) = right_writes.remove(&stamp) {
+				kept.insert(stamp, value.same_write(other)?);
+			} else if !b.table.covers(stamp) {
+				kept.insert(stamp, value);
+			}
+		}
+		kept.extend(
+			right_writes
+				.into_iter()
+				.filter(|(stamp, _)| !a.table.covers(*stamp)),
+		);
+		let count = kept.len();
+		let Some((_, primary)) = kept.pop_last() else {
+			report.removed += usize::from(original.is_some());
+			continue;
+		};
+		match original {
+			_ if count > 1 && count > left_count => report.changed_on_two_devices += 1,
+			Some(old) if !old.same_as(&primary) => report.updated += 1,
+			None => report.added += 1,
+			Some(_) => {}
+		}
+		used_ids.insert(id);
+		match primary {
+			Candidate::Known(mut primary) => {
+				let kind = EntryKind::of(&primary);
+				let siblings = kept.into_values().rev().map(|candidate| match candidate {
+					Candidate::Known(fields) if EntryKind::of(&fields) == kind => Ok(fields),
+					Candidate::Known(_) => Err(MergeHold::DamagedSiblings),
+					Candidate::Later(_) => Err(MergeHold::LaterKind),
+				});
+				write_siblings(&mut primary, id, siblings)?;
+				insert(&mut result, &primary, &primary.serialize())?;
+			}
+			Candidate::Later(bytes) => {
+				if !kept.is_empty() {
+					return Err(MergeHold::LaterKind);
+				}
+				let fields = FieldAtlas::deserialize(&bytes).expect("opened record");
+				insert(&mut result, &fields, &bytes)?;
+			}
+		}
+	}
+	for (_, [left, right]) in index.opaque {
+		let mut records = Vec::new();
+		for (source, positions, here) in [(a.store, left, true), (b.store, right, false)] {
+			for position in positions {
+				let (_, bytes) = source.entries.get(position).expect("indexed record");
+				records.push((bytes, here));
+			}
+		}
+		records
+			.sort_unstable_by(|(a, here_a), (b, here_b)| (**a).cmp(&**b).then(here_b.cmp(here_a)));
+		records.dedup_by(|(a, _), (b, _)| **a == **b);
+		for (bytes, here) in records {
+			let fields = FieldAtlas::deserialize(&bytes).expect("opened record");
+			// This stamp currently has no causal meaning. A merged table
+			// that covers it would let replay delete a record we kept here.
+			if read_id(&fields).is_some_and(|id| {
+				!used_ids.insert(id)
+					|| read_stamp(&fields)
+						.is_some_and(|stamp| a.table.covers(stamp) || b.table.covers(stamp))
+			}) {
+				return Err(MergeHold::LaterKind);
+			}
+			insert(&mut result, &fields, &bytes)?;
+			report.added += usize::from(!here);
+		}
+	}
+	merge_bookkeeping(&a, &b, meta_order, &mut result)?;
+	Database::<K>::check_save_budget(&result).map_err(|_| MergeHold::TooLarge)?;
+	Ok((result, report))
+}
+
+fn insert<K: KeyStore>(
+	store: &mut Store<K>,
+	fields: &FieldAtlas,
+	bytes: &[u8],
+) -> Result<(), MergeHold> {
+	let name = fields.get_str(field::NAME).unwrap_or_default();
+	if store.entry_kind(name).is_some() {
+		return Err(name_in_use(name));
+	}
+	if bytes.len() > format::MAX_FIELD_BYTES {
+		return Err(MergeHold::TooLarge);
+	}
+	store.store_parsed_password(fields, bytes);
+	Ok(())
+}
+
+fn name_in_use(name: &str) -> MergeHold {
+	MergeHold::NameInUse(Zeroizing::new(name.to_owned()))
+}
+
+fn write_siblings(
+	primary: &mut FieldAtlas,
+	id: EntryId,
+	siblings: impl IntoIterator<Item = Result<FieldAtlas, MergeHold>>,
+) -> Result<(), MergeHold> {
+	let mut records = Vec::new();
+	let mut size = 0;
+	for sibling in siblings {
+		let bytes = sibling?.serialize();
+		size += 4 + bytes.len();
+		if size > format::MAX_FIELD_BYTES {
+			return Err(MergeHold::TooLarge);
+		}
+		records.push(bytes);
+	}
+	let mut frames = Zeroizing::new(Vec::with_capacity(size));
+	for bytes in records {
+		frames.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+		frames.extend_from_slice(&bytes);
+	}
+	primary.set(ENTRY_ID, &id);
+	primary.take(SIBLINGS);
+	if !frames.is_empty() {
+		primary.set(SIBLINGS, &frames);
+	}
+	Ok(())
+}
+
+fn key_slot(name: &str) -> bool {
+	name.starts_with("fido_slot_")
+}
+
+fn other_meta(name: &str) -> bool {
+	!key_slot(name)
+		&& !matches!(
+			name,
+			"salt" | "kdf_m" | "kdf_t" | "kdf_p" | "nonce" | "format" | "modified_ts" | "revision"
+		)
+}
+
+fn merge_meta<K: KeyStore>(
+	a: &Copy<'_, K>,
+	b: &Copy<'_, K>,
+	out: &mut Store<K>,
+) -> Result<Ordering, MergeHold> {
+	fn value<'a>(meta: &'a BTreeMap<String, MetaEntry>, name: &str) -> Option<&'a str> {
+		meta.get(name).map(MetaEntry::get_value)
+	}
+	fn slots(meta: &BTreeMap<String, MetaEntry>) -> impl Iterator<Item = (&str, &str)> {
+		meta.iter()
+			.filter(|(name, _)| key_slot(name))
+			.map(|(name, entry)| (name.as_str(), entry.get_value()))
+	}
+	if value(&a.meta, "salt").is_none()
+		|| value(&a.meta, "salt") != value(&b.meta, "salt")
+		|| slots(&a.meta).ne(slots(&b.meta))
+	{
+		return Err(MergeHold::Protection);
+	}
+	let cost = a
+		.effective_cost()
+		.filter(|cost| Some(*cost) == b.effective_cost())
+		.ok_or(MergeHold::Protection)?;
+	let number = |copy: &Copy<'_, K>, name| {
+		value(&copy.meta, name).and_then(|text| text.parse::<u64>().ok())
+	};
+	let revision_a = number(a, "revision");
+	let revision_b = number(b, "revision");
+	let order = revision_a
+		.unwrap_or_default()
+		.cmp(&revision_b.unwrap_or_default())
+		.then_with(|| {
+			let digest = |meta: &BTreeMap<String, MetaEntry>| {
+				let mut hash = blake3::Hasher::new();
+				for (_, entry) in meta.iter().filter(|(name, _)| other_meta(name)) {
+					let bytes = entry.serialize();
+					hash.update(&[TAG_META]);
+					hash.update(&(bytes.len() as u32).to_le_bytes());
+					hash.update(&bytes);
+				}
+				hash.finalize()
+			};
+			digest(&b.meta)
+				.as_bytes()
+				.cmp(digest(&a.meta).as_bytes())
+				.then_with(|| {
+					let left = a
+						.meta
+						.iter()
+						.filter(|(name, _)| other_meta(name))
+						.map(|(_, entry)| entry.serialize());
+					let right = b
+						.meta
+						.iter()
+						.filter(|(name, _)| other_meta(name))
+						.map(|(_, entry)| entry.serialize());
+					let left: Vec<_> = left.collect();
+					let right: Vec<_> = right.collect();
+					right
+						.iter()
+						.map(|bytes| bytes.as_slice())
+						.cmp(left.iter().map(|bytes| bytes.as_slice()))
+				})
+		});
+	for (name, entry) in &if order.is_lt() { b } else { a }.meta {
+		if other_meta(name) || key_slot(name) || name == "salt" {
+			out.set_meta_entry(entry.clone());
+		}
+	}
+	out.opened_kdf = Some(cost);
+	for (name, value) in cost.meta_pairs() {
+		out.set_meta_entry(MetaEntry::new(&name, &value));
+	}
+	for (name, value) in [
+		("revision", revision_a.max(revision_b)),
+		(
+			"modified_ts",
+			number(a, "modified_ts").max(number(b, "modified_ts")),
+		),
+	] {
+		if let Some(value) = value {
+			out.set_meta_entry(MetaEntry::new(name, &value.to_string()));
+		}
+	}
+	Ok(order)
+}
+
+fn merge_bookkeeping<K: KeyStore>(
+	a: &Copy<'_, K>,
+	b: &Copy<'_, K>,
+	order: Ordering,
+	out: &mut Store<K>,
+) -> Result<(), MergeHold> {
+	let mut fields = FieldAtlas::default();
+	let mut table = Writers::default();
+	for source in [&a.table, &b.table] {
+		for (&writer, &(clock, flags)) in &source.0 {
+			table.observe(Stamp { clock, writer }, flags);
+		}
+	}
+	fields.set(WRITERS, &table.encode());
+	let lower_present = |left, right| match (left, right) {
+		(Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+		_ => left.or(right),
+	};
+	if let Some(id) = lower_present(a.record.get(VAULT_ID), b.record.get(VAULT_ID)) {
+		fields.set(VAULT_ID, id);
+	}
+	if let Some(setting) =
+		merge_history(a.record.get(HISTORY_SETTING), b.record.get(HISTORY_SETTING))?
+	{
+		fields.set(HISTORY_SETTING, setting);
+	}
+	if let Some(log) = merge_log(a, b)? {
+		fields.set(CHANGE_LOG, &log);
+	}
+	for id in a
+		.record
+		.ids()
+		.chain(b.record.ids())
+		.collect::<BTreeSet<_>>()
+	{
+		if matches!(
+			id,
+			field::NAME | field::KIND | VAULT_ID | WRITERS | HISTORY_SETTING | CHANGE_LOG
+		) {
+			continue;
+		}
+		let value = match order {
+			Ordering::Greater => a.record.get(id),
+			Ordering::Less => b.record.get(id),
+			Ordering::Equal => lower_present(a.record.get(id), b.record.get(id)),
+		};
+		if let Some(value) = value {
+			fields.set(id, value);
+		}
+	}
+	let name = out.merge_name();
+	fields.set(field::NAME, name.as_bytes());
+	fields.set(field::KIND, KIND.as_bytes());
+	out.merge_put(name, &fields);
+	Ok(())
+}
+
+fn merge_history<'a>(
+	a: Option<&'a [u8]>,
+	b: Option<&'a [u8]>,
+) -> Result<Option<&'a [u8]>, MergeHold> {
+	fn read(bytes: &[u8]) -> Result<(Stamp, &[u8]), MergeHold> {
+		let stamp = history_setting(bytes).ok_or(MergeHold::DamagedHistorySetting)?;
+		Ok((stamp, bytes))
+	}
+	let a = a.map(read).transpose()?;
+	let b = b.map(read).transpose()?;
+	if let (Some((x, left)), Some((y, right))) = (a, b)
+		&& x == y
+		&& left != right
+	{
+		return Err(MergeHold::DamagedHistorySetting);
+	}
+	Ok(a.max(b).map(|(_, bytes)| bytes))
+}
+
+fn read_log(bytes: &[u8]) -> Result<BTreeMap<Stamp, &[u8]>, MergeHold> {
+	let mut frames = BTreeMap::new();
+	let mut repeated = false;
+	visit_events(bytes, |stamp, frame| {
+		repeated |= frames.insert(stamp, frame).is_some_and(|old| old != frame);
+	})
+	.ok_or(MergeHold::DamagedChangeLog)?;
+	if repeated {
+		return Err(MergeHold::DamagedChangeLog);
+	}
+	Ok(frames)
+}
+
+fn merge_log<K: KeyStore>(
+	a: &Copy<'_, K>,
+	b: &Copy<'_, K>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, MergeHold> {
+	let (left, right) = (a.record.get(CHANGE_LOG), b.record.get(CHANGE_LOG));
+	if left.is_none() && right.is_none() {
+		return Ok(None);
+	}
+	let left = read_log(left.unwrap_or_default())?;
+	let mut right = read_log(right.unwrap_or_default())?;
+	let mut kept = BTreeMap::new();
+	for (stamp, frame) in left {
+		if let Some(other) = right.remove(&stamp) {
+			if frame != other {
+				return Err(MergeHold::DamagedChangeLog);
+			}
+			kept.insert(stamp, frame);
+		} else if !b.table.covers(stamp) {
+			kept.insert(stamp, frame);
+		}
+	}
+	kept.extend(
+		right
+			.into_iter()
+			.filter(|(stamp, _)| !a.table.covers(*stamp)),
+	);
+	let mut log = Zeroizing::new(Vec::with_capacity(LOG_MAX_BYTES));
+	for frame in kept.into_values().rev().take(LOG_MAX_EVENTS) {
+		if log.len() + frame.len() > LOG_MAX_BYTES {
+			break;
+		}
+		log.extend_from_slice(frame);
+	}
+	Ok(Some(log))
+}
+
+impl<K: KeyStore> Database<K> {
+	/// Reads the selectable versions of a saved known entry, primary first.
+	pub fn siblings(&self, name: &str) -> Result<Vec<Sibling<K>>, MergeHold> {
+		settlement_versions(&self.read(), name)?
+			.1
+			.into_iter()
+			.map(|(stamp, fields)| {
+				let entry =
+					PasswordEntry::try_from_fields(fields).map_err(|_| MergeHold::Memory)?;
+				Ok(Sibling { stamp, entry })
+			})
+			.collect()
+	}
+
+	/// Makes the selected version the entry's only content. The next save stamps it.
+	pub fn keep_one(&self, name: &str, stamp: Stamp) -> Result<(), MergeHold> {
+		self.settle(name, stamp, None)
+	}
+
+	/// Moves a version to a new entry, leaving the other versions on the original.
+	pub fn keep_both(&self, name: &str, stamp: Stamp, new_name: &str) -> Result<(), MergeHold> {
+		self.settle(name, stamp, Some(new_name))
+	}
+
+	fn settle(&self, name: &str, stamp: Stamp, new_name: Option<&str>) -> Result<(), MergeHold> {
+		let mut store = self.write();
+		let (id, mut versions) = settlement_versions(&store, name)?;
+		let chosen = versions
+			.iter()
+			.position(|(key, _)| *key == stamp)
+			.filter(|_| versions.len() > 1)
+			.ok_or(MergeHold::SiblingNotFound)?;
+		let (_, mut selected) = versions.remove(chosen);
+		selected.take(STAMP);
+		selected.take(DIGEST);
+		let mut new = None;
+		let mut primary;
+		if let Some(new_name) = new_name {
+			let original = if chosen == 0 {
+				versions
+					.iter()
+					.enumerate()
+					.max_by_key(|(_, (stamp, _))| *stamp)
+					.expect("a sibling remains")
+					.0
+			} else {
+				0
+			};
+			primary = versions.remove(original).1;
+			primary.take(STAMP);
+			primary.take(DIGEST);
+			let final_name = primary.get_str(field::NAME).unwrap_or_default();
+			check_name(&store, name, final_name)?;
+			check_name(&store, name, new_name)?;
+			if final_name == new_name {
+				return Err(name_in_use(new_name));
+			}
+			selected.set(field::NAME, new_name.as_bytes());
+			let fresh = std::iter::repeat_with(random::<16>)
+				.find(|&candidate| {
+					store
+						.kinds
+						.keys()
+						.all(|&position| read_id(&store.fields_at(position)) != Some(candidate))
+				})
+				.expect("fresh entry id");
+			selected.set(ENTRY_ID, &fresh);
+			new = Some(selected);
+		} else {
+			primary = selected;
+			check_name(
+				&store,
+				name,
+				primary.get_str(field::NAME).unwrap_or_default(),
+			)?;
+			versions.clear();
+		}
+		write_siblings(
+			&mut primary,
+			id,
+			versions.into_iter().map(|(_, fields)| Ok(fields)),
+		)?;
+		let bytes = primary.serialize();
+		let new = new.map(|fields| {
+			let bytes = fields.serialize();
+			(fields, bytes)
+		});
+		if bytes.len() > format::MAX_FIELD_BYTES
+			|| new
+				.as_ref()
+				.is_some_and(|(_, bytes)| bytes.len() > format::MAX_FIELD_BYTES)
+		{
+			return Err(MergeHold::TooLarge);
+		}
+		if primary.get_str(field::NAME) != Some(name) {
+			store.delete_password_entry(name);
+		}
+		store.store_parsed_password(&primary, &bytes);
+		if let Some((fields, bytes)) = new {
+			store.store_parsed_password(&fields, &bytes);
+		}
+		Ok(())
+	}
+}
+
+type Versions = Vec<(Stamp, FieldAtlas)>;
+
+fn settlement_versions<K: KeyStore>(
+	store: &Store<K>,
+	name: &str,
+) -> Result<(EntryId, Versions), MergeHold> {
+	let position = *store
+		.index_by_name
+		.get(&password_key(name))
+		.ok_or(MergeHold::SiblingNotFound)?;
+	if store.kinds[&position] == EntryKind::Unknown {
+		return Err(MergeHold::LaterKind);
+	}
+	let (record, _) = store
+		.merge_record
+		.as_ref()
+		.ok_or(MergeHold::MissingMergeRecord)?;
+	let table = store.fields_at(*record);
+	let table = Writers::decode(table.get(WRITERS).unwrap_or_default())
+		.ok_or(MergeHold::MissingMergeRecord)?;
+	let fields = store.fields_at(position);
+	let id = read_id(&fields).ok_or(MergeHold::UnsavedEntry)?;
+	Ok((id, known_siblings(fields, &table)?))
+}
+
+fn check_name<K: KeyStore>(store: &Store<K>, original: &str, name: &str) -> Result<(), MergeHold> {
+	if name.is_empty() {
+		return Err(MergeHold::EmptyName);
+	}
+	if store.is_merge_name(name) || (name != original && store.entry_kind(name).is_some()) {
+		return Err(name_in_use(name));
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+#[path = "reconcile_tests.rs"]
+mod tests;
