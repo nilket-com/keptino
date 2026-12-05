@@ -39,6 +39,59 @@ fn opens_and_edits_the_change_log_fixture() {
 	assert_eq!(text(&reopened, field::PASSWORD), "edited on Android");
 }
 
+#[test]
+fn opens_and_edits_the_history_fixture() {
+	let file = include_bytes!("fixtures/linux-debug-history.keptino");
+	let name = "history-fixture";
+	let cost = KdfParams::DEBUG;
+	let mut vault = Vault::open(name, PASSWORD, &pepper(), Some(file), None, cost.m_cost).unwrap();
+	assert_eq!(vault.names(), ["login", "wallet"]);
+	assert!(vault.query("wallet"));
+	assert_eq!(text(&vault, field::PASSWORD), "current wallet");
+	assert!(vault.query("login"));
+	assert_eq!(text(&vault, field::PASSWORD), "current login");
+	vault
+		.set_field(field::PASSWORD, b"edited on Android")
+		.unwrap();
+	assert_eq!(vault.commit(), Commit::Updated);
+
+	let saved = vault.save().unwrap();
+	let envelope = libkeptino::format::Envelope::parse(&saved, cost).unwrap();
+	let mut key_bytes = zeroize::Zeroizing::new([0; 32]);
+	libkeptino::crypto::derive_master_key(
+		PASSWORD,
+		&pepper(),
+		&envelope.salt,
+		None,
+		envelope.kdf,
+		&mut key_bytes,
+	)
+	.unwrap();
+	let key = security::LockedKey::from_bytes(&key_bytes).unwrap();
+	let db = libkeptino::vault::Database::open(&envelope, key)
+		.map_err(|(_, error)| error)
+		.unwrap();
+	assert_eq!(
+		db.history_setting().unwrap(),
+		libkeptino::vault::HistoryState::IncludingWallets
+	);
+	assert_eq!(
+		db.entry_history("login")
+			.unwrap()
+			.into_iter()
+			.map(|h| h.entry.get_password().to_string())
+			.collect::<Vec<_>>(),
+		["current login", "first login"]
+	);
+	assert_eq!(
+		db.entry_history("wallet").unwrap()[0]
+			.entry
+			.get_password()
+			.as_str(),
+		"first wallet"
+	);
+}
+
 fn text(vault: &Vault, id: u8) -> String {
 	String::from_utf8(vault.get_field(id).unwrap().to_vec()).unwrap()
 }

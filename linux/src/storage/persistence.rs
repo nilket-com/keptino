@@ -2583,10 +2583,7 @@ mod tests {
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
-	#[test]
-	fn opens_the_change_log_fixture_with_the_linux_key_store() {
-		let file =
-			include_bytes!("../../../android/droid/tests/fixtures/linux-debug-change-log.keptino");
+	fn open_audit_fixture(file: &[u8]) -> Database {
 		let envelope = Envelope::parse(file, KdfParams::DEBUG).unwrap();
 		let mut pepper = [0; PEPPER_SIZE];
 		hex::decode_to_slice(
@@ -2602,9 +2599,32 @@ mod tests {
 			envelope.kdf,
 		)
 		.unwrap();
-		let db = Database::open(&envelope, key)
+		Database::open(&envelope, key)
 			.map_err(|(_, err)| err)
-			.unwrap();
+			.unwrap()
+	}
+
+	#[test]
+	fn opens_the_history_fixture_with_the_linux_key_store() {
+		let file =
+			include_bytes!("../../../android/droid/tests/fixtures/linux-debug-history.keptino");
+		let db = open_audit_fixture(file);
+		assert_eq!(
+			db.history_setting().unwrap(),
+			libkeptino::vault::HistoryState::IncludingWallets
+		);
+		for (name, password) in [("login", "first login"), ("wallet", "first wallet")] {
+			let mut history = db.entry_history(name).unwrap();
+			assert_eq!(history.len(), 1);
+			assert_eq!(history.remove(0).entry.get_password().as_str(), password);
+		}
+	}
+
+	#[test]
+	fn opens_the_change_log_fixture_with_the_linux_key_store() {
+		let file =
+			include_bytes!("../../../android/droid/tests/fixtures/linux-debug-change-log.keptino");
+		let db = open_audit_fixture(file);
 		assert_eq!(db.names(), ["renamed site"]);
 		let actions: std::collections::BTreeSet<_> = db
 			.change_log()

@@ -28,6 +28,7 @@ pub struct ChangeEvent {
 	pub entry_id: Option<[u8; 16]>,
 	pub entry_name: Option<Zeroizing<String>>,
 	pub deleted_name: Option<Zeroizing<String>>,
+	pub history_state: Option<u8>,
 }
 
 struct SavedProtection {
@@ -51,17 +52,30 @@ impl ChangePoint {
 		if self.resolved.contains(&id) {
 			return SIBLINGS_RESOLVED;
 		}
-		let name = fields.get(field::NAME).unwrap_or_default();
-		if name != old_name.as_bytes() {
-			let name = Zeroizing::new(name.to_vec());
-			fields.set(field::NAME, old_name.as_bytes());
-			let only_name = fields.get(DIGEST) == Some(&*digest(fields));
-			fields.set(field::NAME, &name);
-			if only_name {
-				return RENAMED;
-			}
+		if fields.get(field::NAME) != Some(old_name.as_bytes())
+			&& self.matches_committed_content(id, fields)
+		{
+			return RENAMED;
 		}
 		CHANGED
+	}
+
+	pub(super) fn committed_name(&self, id: EntryId) -> Option<&str> {
+		self.names.get(&id).map(|name| name.as_str())
+	}
+
+	pub(super) fn matches_committed_content(&self, id: EntryId, fields: &mut FieldAtlas) -> bool {
+		let Some(old_name) = self.committed_name(id) else {
+			return false;
+		};
+		let name = fields.take(field::NAME);
+		fields.set(field::NAME, old_name.as_bytes());
+		let matches = fields.get(DIGEST) == Some(&*digest(fields));
+		fields.take(field::NAME);
+		if let Some(name) = name {
+			fields.set(field::NAME, &name);
+		}
+		matches
 	}
 
 	pub(super) fn deletions<'a>(&'a self, current: &Self) -> Vec<(EntryId, &'a str)> {
@@ -167,6 +181,13 @@ impl Frame {
 		frame
 	}
 
+	pub(super) fn history_setting(action: u8, stamp: Stamp, state: HistoryState) -> Self {
+		let mut frame = Self::new(action, stamp);
+		frame.bytes[0] += 1;
+		frame.bytes.push(state as u8);
+		frame
+	}
+
 	pub(super) fn new(action: u8, stamp: Stamp) -> Self {
 		let mut bytes = Zeroizing::new(vec![17, action]);
 		bytes.extend_from_slice(&*stamp.encode());
@@ -247,6 +268,11 @@ impl<K: KeyStore> Database<K> {
 					entry_id,
 					entry_name: entry_id.and_then(|id| names.get(&id)).cloned(),
 					deleted_name,
+					history_state: if matches!(action, history::HISTORY_ON | history::HISTORY_OFF) {
+						frame.get(18).copied()
+					} else {
+						None
+					},
 				}
 			})
 			.collect())

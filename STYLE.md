@@ -62,7 +62,7 @@ Pick the established term and keep it; a new word reads as a new concept.
 | change log | a vault's dated events | activity feed, audit log |
 | event | one action in the change log | transaction, log line |
 | entry history | earlier contents of an entry | version history, backups |
-| history epoch | the stamp of the change that turned entry history on | session, generation |
+| history epoch | the stamp of the last change of the history setting | session, generation |
 | pepper | the TPM- or Keystore-held secret mixed into key derivation | key file, second factor |
 | cost | the Argon2 memory, passes and lanes a vault was derived with | parameters, settings |
 | candidate | the local or remote copy considered at unlock | version, side |

@@ -3,10 +3,17 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod change_log;
+mod history;
 mod reconcile;
 pub use change_log::ChangeEvent;
 pub(super) use change_log::ChangePoint;
 use change_log::{CHANGED, Frame, LOG_CLEARED, append_log, read_log};
+use history::{
+	ENTRY_HISTORY_CLEARED, HISTORY, HISTORY_CLEARED, HISTORY_OFF, HISTORY_ON, HistorySetting,
+	read_history_form,
+};
+pub use history::{HistoryItem, HistoryState};
+pub(super) use history::{PendingHistory, SaveAction};
 pub use reconcile::{
 	Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot, Sibling, merge,
 	merge_across, report_between,
@@ -335,7 +342,19 @@ impl<K: KeyStore> Store<K> {
 			.unwrap_or_else(|| {
 				let mut table = Writers::default();
 				for &id in self.kinds.keys() {
-					observe_held_stamps(&mut table, &self.fields_at(id));
+					let entry = self.fields_at(id);
+					observe_held_stamps(&mut table, &entry);
+					if self.kinds[&id] != EntryKind::Unknown
+						&& let Some(history) = read_history_form(&entry)
+					{
+						for item in history.items.into_keys() {
+							table.observe(item, 0);
+						}
+					}
+				}
+				if let Some(setting) = fields.get(HISTORY_SETTING).and_then(HistorySetting::decode)
+				{
+					table.observe(setting.stamp, 0);
 				}
 				if let Ok(log) = read_log(fields.get(CHANGE_LOG).unwrap_or_default()) {
 					for stamp in log.into_keys() {
@@ -450,7 +469,7 @@ impl<K: KeyStore> Store<K> {
 		self.merge_put(name, &fields);
 	}
 
-	pub(super) fn reserve_entry_fields(&self, name: &str, fields: &mut FieldAtlas) {
+	pub(super) fn reserve_entry_fields(&mut self, name: &str, fields: &mut FieldAtlas) {
 		let old = self
 			.index_by_name
 			.get(&password_key(name))
@@ -464,16 +483,20 @@ impl<K: KeyStore> Store<K> {
 		if fields.get(ENTRY_ID).is_none() {
 			fields.set(ENTRY_ID, &random::<16>());
 		}
+		if let Some(mut old) = old {
+			self.capture_replaced(&mut old);
+		}
 	}
 
 	pub(super) fn stamp_save(
 		&mut self,
 		previous: Option<[u8; 16]>,
 		now: u64,
-		clearing: bool,
+		action: SaveAction<'_>,
 	) -> Result<Option<[u8; 16]>, FormatError> {
+		let clearing = matches!(action, SaveAction::ClearLog);
 		let Some((record, _)) = self.merge_record else {
-			return if clearing {
+			return if !matches!(action, SaveAction::Ordinary) {
 				Err(FormatError::Damaged)
 			} else {
 				Ok(None)
@@ -483,6 +506,7 @@ impl<K: KeyStore> Store<K> {
 		let mut table = Writers::decode(merge.get(WRITERS).unwrap_or_default())
 			.expect("normalized writer table");
 		let log = read_log(merge.get(CHANGE_LOG).unwrap_or_default());
+		let setting = merge.get(HISTORY_SETTING).and_then(HistorySetting::decode);
 		let changed: Vec<_> = self
 			.known_records()
 			.filter_map(|(_, id)| {
@@ -494,8 +518,13 @@ impl<K: KeyStore> Store<K> {
 		let current = self.change_point();
 		let deleted = self.saved_changes.deletions(&current);
 		let protection = self.saved_changes.protection_actions(&current);
-		if clearing && (!changed.is_empty() || !deleted.is_empty() || !protection.is_empty()) {
-			return Err(FormatError::UnsavedLogChanges);
+		if !changed.is_empty() || !deleted.is_empty() || !protection.is_empty() {
+			match action {
+				SaveAction::Ordinary => {}
+				SaveAction::ClearLog => return Err(FormatError::UnsavedLogChanges),
+				SaveAction::SetHistory(_) => return Err(FormatError::UnsavedHistorySettingChanges),
+				SaveAction::ClearHistory(_) => return Err(FormatError::UnsavedHistoryClearChanges),
+			}
 		}
 		// A clearing save retains coverage of every valid frame it removes,
 		// even if a readable table on disk was missing a row.
@@ -510,6 +539,7 @@ impl<K: KeyStore> Store<K> {
 			.values()
 			.map(|row| row.0)
 			.chain(previous.map(|s| s.clock))
+			.chain(setting.map(|s| s.stamp.clock))
 			.chain(
 				log.iter()
 					.flat_map(|frames| frames.keys().map(|stamp| stamp.clock)),
@@ -558,24 +588,54 @@ impl<K: KeyStore> Store<K> {
 				let action = self.saved_changes.entry_action(entry_id, &mut fields);
 				events.push(Frame::entry(action, stamp, entry_id));
 			}
+			self.append_captures(&mut fields, &table, setting);
 			stamp_entry(&mut fields, stamp, &current);
 			self.entries.set(id, TAG_PASSWORD, &fields.serialize());
 		}
-		let updated_log = if clearing {
-			Some(Frame::new(LOG_CLEARED, next_stamp()?).bytes)
-		} else if let Ok(log) = log {
+		if log.is_ok() {
 			for (id, name) in deleted {
 				events.push(Frame::deleted(next_stamp()?, id, name));
 			}
 			for action in protection {
 				events.push(Frame::new(action, next_stamp()?));
 			}
+		}
+		let mut setting_update = None;
+		match action {
+			SaveAction::SetHistory(state) => {
+				let stamp = next_stamp()?;
+				self.clear_all_history();
+				setting_update = Some(HistorySetting::encode_change(state, stamp));
+				let action = match (setting.map(|old| old.state), state) {
+					(_, HistoryState::Off)
+					| (Some(HistoryState::IncludingWallets), HistoryState::On) => HISTORY_OFF,
+					_ => HISTORY_ON,
+				};
+				events.push(Frame::history_setting(action, stamp, state));
+			}
+			SaveAction::ClearHistory(Some(name)) => {
+				let id = self.clear_one_history(name)?;
+				events.push(Frame::entry(ENTRY_HISTORY_CLEARED, next_stamp()?, id));
+			}
+			SaveAction::ClearHistory(None) => {
+				self.clear_all_history();
+				events.push(Frame::new(HISTORY_CLEARED, next_stamp()?));
+			}
+			SaveAction::Ordinary | SaveAction::ClearLog => {}
+		}
+		let updated_log = if clearing {
+			Some(Frame::new(LOG_CLEARED, next_stamp()?).bytes)
+		} else if let Ok(log) = log {
 			(!events.is_empty() || merge.get(CHANGE_LOG).is_some())
 				.then(|| append_log(log, &events))
 		} else {
 			None
 		};
 		let mut record_changed = false;
+		if let Some(setting) = setting_update {
+			merge.set(HISTORY_SETTING, &setting);
+			record_changed = true;
+		}
 		if let Some(log) = updated_log
 			&& merge.get(CHANGE_LOG) != Some(&log[..])
 		{
@@ -602,19 +662,8 @@ pub(crate) fn fuzz(data: &[u8]) {
 	if let Some(table) = Writers::decode(data) {
 		assert_eq!(&*table.encode(), data);
 	}
-	let _ = history_setting(data);
+	let _ = HistorySetting::decode(data);
 	let _ = visit_events(data, |_, _| ());
-}
-
-fn history_setting(bytes: &[u8]) -> Option<Stamp> {
-	match bytes {
-		[0, stamp @ ..] => Stamp::decode(stamp),
-		[1 | 2, rest @ ..] if rest.len() == 32 => {
-			Stamp::decode(&rest[16..])?;
-			Stamp::decode(&rest[..16])
-		}
-		_ => None,
-	}
 }
 
 fn visit_events<'a>(mut bytes: &'a [u8], mut visit: impl FnMut(Stamp, &'a [u8])) -> Option<()> {
@@ -727,6 +776,7 @@ mod tests {
 			if !name.ends_with(".keptino")
 				|| name == "linux-debug-merge.keptino"
 				|| name == "linux-debug-change-log.keptino"
+				|| name == "linux-debug-history.keptino"
 				|| name.starts_with("linux-release") != release
 			{
 				continue;
@@ -972,7 +1022,9 @@ mod tests {
 			writer: [4; 8],
 		}
 		.writer_file();
-		store.stamp_save(Some(writer), 200, false).unwrap();
+		store
+			.stamp_save(Some(writer), 200, SaveAction::Ordinary)
+			.unwrap();
 		for (i, name) in ["bank", "mail", "wifi"].iter().enumerate() {
 			let entry = store.fields_at(store.index_by_name[&password_key(name)]);
 			let stamp = Stamp::decode(entry.get(STAMP).unwrap()).unwrap();
@@ -1290,7 +1342,7 @@ mod tests {
 		let original = Store::<TestKey>::deserialize(&raw).unwrap();
 		let raw_merge = original.get_password_entry_by_name(NAME).unwrap();
 		let raw_merge = FieldAtlas::deserialize(&raw_merge.serialize()).unwrap();
-		assert!(history_setting(raw_merge.get(34).unwrap()).is_some());
+		assert!(HistorySetting::decode(raw_merge.get(34).unwrap()).is_some());
 		assert!(events(raw_merge.get(35).unwrap()).is_some());
 		let db = open(&file, fixture_key(&SALT));
 		assert_eq!(db.names(), ["bank", "mail", "unstamped", "wifi"]);

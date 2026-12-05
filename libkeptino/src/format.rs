@@ -60,6 +60,10 @@ pub enum FormatError {
 	TooLarge,
 	StampExhausted,
 	UnsavedLogChanges,
+	UnsavedHistorySettingChanges,
+	UnsavedHistoryClearChanges,
+	HistoryEntryMissing,
+	HistoryEntryLaterKind,
 }
 
 impl fmt::Display for FormatError {
@@ -68,6 +72,16 @@ impl fmt::Display for FormatError {
 			Self::StampExhausted => f.write_str("the entry clock has reached its limit."),
 			Self::UnsavedLogChanges => {
 				f.write_str("Save or discard your changes before clearing the change log.")
+			}
+			Self::UnsavedHistorySettingChanges => {
+				f.write_str("Save or discard your changes before changing entry history.")
+			}
+			Self::UnsavedHistoryClearChanges => {
+				f.write_str("Save or discard your changes before clearing entry history.")
+			}
+			Self::HistoryEntryMissing => f.write_str("That entry is no longer available."),
+			Self::HistoryEntryLaterKind => {
+				f.write_str("Update Keptino to clear this entry's history.")
 			}
 			Self::Damaged => f.write_str("the file is damaged beyond repair."),
 			Self::NewerFormat(format) => write!(

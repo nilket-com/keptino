@@ -2,6 +2,7 @@ use std::fmt;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+	Format(libkeptino::format::FormatError),
 	/// The vault file is damaged beyond what erasure coding can repair,
 	/// or is not a Keptino vault.
 	Corrupt(&'static str),
@@ -49,6 +50,7 @@ impl fmt::Display for Error {
 			Error::File(message) => write!(f, "Cannot read local vault: {message}"),
 			Error::Bitcoin(message) => f.write_str(message),
 			Error::Merge(error) => error.fmt(f),
+			Error::Format(error) => error.fmt(f),
 			Error::SecurityKey(failure) => write!(f, "{failure}"),
 			Error::Invalid(what) => write!(f, "Invalid argument: {what}."),
 			Error::Kdf(what) => write!(f, "Key derivation failure: {what}."),
@@ -71,6 +73,10 @@ impl From<libkeptino::format::FormatError> for Error {
 			FormatError::UnsavedLogChanges => {
 				Error::Invalid("Save or discard your changes before clearing the change log.")
 			}
+			FormatError::UnsavedHistorySettingChanges
+			| FormatError::UnsavedHistoryClearChanges
+			| FormatError::HistoryEntryMissing
+			| FormatError::HistoryEntryLaterKind => Error::Format(error),
 			FormatError::TooLarge => Error::Invalid("vault exceeds the size budget"),
 			FormatError::NewerFormat(_) => {
 				Error::Invalid("unsupported vault format; update Keptino")

@@ -72,6 +72,12 @@
 			"db_name": "change-log-fixture",
 			"change_log_actions": [1, 2, 3, 4, 5, 64, 65, 66, 67, 71]
 		},
+		"linux-debug-history.keptino": {
+			"mem_kib": 4096,
+			"db_name": "history-fixture",
+			"history_state": 2,
+			"entries": ["login", "wallet"]
+		},
 		"android-v040-kinds.keptino": {
 			"mem_kib": 4096,
 			"revision": 1,

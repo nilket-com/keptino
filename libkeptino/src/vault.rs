@@ -7,8 +7,8 @@
 
 pub(crate) mod merge_record;
 pub use merge_record::{
-	ChangeEvent, Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot,
-	Sibling, Stamp, merge, merge_across, report_between,
+	ChangeEvent, HistoryItem, HistoryState, Keep, MergeHold, MergeReport, Protection,
+	ProtectionDrops, ProtectionSlot, Sibling, Stamp, merge, merge_across, report_between,
 };
 
 use crate::{
@@ -734,6 +734,7 @@ pub struct Store<K: KeyStore> {
 	merge_record: Option<(u32, String)>,
 	opened_kdf: Option<KdfParams>,
 	saved_changes: merge_record::ChangePoint,
+	pending_history: merge_record::PendingHistory<K>,
 }
 
 /// Display metadata retained by heads that render a list.
@@ -797,6 +798,7 @@ impl<K: KeyStore> Store<K> {
 			merge_record: None,
 			opened_kdf: None,
 			saved_changes: merge_record::ChangePoint::default(),
+			pending_history: BTreeMap::new(),
 		})
 	}
 
@@ -1039,6 +1041,7 @@ impl<K: KeyStore> Store<K> {
 		let Some(id) = self.index_by_name.remove(&password_key(name)) else {
 			return false;
 		};
+		self.drop_history_capture(id);
 		self.entries.remove(id);
 		self.unindex_tags(id);
 		self.kinds.remove(&id);
@@ -1169,6 +1172,7 @@ impl<K: KeyStore> Store<K> {
 		self.list_rows.clear();
 		self.merge_record = None;
 		self.saved_changes = merge_record::ChangePoint::default();
+		self.pending_history.clear();
 		for (mut key, _) in mem::take(&mut self.index_by_name) {
 			key.zeroize();
 		}
@@ -1441,7 +1445,14 @@ impl<K: KeyStore> Database<K> {
 		writer: Option<[u8; 16]>,
 		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
 	) -> Result<Vec<u8>, E> {
-		self.save_with_log(aad_form, default_kdf, writer, false, persist)
+		self.save_action(
+			&mut self.write(),
+			aad_form,
+			default_kdf,
+			writer,
+			merge_record::SaveAction::Ordinary,
+			persist,
+		)
 	}
 
 	/// Saves a clear event in place of the change log. Refuses when this
@@ -1453,19 +1464,28 @@ impl<K: KeyStore> Database<K> {
 		writer: Option<[u8; 16]>,
 		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
 	) -> Result<Vec<u8>, E> {
-		self.save_with_log(aad_form, default_kdf, writer, true, persist)
+		self.save_action(
+			&mut self.write(),
+			aad_form,
+			default_kdf,
+			writer,
+			merge_record::SaveAction::ClearLog,
+			persist,
+		)
 	}
 
-	fn save_with_log<E: From<FormatError>>(
+	fn save_action<E: From<FormatError>>(
 		&self,
+		store: &mut Store<K>,
 		aad_form: bool,
 		default_kdf: KdfParams,
 		writer: Option<[u8; 16]>,
-		clearing: bool,
+		action: merge_record::SaveAction<'_>,
 		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
 	) -> Result<Vec<u8>, E> {
-		let mut store = self.write();
-		Self::check_save_budget(&store)?;
+		if Self::check_save_budget(store).is_err() {
+			store.check_history_free_budget(action)?;
+		}
 		let records = store.entries.entries.clone();
 		let mut names = store.index_by_name.clone();
 		let next_id = store.next_id;
@@ -1476,9 +1496,10 @@ impl<K: KeyStore> Database<K> {
 			let writer = store.stamp_save(
 				writer,
 				u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
-				clearing,
+				action,
 			)?;
-			let (bytes, revision) = self.encode_store(&mut store, aad_form, default_kdf)?;
+			store.apply_history_caps();
+			let (bytes, revision) = self.encode_store(store, aad_form, default_kdf)?;
 			persist(&bytes, writer, revision)?;
 			Ok(bytes)
 		})();
@@ -1488,6 +1509,7 @@ impl<K: KeyStore> Database<K> {
 			store.next_id = next_id;
 		} else {
 			store.saved_changes = store.change_point();
+			store.pending_history.clear();
 		}
 		for (mut name, _) in names {
 			name.zeroize();
@@ -1543,7 +1565,7 @@ impl<K: KeyStore> Database<K> {
 		} else {
 			store.remove_meta_entry("format");
 		}
-		Self::check_save_budget(store)?;
+		store.fit_history_budget()?;
 		let compressed = crypto::compress(&store.serialize());
 		let meta = store.meta_pairs();
 		let aad = if aad_form {

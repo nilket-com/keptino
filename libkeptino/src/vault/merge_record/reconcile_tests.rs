@@ -138,7 +138,7 @@ fn rename_keeps_record_fields_tag_order_and_siblings_until_save() {
 	let mut current = fields("bank", "device", stamp(20, 1));
 	current.set(field::TAGS, b"money");
 	current.set(field::CREATED_TS, b"12");
-	for id in 18..=31 {
+	for id in 19..=31 {
 		current.set(id, &[id]);
 	}
 	let current_digest = digest(&current);
@@ -268,8 +268,8 @@ fn unseen_edit_survives_a_delete_in_both_groupings_with_its_own_fields() {
 	let (x, y) = (stamp(2, 2), stamp(1, 1));
 	let mut high = fields("mail", "A", x);
 	let mut low = fields("mail", "B", y);
-	high.set(18, b"a");
-	low.set(18, b"b");
+	high.set(19, b"a");
+	low.set(19, b"b");
 	install(&a, 1, high, []);
 	install(&b, 1, low, []);
 	observe(&c, [x]);
@@ -279,7 +279,7 @@ fn unseen_edit_survives_a_delete_in_both_groupings_with_its_own_fields() {
 	let left = joined(&ab, &c);
 	same(&left, &joined(&a, &joined(&b, &c)));
 	same(&left, &joined(&left, &a));
-	assert_eq!(entry(&left, "mail").get(18), Some(&b"b"[..]));
+	assert_eq!(entry(&left, "mail").get(19), Some(&b"b"[..]));
 	assert_eq!(entry(&left, "mail").get_str(field::PASSWORD), Some("B"));
 	assert_eq!(left.siblings("mail").unwrap().len(), 1);
 }
@@ -751,7 +751,7 @@ fn keep_one_and_keep_both_choose_from_three_siblings_and_stamp_on_save() {
 		let mut two = fields("two", "2", mid);
 		let mut three = fields("three", "3", low);
 		for (n, fields) in [(b'1', &mut one), (b'2', &mut two), (b'3', &mut three)] {
-			fields.set(18, &[n]);
+			fields.set(19, &[n]);
 		}
 		install(&db, 4, one, [two, three]);
 		let bytes = save(&db, None).0;
@@ -762,7 +762,7 @@ fn keep_one_and_keep_both_choose_from_three_siblings_and_stamp_on_save() {
 		let name = ["one", "two", "three"][picked];
 		assert!(entry(&single, name).get(STAMP).is_none());
 		assert!(entry(&single, name).get(SIBLINGS).is_none());
-		assert_eq!(entry(&single, name).get(18), Some([marker].as_slice()));
+		assert_eq!(entry(&single, name).get(19), Some([marker].as_slice()));
 		save(&single, None);
 		assert_eq!(joined(&single, &db).siblings(name).unwrap().len(), 1);
 
@@ -770,7 +770,7 @@ fn keep_one_and_keep_both_choose_from_three_siblings_and_stamp_on_save() {
 		let remaining = if picked == 0 { "two" } else { "one" };
 		assert_eq!(read_id(&entry(&both, remaining)), Some([4; 16]));
 		assert_ne!(read_id(&entry(&both, "split")), Some([4; 16]));
-		assert_eq!(entry(&both, "split").get(18), Some([marker].as_slice()));
+		assert_eq!(entry(&both, "split").get(19), Some([marker].as_slice()));
 		assert!(entry(&both, remaining).get(STAMP).is_none());
 		assert!(entry(&both, "split").get(STAMP).is_none());
 		save(&both, None);
@@ -973,7 +973,7 @@ fn malformed_sibling_records_and_conflicting_stamps_hold() {
 	);
 	holds(&valid, &other, MergeHold::ConflictingWrite);
 	let mut comparable = fields("mail", "B", secondary);
-	comparable.set(18, b"future value");
+	comparable.set(19, b"future value");
 	install(&other, 1, comparable, []);
 	holds(&valid, &other, MergeHold::LaterKind);
 }
