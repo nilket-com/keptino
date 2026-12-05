@@ -68,6 +68,9 @@ impl From<libkeptino::format::FormatError> for Error {
 		match error {
 			FormatError::Damaged => Error::Corrupt("damaged vault"),
 			FormatError::StampExhausted => Error::Invalid("the entry clock has reached its limit"),
+			FormatError::UnsavedLogChanges => {
+				Error::Invalid("Save or discard your changes before clearing the change log.")
+			}
 			FormatError::TooLarge => Error::Invalid("vault exceeds the size budget"),
 			FormatError::NewerFormat(_) => {
 				Error::Invalid("unsupported vault format; update Keptino")

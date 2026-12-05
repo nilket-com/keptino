@@ -2583,6 +2583,41 @@ mod tests {
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
+	#[test]
+	fn opens_the_change_log_fixture_with_the_linux_key_store() {
+		let file =
+			include_bytes!("../../../android/droid/tests/fixtures/linux-debug-change-log.keptino");
+		let envelope = Envelope::parse(file, KdfParams::DEBUG).unwrap();
+		let mut pepper = [0; PEPPER_SIZE];
+		hex::decode_to_slice(
+			"3cd9546c0999a233094b17ca466b70e94cb3dc10cdf9a718d35ad025c4da2ae1",
+			&mut pepper,
+		)
+		.unwrap();
+		let key = master_key_derivation(
+			"correct horse battery staple",
+			&pepper,
+			&envelope.salt,
+			None,
+			envelope.kdf,
+		)
+		.unwrap();
+		let db = Database::open(&envelope, key)
+			.map_err(|(_, err)| err)
+			.unwrap();
+		assert_eq!(db.names(), ["renamed site"]);
+		let actions: std::collections::BTreeSet<_> = db
+			.change_log()
+			.unwrap()
+			.into_iter()
+			.map(|event| event.action)
+			.collect();
+		assert_eq!(
+			actions,
+			[1, 2, 3, 4, 5, 64, 65, 66, 67, 71].into_iter().collect()
+		);
+	}
+
 	/// The ADR 0011 fixture through the shared unlock with secret memory
 	/// keys: a simulated security key answers for the slots, the roaming
 	/// secret goes into the derivation, and a stranger's key never reaches
@@ -3095,6 +3130,7 @@ mod tests {
 			let fixture = Fixture::new("sides", &["backblaze", "r2"]);
 			let db = vault(1);
 			let base = encode(&db);
+			later(&db);
 			let ours = encode(&db);
 			fixture.verified("backblaze", &base);
 			fixture.verified("r2", &ours);

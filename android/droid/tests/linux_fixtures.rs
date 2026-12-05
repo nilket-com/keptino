@@ -20,6 +20,25 @@ fn pepper() -> [u8; 32] {
 	pepper
 }
 
+#[test]
+fn opens_and_edits_the_change_log_fixture() {
+	let file = include_bytes!("fixtures/linux-debug-change-log.keptino");
+	let name = "change-log-fixture";
+	let mem_kib = KdfParams::DEBUG.m_cost;
+	let mut vault = Vault::open(name, PASSWORD, &pepper(), Some(file), None, mem_kib).unwrap();
+	assert_eq!(vault.names(), ["renamed site"]);
+	assert!(vault.query("renamed site"));
+	vault
+		.set_field(field::PASSWORD, b"edited on Android")
+		.unwrap();
+	assert_eq!(vault.commit(), Commit::Updated);
+	let saved = vault.save().unwrap();
+	let mut reopened = Vault::open(name, PASSWORD, &pepper(), Some(&saved), None, mem_kib).unwrap();
+	assert_eq!(reopened.revision(), vault.revision());
+	assert!(reopened.query("renamed site"));
+	assert_eq!(text(&reopened, field::PASSWORD), "edited on Android");
+}
+
 fn text(vault: &Vault, id: u8) -> String {
 	String::from_utf8(vault.get_field(id).unwrap().to_vec()).unwrap()
 }

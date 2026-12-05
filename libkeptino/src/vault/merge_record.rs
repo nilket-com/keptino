@@ -2,7 +2,11 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod change_log;
 mod reconcile;
+pub use change_log::ChangeEvent;
+pub(super) use change_log::ChangePoint;
+use change_log::{CHANGED, Frame, LOG_CLEARED, append_log, read_log};
 pub use reconcile::{
 	Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot, Sibling, merge,
 	merge_across, report_between,
@@ -333,6 +337,11 @@ impl<K: KeyStore> Store<K> {
 				for &id in self.kinds.keys() {
 					observe_held_stamps(&mut table, &self.fields_at(id));
 				}
+				if let Ok(log) = read_log(fields.get(CHANGE_LOG).unwrap_or_default()) {
+					for stamp in log.into_keys() {
+						table.observe(stamp, 0);
+					}
+				}
 				table
 			});
 		let name = self
@@ -386,6 +395,8 @@ impl<K: KeyStore> Store<K> {
 				.or_insert(i);
 		}
 		let mut used: BTreeSet<_> = winners.keys().copied().collect();
+		let log = read_log(fields.get(CHANGE_LOG).unwrap_or_default());
+		let mut events = Vec::new();
 		for (i, (name, record, original, _)) in entries.into_iter().enumerate() {
 			let mut entry = self.fields_at(record);
 			let kept = winners[&original] == i;
@@ -414,11 +425,24 @@ impl<K: KeyStore> Store<K> {
 				.and_then(Stamp::decode)
 				.filter(|stamp| kept && table.covers(*stamp));
 			if stamp.is_none() || entry.get(DIGEST) != Some(&*current) {
-				let stamp = derived(&entry, id, &current, stamp);
+				let previous = stamp;
+				let stamp = derived(&entry, id, &current, previous);
+				if previous.is_some()
+					&& !table.covers(stamp)
+					&& log.as_ref().is_ok_and(|log| !log.contains_key(&stamp))
+				{
+					events.push(Frame::entry(CHANGED, stamp, id));
+				}
 				table.observe(stamp, 1);
 				stamp_entry(&mut entry, stamp, &current);
 			}
 			self.entries.set(record, TAG_PASSWORD, &entry.serialize());
+		}
+		if !events.is_empty()
+			&& let Ok(log) = log
+		{
+			let encoded = append_log(log, &events);
+			fields.set(CHANGE_LOG, &encoded);
 		}
 		fields.set(field::NAME, name.as_bytes());
 		fields.set(field::KIND, KIND.as_bytes());
@@ -446,28 +470,53 @@ impl<K: KeyStore> Store<K> {
 		&mut self,
 		previous: Option<[u8; 16]>,
 		now: u64,
+		clearing: bool,
 	) -> Result<Option<[u8; 16]>, FormatError> {
 		let Some((record, _)) = self.merge_record else {
-			return Ok(None);
+			return if clearing {
+				Err(FormatError::Damaged)
+			} else {
+				Ok(None)
+			};
 		};
 		let mut merge = self.fields_at(record);
 		let mut table = Writers::decode(merge.get(WRITERS).unwrap_or_default())
 			.expect("normalized writer table");
+		let log = read_log(merge.get(CHANGE_LOG).unwrap_or_default());
+		let changed: Vec<_> = self
+			.known_records()
+			.filter_map(|(_, id)| {
+				let fields = self.fields_at(id);
+				(fields.get(STAMP).is_none() || fields.get(DIGEST) != Some(&*digest(&fields)))
+					.then_some(id)
+			})
+			.collect();
+		let current = self.change_point();
+		let deleted = self.saved_changes.deletions(&current);
+		let protection = self.saved_changes.protection_actions(&current);
+		if clearing && (!changed.is_empty() || !deleted.is_empty() || !protection.is_empty()) {
+			return Err(FormatError::UnsavedLogChanges);
+		}
+		// A clearing save retains coverage of every valid frame it removes,
+		// even if a readable table on disk was missing a row.
+		if clearing && let Ok(log) = &log {
+			for stamp in log.keys() {
+				table.observe(*stamp, 0);
+			}
+		}
 		let previous = previous.as_ref().map(Stamp::from_writer_file);
 		let mut floor = table
 			.0
 			.values()
 			.map(|row| row.0)
 			.chain(previous.map(|s| s.clock))
+			.chain(
+				log.iter()
+					.flat_map(|frames| frames.keys().map(|stamp| stamp.clock)),
+			)
 			.max();
-		let records: Vec<_> = self.known_records().map(|(_, id)| id).collect();
 		let mut last: Option<Stamp> = None;
-		for id in records {
-			let mut fields = self.fields_at(id);
-			let current = digest(&fields);
-			if fields.get(STAMP).is_some() && fields.get(DIGEST) == Some(&*current) {
-				continue;
-			}
+		let mut next_stamp = || {
 			let writer = last.map(|s| s.writer).unwrap_or_else(|| {
 				if let Some(local) = previous
 					&& table
@@ -494,14 +543,51 @@ impl<K: KeyStore> Store<K> {
 				return Err(FormatError::StampExhausted);
 			}
 			let stamp = Stamp { clock, writer };
-			stamp_entry(&mut fields, stamp, &current);
-			self.entries.set(id, TAG_PASSWORD, &fields.serialize());
 			floor = Some(clock);
 			last = Some(stamp);
+			Ok(stamp)
+		};
+		let mut events = Vec::new();
+		for id in changed {
+			let mut fields = self.fields_at(id);
+			let current = digest(&fields);
+			let stamp = next_stamp()?;
+			if log.is_ok()
+				&& let Some(entry_id) = fields.get(ENTRY_ID).and_then(|bytes| bytes.try_into().ok())
+			{
+				let action = self.saved_changes.entry_action(entry_id, &mut fields);
+				events.push(Frame::entry(action, stamp, entry_id));
+			}
+			stamp_entry(&mut fields, stamp, &current);
+			self.entries.set(id, TAG_PASSWORD, &fields.serialize());
+		}
+		let updated_log = if clearing {
+			Some(Frame::new(LOG_CLEARED, next_stamp()?).bytes)
+		} else if let Ok(log) = log {
+			for (id, name) in deleted {
+				events.push(Frame::deleted(next_stamp()?, id, name));
+			}
+			for action in protection {
+				events.push(Frame::new(action, next_stamp()?));
+			}
+			(!events.is_empty() || merge.get(CHANGE_LOG).is_some())
+				.then(|| append_log(log, &events))
+		} else {
+			None
+		};
+		let mut record_changed = false;
+		if let Some(log) = updated_log
+			&& merge.get(CHANGE_LOG) != Some(&log[..])
+		{
+			merge.set(CHANGE_LOG, &log);
+			record_changed = true;
 		}
 		if let Some(stamp) = last {
 			table.observe(stamp, 0);
 			merge.set(WRITERS, &table.encode());
+			record_changed = true;
+		}
+		if record_changed {
 			self.entries.set(record, TAG_PASSWORD, &merge.serialize());
 		}
 		Ok(last.map(Stamp::writer_file))
@@ -564,7 +650,7 @@ mod tests {
 	use super::*;
 	use std::io::Write;
 
-	struct TestKey([u8; 32]);
+	pub(super) struct TestKey(pub(super) [u8; 32]);
 	impl KeyStore for TestKey {
 		type Error = std::convert::Infallible;
 		const INDEX_LIST_ROWS: bool = true;
@@ -586,7 +672,7 @@ mod tests {
 		std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
 	}
 
-	fn fixture_key(salt: &[u8; 32]) -> TestKey {
+	pub(super) fn fixture_key(salt: &[u8; 32]) -> TestKey {
 		let mut key = [0; 32];
 		crypto::derive_master_key(
 			PASSWORD,
@@ -600,24 +686,24 @@ mod tests {
 		TestKey(key)
 	}
 
-	fn put(db: &Database<TestKey>, name: &str, password: &str) {
+	pub(super) fn put(db: &Database<TestKey>, name: &str, password: &str) {
 		let mut entry = db.get_password_entry_by_name(name).unwrap_or_default();
 		entry.set_name(name);
 		entry.set_password(password);
 		assert!(db.set_password_entry(entry));
 	}
 
-	fn fields<K: KeyStore>(db: &Database<K>, name: &str) -> FieldAtlas {
+	pub(super) fn fields<K: KeyStore>(db: &Database<K>, name: &str) -> FieldAtlas {
 		let store = db.read();
 		store.fields_at(store.index_by_name[&password_key(name)])
 	}
 
-	fn merge<K: KeyStore>(db: &Database<K>) -> FieldAtlas {
+	pub(super) fn merge<K: KeyStore>(db: &Database<K>) -> FieldAtlas {
 		let store = db.read();
 		store.fields_at(store.merge_record.as_ref().unwrap().0)
 	}
 
-	fn save(db: &Database<TestKey>, last: &mut Option<[u8; 16]>) -> Vec<u8> {
+	pub(super) fn save(db: &Database<TestKey>, last: &mut Option<[u8; 16]>) -> Vec<u8> {
 		db.save_with(false, KdfParams::DEBUG, *last, |_, writer, _| {
 			if let Some(writer) = writer {
 				*last = Some(writer);
@@ -627,7 +713,7 @@ mod tests {
 		.unwrap()
 	}
 
-	fn open(bytes: &[u8], key: TestKey) -> Database<TestKey> {
+	pub(super) fn open(bytes: &[u8], key: TestKey) -> Database<TestKey> {
 		let e = Envelope::parse(bytes, KdfParams::DEBUG).unwrap();
 		Database::open(&e, key).map_err(|(_, err)| err).unwrap()
 	}
@@ -640,6 +726,7 @@ mod tests {
 			let name = name.to_str().unwrap();
 			if !name.ends_with(".keptino")
 				|| name == "linux-debug-merge.keptino"
+				|| name == "linux-debug-change-log.keptino"
 				|| name.starts_with("linux-release") != release
 			{
 				continue;
@@ -885,7 +972,7 @@ mod tests {
 			writer: [4; 8],
 		}
 		.writer_file();
-		store.stamp_save(Some(writer), 200).unwrap();
+		store.stamp_save(Some(writer), 200, false).unwrap();
 		for (i, name) in ["bank", "mail", "wifi"].iter().enumerate() {
 			let entry = store.fields_at(store.index_by_name[&password_key(name)]);
 			let stamp = Stamp::decode(entry.get(STAMP).unwrap()).unwrap();

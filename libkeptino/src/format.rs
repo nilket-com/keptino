@@ -59,12 +59,16 @@ pub enum FormatError {
 	/// Over a budget of ADR 0006: the file, the database or a record.
 	TooLarge,
 	StampExhausted,
+	UnsavedLogChanges,
 }
 
 impl fmt::Display for FormatError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::StampExhausted => f.write_str("the entry clock has reached its limit."),
+			Self::UnsavedLogChanges => {
+				f.write_str("Save or discard your changes before clearing the change log.")
+			}
 			Self::Damaged => f.write_str("the file is damaged beyond repair."),
 			Self::NewerFormat(format) => write!(
 				f,

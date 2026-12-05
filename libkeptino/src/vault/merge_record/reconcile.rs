@@ -3,9 +3,6 @@ use super::*;
 use crate::roaming::{SLOT_PREFIX, UvMode, slots_from_meta};
 use std::{cmp::Ordering, collections::HashMap};
 
-const LOG_MAX_EVENTS: usize = 256;
-const LOG_MAX_BYTES: usize = 8 * 1024;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeHold {
 	Protection,
@@ -90,7 +87,7 @@ impl Protection {
 		Self::read(&database.read())
 	}
 
-	fn read<K: KeyStore>(store: &Store<K>) -> Result<Self, MergeHold> {
+	pub(super) fn read<K: KeyStore>(store: &Store<K>) -> Result<Self, MergeHold> {
 		store.salt().ok_or(MergeHold::Protection)?;
 		let meta = store.meta_pairs();
 		let slots = slots_from_meta(
@@ -799,19 +796,6 @@ fn merge_history<'a>(
 	Ok(a.max(b).map(|(_, bytes)| bytes))
 }
 
-fn read_log(bytes: &[u8]) -> Result<BTreeMap<Stamp, &[u8]>, MergeHold> {
-	let mut frames = BTreeMap::new();
-	let mut repeated = false;
-	visit_events(bytes, |stamp, frame| {
-		repeated |= frames.insert(stamp, frame).is_some_and(|old| old != frame);
-	})
-	.ok_or(MergeHold::DamagedChangeLog)?;
-	if repeated {
-		return Err(MergeHold::DamagedChangeLog);
-	}
-	Ok(frames)
-}
-
 fn merge_log<K: KeyStore>(
 	a: &Copy<'_, K>,
 	b: &Copy<'_, K>,
@@ -838,14 +822,7 @@ fn merge_log<K: KeyStore>(
 			.into_iter()
 			.filter(|(stamp, _)| !a.table.covers(*stamp)),
 	);
-	let mut log = Zeroizing::new(Vec::with_capacity(LOG_MAX_BYTES));
-	for frame in kept.into_values().rev().take(LOG_MAX_EVENTS) {
-		if log.len() + frame.len() > LOG_MAX_BYTES {
-			break;
-		}
-		log.extend_from_slice(frame);
-	}
-	Ok(Some(log))
+	Ok(Some(change_log::bounded_log(kept.into_values().rev())))
 }
 
 impl<K: KeyStore> Database<K> {
@@ -957,6 +934,7 @@ impl<K: KeyStore> Database<K> {
 		if let Some((fields, bytes)) = new {
 			store.store_parsed_password(&fields, &bytes);
 		}
+		store.saved_changes.resolved.insert(id);
 		Ok(final_name)
 	}
 }

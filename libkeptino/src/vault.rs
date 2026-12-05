@@ -7,8 +7,8 @@
 
 pub(crate) mod merge_record;
 pub use merge_record::{
-	Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot, Sibling, Stamp,
-	merge, merge_across, report_between,
+	ChangeEvent, Keep, MergeHold, MergeReport, Protection, ProtectionDrops, ProtectionSlot,
+	Sibling, Stamp, merge, merge_across, report_between,
 };
 
 use crate::{
@@ -733,6 +733,7 @@ pub struct Store<K: KeyStore> {
 	list_rows: BTreeMap<u32, ListRow>,
 	merge_record: Option<(u32, String)>,
 	opened_kdf: Option<KdfParams>,
+	saved_changes: merge_record::ChangePoint,
 }
 
 /// Display metadata retained by heads that render a list.
@@ -795,6 +796,7 @@ impl<K: KeyStore> Store<K> {
 			list_rows: BTreeMap::new(),
 			merge_record: None,
 			opened_kdf: None,
+			saved_changes: merge_record::ChangePoint::default(),
 		})
 	}
 
@@ -1166,6 +1168,7 @@ impl<K: KeyStore> Store<K> {
 		self.kinds.clear();
 		self.list_rows.clear();
 		self.merge_record = None;
+		self.saved_changes = merge_record::ChangePoint::default();
 		for (mut key, _) in mem::take(&mut self.index_by_name) {
 			key.zeroize();
 		}
@@ -1224,7 +1227,8 @@ impl<K: KeyStore> Database<K> {
 		Ok(db)
 	}
 
-	pub fn with_store(master_key: K, store: Store<K>) -> Self {
+	pub fn with_store(master_key: K, mut store: Store<K>) -> Self {
+		store.saved_changes = store.change_point();
 		Self {
 			store: Arc::new(RwLock::new(store)),
 			master_key: Arc::new(RwLock::new(master_key)),
@@ -1437,6 +1441,29 @@ impl<K: KeyStore> Database<K> {
 		writer: Option<[u8; 16]>,
 		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
 	) -> Result<Vec<u8>, E> {
+		self.save_with_log(aad_form, default_kdf, writer, false, persist)
+	}
+
+	/// Saves a clear event in place of the change log. Refuses when this
+	/// save would also commit other changes to the log.
+	pub fn save_clearing_log_with<E: From<FormatError>>(
+		&self,
+		aad_form: bool,
+		default_kdf: KdfParams,
+		writer: Option<[u8; 16]>,
+		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
+	) -> Result<Vec<u8>, E> {
+		self.save_with_log(aad_form, default_kdf, writer, true, persist)
+	}
+
+	fn save_with_log<E: From<FormatError>>(
+		&self,
+		aad_form: bool,
+		default_kdf: KdfParams,
+		writer: Option<[u8; 16]>,
+		clearing: bool,
+		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<(), E>,
+	) -> Result<Vec<u8>, E> {
 		let mut store = self.write();
 		Self::check_save_budget(&store)?;
 		let records = store.entries.entries.clone();
@@ -1446,8 +1473,11 @@ impl<K: KeyStore> Database<K> {
 			let now = SystemTime::now()
 				.duration_since(SystemTime::UNIX_EPOCH)
 				.unwrap_or_default();
-			let writer =
-				store.stamp_save(writer, u64::try_from(now.as_millis()).unwrap_or(u64::MAX))?;
+			let writer = store.stamp_save(
+				writer,
+				u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
+				clearing,
+			)?;
 			let (bytes, revision) = self.encode_store(&mut store, aad_form, default_kdf)?;
 			persist(&bytes, writer, revision)?;
 			Ok(bytes)
@@ -1456,6 +1486,8 @@ impl<K: KeyStore> Database<K> {
 			store.entries.entries = records;
 			mem::swap(&mut store.index_by_name, &mut names);
 			store.next_id = next_id;
+		} else {
+			store.saved_changes = store.change_point();
 		}
 		for (mut name, _) in names {
 			name.zeroize();

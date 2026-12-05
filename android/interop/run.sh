@@ -259,6 +259,10 @@ case "${1:-debug}" in
 		s3_upload kinds "$work/kinds.keptino"
 		same 'both heads read the v0.4.0 mixed-kind fixture' \
 		    "$(linux read kinds "$PASSWORD")" "$(android read "$work/kinds.keptino" "$PASSWORD" "$pepper" 4096)"
+		cp ../droid/tests/fixtures/linux-debug-change-log.keptino "$work/change-log-fixture.keptino"
+		s3_upload change-log-fixture "$work/change-log-fixture.keptino"
+		same 'both heads read the change log fixture' \
+		    "$(linux read change-log-fixture "$PASSWORD")" "$(android read "$work/change-log-fixture.keptino" "$PASSWORD" "$pepper" 4096)"
 		;;
 	release) for form in 1 2 unmarked; do roundtrip release 4194304 "$form"; done ;;
 	fixtures)
@@ -267,7 +271,7 @@ case "${1:-debug}" in
 		# Keep the historical writes and the enrolled two-slot fixture byte for byte.
 		if [[ ! "$fixtures" -ef ../droid/tests/fixtures ]]; then
 			cp ../droid/tests/fixtures/linux-{debug,release}{,-v2}.keptino "$fixtures/"
-			cp ../droid/tests/fixtures/{linux-debug-fido,linux-debug-merge,android-v040-kinds}.keptino "$fixtures/"
+			cp ../droid/tests/fixtures/{linux-debug-fido,linux-debug-merge,linux-debug-change-log,android-v040-kinds}.keptino "$fixtures/"
 		fi
 		roundtrip debug 4096 unmarked "$fixtures"
 		roundtrip release 4194304 unmarked "$fixtures"
@@ -286,6 +290,7 @@ manifest = {
 		"linux-debug-unmarked.keptino": {"mem_kib": 4096, "revision": 2},
 		"linux-release-unmarked.keptino": {"mem_kib": 4194304, "revision": 2},
 		"linux-debug-merge.keptino": json.load(open("../droid/tests/fixtures/manifest.json"))["vaults"]["linux-debug-merge.keptino"],
+		"linux-debug-change-log.keptino": json.load(open("../droid/tests/fixtures/manifest.json"))["vaults"]["linux-debug-change-log.keptino"],
 		"android-v040-kinds.keptino": json.load(open("../droid/tests/fixtures/manifest.json"))["vaults"]["android-v040-kinds.keptino"],
 		"linux-debug-fido.keptino": {
 			"mem_kib": 4096, "revision": 1, "db_name": "vaultfido",
