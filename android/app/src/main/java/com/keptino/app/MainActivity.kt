@@ -358,6 +358,14 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
             InspectBackup(view, vm.fields[0], vm.status, vm::closeInspect, vm::fillFromInspection, copyAddress)
             return@Surface
         }
+        if (vm.historyPanel) {
+            HistoryScreen(vm)
+            return@Surface
+        }
+        vm.entryHistoryName?.let { name ->
+            EntryHistoryScreen(vm, name)
+            return@Surface
+        }
         val rows = vm.healthRows
         if (vm.unlocked && rows != null) {
             BackHandler(enabled = !confirmLock, onBack = vm::closeHealth)
@@ -496,8 +504,11 @@ private fun VaultScreen(vm: VaultViewModel, copy: (Int) -> Unit, copyText: (Stri
     }
     if (deletableName != null && confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false },
         title = { Text("Delete '$deletableName'?") },
-        text = { Text(if (vm.siblings.isNotEmpty() || vm.siblingProblem != null) "This deletes its other versions too. Save the vault to make this deletion permanent."
-            else "Save the vault to make this deletion permanent.") },
+        text = { Text(buildString {
+            if (vm.entryHasHistory) append("This deletes its history too. ")
+            if (vm.siblings.isNotEmpty() || vm.siblingProblem != null) append("This deletes its other versions too. ")
+            append("Save the vault to make this deletion permanent.")
+        }) },
         confirmButton = { TextButton(onClick = { confirmDelete = false; vm.deleteEntry(deletableName) }) { Text("Delete") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } })
     if (vm.unlocked && confirmLock) AlertDialog(onDismissRequest = { confirmLock = false }, title = { Text("Discard unsaved changes?") },

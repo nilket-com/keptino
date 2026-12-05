@@ -376,6 +376,102 @@ class MergeTransactionTest {
         }
     }
 
+    @Test fun pendingHistoryDialogClosesWhenSaveMergesDifferentSetting() {
+        val base = edit(null, "base")
+        install(base, base)
+        val peer = Core.open(name, password, pepper, base, null, 4096)
+        try {
+            val wallets = Core.saveHistorySetting(peer, 0, 2, Core.revision(peer), null) { _, _, _ -> }
+            withModel { vm ->
+                assertTrue(vm.unlocked)
+                remote.bytes = checkNotNull(wallets)
+                lateinit var stale: HistoryAction
+                val probed = AtomicInteger()
+                remote.beforeFetch = {
+                    if (probed.getAndIncrement() == 0) instrumentation.runOnMainSync {
+                        vm.openHistory()
+                        assertEquals(HistorySetting.Off, vm.historySetting)
+                        vm.requestHistorySetting(HistorySetting.On)
+                        vm.confirmHistory(checkNotNull(vm.historyConfirmation))
+                        assertEquals("Save or discard your changes before changing entry history.", vm.status)
+                        vm.requestHistorySetting(HistorySetting.On)
+                        stale = checkNotNull(vm.historyConfirmation)
+                    }
+                }
+                instrumentation.runOnMainSync { vm.save() }
+                finished(vm)
+                val after = primary.readBytes()
+                assertEquals(HistorySetting.Wallets, vm.historySetting)
+                assertNull(vm.historyConfirmation)
+                val puts = remote.puts.get()
+                instrumentation.runOnMainSync { vm.confirmHistory(stale) }
+                assertEquals(HISTORY_CHANGED, vm.status)
+                assertEquals(puts, remote.puts.get())
+                assertArrayEquals(after, primary.readBytes())
+            }
+        } finally { Core.close(peer) }
+    }
+
+    @Test fun historyConfirmationReportsAnActivePasswordChange() {
+        val base = edit(null, "base")
+        install(base, base)
+        withModel { vm ->
+            instrumentation.runOnMainSync {
+                vm.openHistory()
+                vm.requestHistorySetting(HistorySetting.On)
+                vm.showPasswordChange()
+                vm.confirmHistory(checkNotNull(vm.historyConfirmation))
+                assertEquals("Save or discard your changes before changing entry history.", vm.status)
+                vm.closePasswordChange()
+            }
+            assertArrayEquals(base, primary.readBytes())
+            assertEquals(0, remote.puts.get())
+        }
+    }
+
+    @Test fun unchangedHistorySettingSkipsTheInstallAndRevisionFloor() {
+        val base = edit(null, "base")
+        install(base, base)
+        val revision = BucketStamp.of(base).revision
+        val handle = Core.open(name, password, pepper, base, null, 4096)
+        val reached = AtomicInteger()
+        checkpoint = { reached.incrementAndGet() }
+        try {
+            assertNull(storage.saveHistory(name, handle, revision, base,
+                HistoryAction.Setting(HistorySetting.Off, HistorySetting.Off, revision)))
+            assertEquals(0, reached.get())
+            assertEquals(revision, storage.revisionFloor(name))
+            assertArrayEquals(base, primary.readBytes())
+            assertEquals(0, remote.puts.get())
+        } finally { Core.close(handle) }
+    }
+
+    @Test fun historySaveWithAFailedRevisionFloorLocksAndDoesNotUpload() {
+        val base = edit(null, "base")
+        install(base, base)
+        withModel { vm ->
+            checkpoint = {
+                if (it == MergeCheckpoint.BeforeInstall) {
+                    File(primary.parentFile, "$name.revision").writeBytes(byteArrayOf(1))
+                }
+            }
+            instrumentation.runOnMainSync {
+                vm.openHistory()
+                vm.requestHistorySetting(HistorySetting.On)
+                vm.confirmHistory(checkNotNull(vm.historyConfirmation))
+            }
+            finished(vm)
+            assertFalse(vm.unlocked)
+            assertFalse(vm.historyPanel)
+            assertEquals("The saved vault could not be verified. Unlock again.", vm.status)
+            assertEquals(0, remote.puts.get())
+            assertArrayEquals(base, remote.bytes)
+            val handle = Core.open(name, password, pepper, primary.readBytes(), null, 4096)
+            try { assertEquals(HistorySetting.On.code, Core.historySetting(handle)) }
+            finally { Core.close(handle) }
+        }
+    }
+
     @Test fun readbackMismatchLocksWithoutUploading() =
         checkUnverified(MergeCheckpoint.BeforeReadback) {
             val bytes = primary.readBytes()

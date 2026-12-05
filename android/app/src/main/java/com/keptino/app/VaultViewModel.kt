@@ -19,6 +19,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.util.Locale
 import javax.crypto.Cipher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -479,6 +480,15 @@ class VaultViewModel internal constructor(
     internal var siblingProblem by mutableStateOf<String?>(null); private set
     internal var shownSibling by mutableStateOf<Long?>(null); private set
     internal var revealedSibling by mutableStateOf<Pair<Int, ByteArray>?>(null); private set
+    internal var historyPanel by mutableStateOf(false); private set
+    internal var historySetting by mutableStateOf<HistorySetting?>(null); private set
+    internal var changeLog by mutableStateOf<List<HistoryLine>?>(null); private set
+    internal var historyConfirmation by mutableStateOf<HistoryAction?>(null); private set
+    internal var entryHasHistory by mutableStateOf(false); private set
+    internal var entryHistoryName by mutableStateOf<String?>(null); private set
+    internal var entryHistory by mutableStateOf<EntryHistory?>(null); private set
+    internal var shownHistory by mutableStateOf<Long?>(null); private set
+    internal var revealedHistory by mutableStateOf<Pair<Int, ByteArray>?>(null); private set
 
     internal suspend fun rows(): List<EntryRow> {
         val opened = handle
@@ -934,6 +944,7 @@ class VaultViewModel internal constructor(
         olderSecretFields = if (kind == EntryKind.Note || kind == EntryKind.Checklist)
             listOf(3, 4).filter { Core.hasField(handle, it) } else emptyList()
         refreshSiblings()
+        refreshHistory()
     }
     private fun refreshSiblings() {
         maskSibling()
@@ -948,6 +959,130 @@ class VaultViewModel internal constructor(
                 emptyList()
             }
         } else emptyList()
+    }
+
+    internal fun openHistory() {
+        if (!unlocked || inEntry || historyPanel) return
+        historyPanel = true
+        refreshHistory()
+    }
+
+    internal fun closeHistory() {
+        dismissHistoryConfirmation()
+        historyPanel = false
+        historySetting = null
+        changeLog = null
+    }
+
+    internal fun openEntryHistory() = action {
+        if (!entryHasHistory || !inEntry) return@action
+        maskRevealedFields()
+        shownSibling = null
+        entryHistoryName = currentEntryName
+        refreshHistory()
+    }
+
+    internal fun closeEntryHistory() {
+        dismissHistoryConfirmation()
+        maskHistory()
+        entryHistoryName = null
+        entryHistory = null
+        shownHistory = null
+    }
+
+    private fun maskHistory() {
+        revealedHistory?.second?.fill(0)
+        revealedHistory = null
+    }
+
+    private fun refreshHistory() {
+        dismissHistoryConfirmation()
+        maskHistory()
+        entryHasHistory = currentEntryName.isNotEmpty() && Core.hasHistory(handle, currentEntryName)
+        if (historyPanel) {
+            val writer = storage.writerStamp(dbName)
+            historySetting = HistorySetting.read(Core.historySetting(handle))
+            changeLog = HistoryLine.read(Core.historyLog(handle, writer))
+        }
+        val name = entryHistoryName ?: return
+        if (name != currentEntryName || !entryHasHistory) {
+            closeEntryHistory()
+            return
+        }
+        val listing = EntryHistory.read(Core.entryHistory(handle, name, storage.writerStamp(dbName)))
+        entryHistory = listing
+        shownHistory = shownHistory?.takeIf { selected -> listing.cards.any { it.selector == selected } }
+    }
+
+    internal fun selectHistory(selector: Long) = action {
+        maskHistory()
+        shownHistory = selector.takeUnless { it == shownHistory }
+    }
+
+    private fun historyCardAction(selector: Long, block: (String) -> Unit) = action {
+        val name = entryHistoryName ?: return@action
+        if (shownHistory != selector) return@action
+        try {
+            block(name)
+        } catch (e: Exception) {
+            if (e.message == "That entry history is no longer available.") refreshHistory()
+            throw e
+        }
+    }
+
+    internal fun revealHistory(selector: Long, field: Int) = historyCardAction(selector) { name ->
+        val wasRevealed = revealedHistory?.first == field
+        maskHistory()
+        if (!wasRevealed) revealedHistory = field to Core.historyField(handle, name, selector, field)
+    }
+
+    internal fun restoreHistory(selector: Long) = historyCardAction(selector) { name ->
+        check(!editing) { "Set or revert your changes before restoring." }
+        val time = Core.restoreHistory(handle, name, selector)
+        closeEntryHistory()
+        pendingNames = pendingNames + name
+        dirty = true
+        entryRowsVersion++
+        refresh()
+        status = "Restored the content of ${versionDate(time)} to '$name'. Save to keep it."
+    }
+
+    internal fun requestHistorySetting(choice: HistorySetting) {
+        val shown = historySetting
+        if (historyPanel && choice != shown) historyConfirmation = HistoryAction.Setting(shown, choice, heldRevision)
+    }
+
+    internal fun requestClearAllHistory() {
+        if (historyPanel && historySetting != HistorySetting.Off) historyConfirmation = HistoryAction.ClearAll(heldRevision)
+    }
+
+    internal fun requestClearChangeLog() {
+        if (historyPanel) historyConfirmation = HistoryAction.ClearLog(heldRevision)
+    }
+
+    internal fun requestClearEntryHistory() {
+        val name = entryHistoryName ?: return
+        val token = entryHistory?.token ?: return
+        historyConfirmation = HistoryAction.ClearEntry(name, token)
+    }
+
+    internal fun dismissHistoryConfirmation() { historyConfirmation = null }
+
+    internal fun confirmHistory(confirmed: HistoryAction) {
+        if (historyConfirmation !== confirmed || !unlocked) {
+            status = HISTORY_CHANGED
+            return
+        }
+        dismissHistoryConfirmation()
+        if (confirmed is HistoryAction.ClearEntry && editing) {
+            status = "Set or revert your changes before clearing entry history."
+            return
+        }
+        if (dirty || busy || changingPassword || recordedStrength != null || activeKey != null || slots != null) {
+            status = confirmed.blocked
+            return
+        }
+        task { started -> saveCurrent(started, confirmed) }
     }
 
     private fun maskSibling() {
@@ -1157,6 +1292,8 @@ class VaultViewModel internal constructor(
 
     internal fun maskRevealedFields() {
         maskSibling()
+        maskHistory()
+        dismissHistoryConfirmation()
         if (revealed.isEmpty()) return
         fields = fields.toMutableList().also { display -> revealed.forEach { display[it - 1] = "" } }
         revealed = emptySet()
@@ -1301,6 +1438,7 @@ class VaultViewModel internal constructor(
             uploadSaved(name, encoded, started)
         } finally {
             if (prepared != 0L) Core.close(prepared)
+            if (started == generation) dismissHistoryConfirmation()
             settings?.pepper?.fill(0)
             activeKey = null
             withContext(Dispatchers.IO + NonCancellable) { key.close() }
@@ -1314,22 +1452,43 @@ class VaultViewModel internal constructor(
         uploadSaved(dbName, checkNotNull(heldFile), started)
     }
 
-    fun save() = task { started ->
-        check(unlocked) { "Unlock first" }
+    fun save() = task { started -> saveCurrent(started) }
 
+    private suspend fun saveCurrent(started: Long, history: HistoryAction? = null) {
+        check(unlocked) { "Unlock first" }
         val name = dbName
         val previous = heldRevision
         val saving = handle
         val base = heldFile
-        val encoded = pinnedSave(saving) { storage.save(name, saving, previous, expected = base) }
-        if (started != generation) return@task
-        heldRevision = Core.revision(handle).toULong()
-        heldFile = encoded
-        dirty = editing; pendingNames = emptySet()
-        val group = buckets
-        if (mergeProfiles && group != null && withContext(Dispatchers.IO) { storage.markers(name).isEmpty() }) {
-            if (started == generation) publishSave(group, MergeBase.Save(encoded, heldRevision), saving, started)
-        } else if (started == generation) uploadSaved(name, encoded, started)
+        try {
+            val encoded = pinnedSave(saving) {
+                if (history == null) storage.save(name, saving, previous, expected = base)
+                else storage.saveHistory(name, saving, previous, base, history)
+            }
+            if (started != generation) return
+            if (encoded == null) {
+                val choice = (history as HistoryAction.Setting).choice
+                status = "Entry history is already ${choice.description}."
+                return
+            }
+            heldRevision = Core.revision(handle).toULong()
+            heldFile = encoded
+            dirty = editing; pendingNames = emptySet()
+            refreshHistory()
+            if (history != null) status = history.saved
+            val group = buckets
+            try {
+                if (mergeProfiles && group != null && withContext(Dispatchers.IO) { storage.markers(name).isEmpty() }) {
+                    if (started == generation) publishSave(group, MergeBase.Save(encoded, heldRevision), saving, started)
+                } else if (started == generation) uploadSaved(name, encoded, started)
+            } catch (e: Exception) {
+                if (history == null || e is UnverifiedVaultSave || e is CancellationException) throw e
+                if (started == generation) status = "Saved locally. ${e.message ?: "Could not sync the vault."}"
+            }
+            if (history != null && started == generation) status = "${history.saved} $status"
+        } finally {
+            if (started == generation) refreshHistory()
+        }
     }
 
     private suspend fun <T> pinnedSave(saving: Long, apply: () -> T): T {
@@ -1473,6 +1632,9 @@ class VaultViewModel internal constructor(
         }
         crossMerge = null
         inEntry = false
+        closeHistory()
+        closeEntryHistory()
+        entryHasHistory = false
         selectedTag = null
         weakOnly = false
         generation++

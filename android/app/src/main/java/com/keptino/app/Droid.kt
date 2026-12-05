@@ -96,6 +96,17 @@ object Core {
     @JvmStatic external fun replaceEntry(h: Long, confirmedName: String): Int
     @JvmStatic external fun save(h: Long): ByteArray
     @JvmStatic external fun saveWithWriter(h: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
+    @JvmStatic external fun historySetting(h: Long): Int
+    @JvmStatic external fun historyLog(h: Long, writer: ByteArray?): Array<String>?
+    @JvmStatic external fun hasHistory(h: Long, name: String): Boolean
+    @JvmStatic external fun entryHistory(h: Long, name: String, writer: ByteArray?): Array<String>
+    @JvmStatic external fun historyField(h: Long, name: String, selector: Long, field: Int): ByteArray
+    @JvmStatic external fun restoreHistory(h: Long, name: String, selector: Long): Long
+    @JvmStatic external fun saveHistorySetting(h: Long, shown: Int, value: Int, revision: Long,
+                                               previous: ByteArray?, commit: VaultCommit): ByteArray?
+    @JvmStatic external fun clearAllHistory(h: Long, revision: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
+    @JvmStatic external fun clearChangeLog(h: Long, revision: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
+    @JvmStatic external fun clearEntryHistory(h: Long, name: String, token: Long, previous: ByteArray?, commit: VaultCommit): ByteArray
     @JvmStatic external fun protection(file: ByteArray): String
     @JvmStatic external fun openCopy(file: ByteArray, password: ByteArray, pepper: ByteArray, io: SecurityKeyIo?): Long
     @JvmStatic external fun hasVaultId(h: Long): Boolean

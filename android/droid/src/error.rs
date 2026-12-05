@@ -17,6 +17,7 @@ pub enum Error {
 		added: usize,
 	},
 	Bitcoin(String),
+	History(String),
 	Merge(libkeptino::vault::MergeHold),
 	File(String),
 	SecurityKey(libkeptino::fido::ceremony::Failure),
@@ -48,7 +49,7 @@ impl fmt::Display for Error {
 				libkeptino::checklist::MAX_ITEMS
 			),
 			Error::File(message) => write!(f, "Cannot read local vault: {message}"),
-			Error::Bitcoin(message) => f.write_str(message),
+			Error::Bitcoin(message) | Error::History(message) => f.write_str(message),
 			Error::Merge(error) => error.fmt(f),
 			Error::Format(error) => error.fmt(f),
 			Error::SecurityKey(failure) => write!(f, "{failure}"),
@@ -70,10 +71,8 @@ impl From<libkeptino::format::FormatError> for Error {
 		match error {
 			FormatError::Damaged => Error::Corrupt("damaged vault"),
 			FormatError::StampExhausted => Error::Invalid("the entry clock has reached its limit"),
-			FormatError::UnsavedLogChanges => {
-				Error::Invalid("Save or discard your changes before clearing the change log.")
-			}
-			FormatError::UnsavedHistorySettingChanges
+			FormatError::UnsavedLogChanges
+			| FormatError::UnsavedHistorySettingChanges
 			| FormatError::UnsavedHistoryClearChanges
 			| FormatError::HistoryEntryMissing
 			| FormatError::HistoryEntryLaterKind => Error::Format(error),

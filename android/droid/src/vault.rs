@@ -20,7 +20,10 @@ use libkeptino::{
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+mod history;
 mod merging;
+pub use history::{HistoryCard, HistoryLine, HistoryListing, HistoryProblem, HistorySave};
+pub use libkeptino::vault::HistoryState;
 pub use libkeptino::vault::{Derived, Keep};
 pub use merging::{MergeCopy, MergeInput, MergeOutcome, MergeResult, protection};
 /// Where an opened database came from.
@@ -78,6 +81,7 @@ pub struct Vault {
 	base_digest: Option<libkeptino::sync::Digest>,
 	sibling_selection: Option<merging::SiblingSelection>,
 	next_sibling_selector: u64,
+	history_selection: Option<history::HistorySelection>,
 }
 
 fn unlock_error(err: UnlockError<Error>) -> Error {
@@ -281,6 +285,7 @@ impl Vault {
 			base_digest: None,
 			sibling_selection: None,
 			next_sibling_selector: 0,
+			history_selection: None,
 		})
 	}
 
@@ -384,9 +389,13 @@ impl Vault {
 
 	fn show(&mut self, found: Option<PasswordEntry<LockedKey>>) -> bool {
 		let is_found = found.is_some();
-		self.opened_name = found
+		let opened = found
 			.as_ref()
 			.map(|entry| Zeroizing::new(entry.get_name().to_owned()));
+		if self.opened_name != opened {
+			self.history_selection = None;
+		}
+		self.opened_name = opened;
 		self.sibling_selection = None;
 		self.working = found.unwrap_or_default();
 		is_found
@@ -412,6 +421,7 @@ impl Vault {
 
 	pub fn clear(&mut self) {
 		self.opened_name = None;
+		self.history_selection = None;
 		self.sibling_selection = None;
 		self.working = PasswordEntry::new();
 	}
@@ -752,7 +762,7 @@ impl Vault {
 		self.set_base_digest(libkeptino::sync::digest(&bytes));
 		Ok(bytes)
 	}
-	pub(crate) fn save_with_writer(
+	pub fn save_with_writer(
 		&mut self,
 		writer: Option<[u8; 16]>,
 		persist: impl FnOnce(&[u8], Option<[u8; 16]>, u64) -> Result<()>,

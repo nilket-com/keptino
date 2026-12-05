@@ -443,13 +443,31 @@ class VaultStorage internal constructor(
 
     internal fun save(name: String, handle: Long, previous: ULong, create: Boolean = false,
                       rekey: Boolean = false, expected: ByteArray? = null,
-                      beforeCommit: (ByteArray) -> Unit = {}): ByteArray = synchronized(revisionLock) {
+                      beforeCommit: (ByteArray) -> Unit = {}): ByteArray =
+        checkNotNull(saveUsing(name, previous, create, rekey, expected, beforeCommit) { writer, commit ->
+            Core.saveWithWriter(handle, writer, commit)
+        })
+
+    internal fun saveHistory(name: String, handle: Long, previous: ULong, expected: ByteArray?, action: HistoryAction) =
+        saveUsing(name, previous, create = false, rekey = false, expected, beforeCommit = {}) { writer, commit ->
+            when (action) {
+                is HistoryAction.Setting -> Core.saveHistorySetting(handle, action.shown?.code ?: -1,
+                    action.choice.code, action.revision.toLong(), writer, commit)
+                is HistoryAction.ClearAll -> Core.clearAllHistory(handle, action.revision.toLong(), writer, commit)
+                is HistoryAction.ClearLog -> Core.clearChangeLog(handle, action.revision.toLong(), writer, commit)
+                is HistoryAction.ClearEntry -> Core.clearEntryHistory(handle, action.name, action.token, writer, commit)
+            }
+        }
+
+    private fun saveUsing(name: String, previous: ULong, create: Boolean, rekey: Boolean, expected: ByteArray?,
+                          beforeCommit: (ByteArray) -> Unit,
+                          nativeSave: (ByteArray?, VaultCommit) -> ByteArray?): ByteArray? = synchronized(revisionLock) {
         if (create) requireUnusedName(name)
         check(previous >= revisionFloor(name)) { "Another session saved this vault. Reopen before saving." }
         val writer = File(context.filesDir, "$name.writer")
         val last = writerStamp(name)
         var revision = previous
-        val bytes = Core.saveWithWriter(handle, last) { encoded, next, saved ->
+        val bytes = nativeSave(last) { encoded, next, saved ->
             val original = if (hasMergeFile(name)) observed(name)?.candidate else null
             if (hasMergeFile(name) && expected != null) {
                 check(original.contentEquals(expected)) { "The local vault changed. Reopen before saving." }
@@ -478,7 +496,7 @@ class VaultStorage internal constructor(
             }
             compactMerge(name, encoded)
             revision = saved.toULong()
-        }
+        } ?: return@synchronized null
         try {
             acceptRevision(name, revision, previous)
         } catch (failure: Exception) {

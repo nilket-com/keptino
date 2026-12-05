@@ -310,7 +310,8 @@ impl Vault {
 	}
 }
 
-const SECRET_FIELDS: [u8; 4] = [field::PASSWORD, field::PIN, field::NOTE, field::DESCRIPTOR];
+pub(super) const SECRET_FIELDS: [u8; 4] =
+	[field::PASSWORD, field::PIN, field::NOTE, field::DESCRIPTOR];
 
 pub(crate) struct SiblingSelection {
 	name: Zeroizing<String>,
@@ -433,7 +434,9 @@ impl Vault {
 	}
 }
 
-fn sibling_fields(entry: &PasswordEntry<LockedKey>) -> (Vec<(u8, Zeroizing<String>)>, Vec<u8>) {
+pub(super) fn sibling_fields(
+	entry: &PasswordEntry<LockedKey>,
+) -> (Vec<(u8, Zeroizing<String>)>, Vec<u8>) {
 	let mut fields = Vec::new();
 	let mut secrets = Vec::new();
 	for id in field::NAME..=field::DERIVATION_PATH {

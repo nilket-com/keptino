@@ -12,7 +12,10 @@
 //!   linux-vault recover <db> <password>        upload to each bucket that lost its copy (ADR 0091)
 //!   linux-vault merge-here|merge-there <db> <password>  open the first different bucket copy with its password on stdin
 
+mod history;
+
 use keptino::storage::{Database, PasswordEntry, buckets::Status, keys, persistence};
+use libkeptino::vault::HistoryState;
 use persistence::Keep;
 use serde_json::{Map, Value, json};
 use std::io::Read;
@@ -157,6 +160,45 @@ fn main() {
 				.unwrap();
 			println!("{}", vault.finish_protection_merge(&opened, keep).unwrap());
 		}
+		"history-enable" => {
+			let (_, started) =
+				vault.start_save_with(persistence::SaveAction::SetHistory(HistoryState::On));
+			let stage = match runtime.block_on(started) {
+				persistence::SaveStage::Merge(batch) => {
+					runtime.block_on(vault.finish_save_merge(*batch))
+				}
+				done => done,
+			};
+			assert!(matches!(stage, persistence::SaveStage::Done(_, true)));
+		}
+		"history" => {
+			let db = &vault.database;
+			let writer = vault.writer_file();
+			let stamps = history::log_stamps(&db.serialize());
+			let lines = db.change_log().unwrap();
+			assert_eq!(stamps.len(), lines.len());
+			let log: Vec<_> = stamps.into_iter().zip(lines).map(|(stamp, event)| {
+				let what = match event.action {
+					1 => format!("Added '{}'", event.entry_name.unwrap().as_str()),
+					2 => format!("Changed '{}'", event.entry_name.unwrap().as_str()),
+					68 if event.history_state == Some(HistoryState::On as u8) => "Turned entry history on".into(),
+					other => panic!("unexpected fixture action {other}"),
+				};
+				json!({"stamp": stamp, "time": event.wall_time_ms, "who": who(event.writer_id, event.derived, writer), "what": what})
+			}).collect();
+			let entries = db.entry_history("bank").unwrap();
+			let earlier = &entries[0];
+			println!(
+				"{}",
+				json!({
+					"state": db.history_setting().unwrap() as u8,
+					"log": log,
+					"earlier": earlier.entry.get_password().as_str(),
+					"earlier_who": who(earlier.writer_id, earlier.derived, writer),
+					"earlier_time": earlier.wall_time_ms,
+				})
+			);
+		}
 		"read" => {
 			eprintln!("{}", vault.status());
 			println!("{}", read(&vault.database));
@@ -225,5 +267,15 @@ fn main() {
 			}
 		}
 		_ => std::process::exit(2),
+	}
+}
+
+fn who(id: [u8; 8], derived: bool, local: Option<[u8; 16]>) -> String {
+	if local.is_some_and(|stamp| stamp[..8] == id) {
+		"this device".into()
+	} else if derived {
+		"an older Keptino".into()
+	} else {
+		format!("another device {}", hex::encode(&id[..4]))
 	}
 }

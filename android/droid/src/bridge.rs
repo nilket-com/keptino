@@ -3,6 +3,7 @@
 //! through a handle, so a stale one is an error and not a dangling pointer.
 
 mod bucket_sync;
+mod history;
 mod merging;
 mod repair;
 
@@ -1183,6 +1184,32 @@ pub extern "system" fn Java_com_keptino_app_Core_save<'local>(
 	})
 }
 
+fn persist_vault<'local>(
+	env: &mut JNIEnv<'local>,
+	commit: &JObject<'local>,
+	bytes: &[u8],
+	writer: Option<[u8; 16]>,
+	revision: u64,
+) -> Result<jbyteArray> {
+	let array = env.byte_array_from_slice(bytes).map_err(jni_error)?;
+	let writer = match writer {
+		Some(writer) => JObject::from(env.byte_array_from_slice(&writer).map_err(jni_error)?),
+		None => JObject::null(),
+	};
+	env.call_method(
+		commit,
+		"persist",
+		"([B[BJ)V",
+		&[
+			JValue::Object(&array),
+			JValue::Object(&writer),
+			JValue::Long(revision as jlong),
+		],
+	)
+	.map_err(jni_error)?;
+	Ok(array.into_raw())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_keptino_app_Core_saveWithWriter<'local>(
 	mut env: JNIEnv<'local>,
@@ -1197,25 +1224,7 @@ pub extern "system" fn Java_com_keptino_app_Core_saveWithWriter<'local>(
 		let mut result = std::ptr::null_mut();
 		with(handle, |vault| {
 			vault.save_with_writer(previous, |bytes, writer, revision| {
-				let array = env.byte_array_from_slice(bytes).map_err(jni_error)?;
-				let writer = match writer {
-					Some(writer) => {
-						JObject::from(env.byte_array_from_slice(&writer).map_err(jni_error)?)
-					}
-					None => JObject::null(),
-				};
-				env.call_method(
-					&commit,
-					"persist",
-					"([B[BJ)V",
-					&[
-						JValue::Object(&array),
-						JValue::Object(&writer),
-						JValue::Long(revision as jlong),
-					],
-				)
-				.map_err(jni_error)?;
-				result = array.into_raw();
+				result = persist_vault(env, &commit, bytes, writer, revision)?;
 				Ok(())
 			})
 		})?;

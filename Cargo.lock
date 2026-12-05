@@ -1859,6 +1859,7 @@ dependencies = [
  "droid",
  "hex",
  "keptino",
+ "libkeptino",
  "serde_json",
  "tokio",
  "zeroize",

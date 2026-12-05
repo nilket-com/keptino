@@ -3,6 +3,7 @@
 # vaults, using the Linux storage code unmodified against a signed TLS RustFS bucket.
 #
 #   ./run.sh              debug KDF (4 MiB), a few seconds
+#   ./run.sh history      change log and entry history through both heads
 #   ./run.sh release      release KDF (4 GiB of memory per unlock)
 #   ./run.sh fixtures [dir]  write unmarked fixtures and retain historical fixtures
 #   ./run.sh rotation-fixture <db> <output> <replacement test password>
@@ -49,7 +50,7 @@ mock="http://$(cat "$work/address")"
 # What linux/setup.sh stores, minus the TPM: `systemd-creds decrypt` is
 # replaced by a script that prints the file.
 case ${1:-debug} in
-	debug|check|rotation-fixture)
+	debug|history|check|rotation-fixture)
 		pepper=$(python3 -c 'import json; print(json.load(open("../droid/tests/fixtures/manifest.json"))["pepper_hex"])')
 		;;
 	release|fixtures)
@@ -240,7 +241,75 @@ check() { # <file> <profile>
 	linux read "$db" "${3:-$PASSWORD}" || { cat "$work/linux.log" >&2; exit 1; }
 }
 
+history_roundtrip() {
+	bin=$target_dir/debug
+	cargo build --quiet --locked --bin linux-vault --bin android-vault
+	local db=history-roundtrip file="$work/history-roundtrip.keptino"
+	local earlier='fixture earlier password'
+	local current='fixture newer password'
+	linux create "$db" "$PASSWORD" <<<"$(printf '[{"name":"bank","password":"%s"}]' "$earlier")"
+	linux history-enable "$db" "$PASSWORD"
+	linux write "$db" "$PASSWORD" <<<"$(printf '[{"name":"bank","password":"%s"}]' "$current")"
+	s3_download "$db" "$file"
+	linux history "$db" "$PASSWORD" >"$work/linux-original.json"
+	android history "$file" "$PASSWORD" "$pepper" 4096 >"$work/android-original.json"
+
+	android history-restore "$file" "$PASSWORD" "$pepper" 4096
+	android history "$file" "$PASSWORD" "$pepper" 4096 >"$work/android-restored.json"
+	s3_upload "$db" "$file"
+	expect 'the Linux vault reads the Android restoration' "$(linux read "$db" "$PASSWORD")" bank password "$earlier"
+	linux history "$db" "$PASSWORD" >"$work/linux-restored.json"
+
+	TZ=UTC python3 - "$work" "$earlier" "$current" <<'PYHISTORY'
+import datetime
+import json
+import pathlib
+import sys
+
+work, first, second = sys.argv[1:]
+
+def read(name):
+    return json.loads((pathlib.Path(work) / (name + ".json")).read_text())
+
+def date(milliseconds):
+    return datetime.datetime.fromtimestamp(milliseconds / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+def other(stamp):
+    return "another device " + stamp[16:24]
+
+def compare(linux, android, earlier, restored):
+    assert linux["state"] == android["state"] == 1
+    assert linux["earlier"] == android["earlier"] == earlier
+    assert date(linux["earlier_time"]) == date(android["earlier_time"])
+    assert linux["earlier_who"] == "this device"
+    assert android["earlier_who"] == other(linux["log"][-1]["stamp"])
+    left = {event["stamp"]: event for event in linux["log"]}
+    right = {event["stamp"]: event for event in android["log"]}
+    assert len(left) == len(right) == 3 + restored
+    assert left.keys() == right.keys()
+    restore_stamp = linux["log"][0]["stamp"] if restored else None
+    for stamp, event in left.items():
+        peer = right[stamp]
+        assert (event["what"], date(event["time"])) == (peer["what"], date(peer["time"]))
+        if stamp == restore_stamp:
+            assert event["who"] == other(stamp)
+            assert peer["who"] == "this device"
+            assert event["what"] == "Changed 'bank'"
+        else:
+            assert event["who"] == "this device"
+            assert peer["who"] == other(stamp)
+    return left
+
+original = compare(read("linux-original"), read("android-original"), first, False)
+restored = compare(read("linux-restored"), read("android-restored"), second, True)
+assert all(restored[stamp] == event for stamp, event in original.items())
+assert {event["what"] for event in original.values()} == {"Added 'bank'", "Turned entry history on", "Changed 'bank'"}
+print("ok: both heads agree on history, full event stamps, UTC dates and writer attribution")
+PYHISTORY
+}
+
 case "${1:-debug}" in
+	history) history_roundtrip ;;
 	rotation-fixture)
 		db=${2:?vault name}
 		bin=$target_dir/debug
@@ -267,6 +336,7 @@ case "${1:-debug}" in
 		s3_upload history-fixture "$work/history-fixture.keptino"
 		same 'both heads read the entry history fixture' \
 		    "$(linux read history-fixture "$PASSWORD")" "$(android read "$work/history-fixture.keptino" "$PASSWORD" "$pepper" 4096)"
+		history_roundtrip
 		;;
 	release) for form in 1 2 unmarked; do roundtrip release 4194304 "$form"; done ;;
 	fixtures)

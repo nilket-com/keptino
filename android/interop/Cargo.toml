@@ -20,6 +20,7 @@ write-unmarked = ["keptino/write-unmarked"]
 [dependencies]
 keptino = { path = "../../linux", features = ["harness"] }
 droid = { path = "../droid" }
+libkeptino = { path = "../../libkeptino" }
 hex = "0.4.3"
 serde_json = "1.0.149"
 tokio = { version = "1", features = ["rt"] }

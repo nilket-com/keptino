@@ -269,6 +269,7 @@ with session as serial:
               if device_pin:
                   instrument('randomized-keypad', 'com.keptino.app.SecretKeypadTest', {})
                   instrument('entry-kinds', 'com.keptino.app.EntryKindsTest', {})
+                  instrument('entry-history', 'com.keptino.app.EntryHistoryTest', {})
                   instrument('bitcoin-backup', 'com.keptino.app.BitcoinBackupTest', {})
               # The signing rehearsal spans APK installs and has its own runner.
               native_tests = 'com.keptino.app.VaultIntegrationTest'

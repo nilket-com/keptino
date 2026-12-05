@@ -91,7 +91,7 @@ internal fun VaultList(vm: VaultViewModel, lock: () -> Unit, export: () -> Unit,
             Box {
                 ActionIcon(R.drawable.action_more, "Vault actions", !vm.busy) { menu = true }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    listOf("Health" to vm::showHealth, "Change master password" to vm::showPasswordChange, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Storage" to storage, "Settings" to settings).forEach { (name, action) ->
+                    listOf("Health" to vm::showHealth, "Change master password" to vm::showPasswordChange, "Keys" to vm::showKeys, "Protection strength" to vm::showStrength, "Export" to export, "Storage" to storage, "History" to vm::openHistory, "Settings" to settings).forEach { (name, action) ->
                         DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; action() })
                     }
                 }
@@ -173,6 +173,7 @@ internal fun EntryEditor(vm: VaultViewModel, copy: (Int) -> Unit, delete: () -> 
             Text(vm.fields[0].ifBlank { "New entry" }, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (vm.canRenameEntry) TextButton(enabled = !vm.busy, onClick = { vm.requestRename { rename = true } }) { Text("Rename") }
+            if (vm.entryHasHistory) TextButton(enabled = !vm.busy, onClick = vm::openEntryHistory) { Text("History") }
             if (vm.deletableName != null) ActionIcon(R.drawable.action_delete, "Delete entry", tint = N.rose, click = delete)
         }
         if (vm.entryKind == EntryKind.Checklist && (vm.siblings.isNotEmpty() || vm.siblingProblem != null)) {
@@ -307,7 +308,7 @@ private fun EntryVersions(vm: VaultViewModel) {
 }
 
 @Composable
-private fun RevealedVersionField(value: ByteArray) {
+internal fun RevealedVersionField(value: ByteArray) {
     val chars = remember { displayChars(value.copyOf(), numberWords = false) }
     DisposableEffect(chars) { onDispose { chars.fill('\u0000') } }
     AndroidView(
@@ -325,7 +326,7 @@ private fun RevealedVersionField(value: ByteArray) {
     )
 }
 
-private fun versionLabel(field: Int, kind: EntryKind) = when (field) {
+internal fun versionLabel(field: Int, kind: EntryKind) = when (field) {
     1 -> "Name"
     2 -> "Username"
     3 -> if (kind == EntryKind.Bitcoin) "Recovery phrase" else "Password"
