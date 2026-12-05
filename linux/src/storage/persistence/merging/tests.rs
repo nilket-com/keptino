@@ -56,6 +56,22 @@ impl Fixture {
 		}
 	}
 
+	pub fn opened(&self) -> OpenedVault {
+		self.vault.clone()
+	}
+
+	pub fn peer_on_bucket(&self, edit: impl FnOnce(&Database)) {
+		let peer = open(&self.local());
+		edit(&peer);
+		let changed = peer.encode(false, KdfParams::DEBUG).unwrap();
+		self.put("aws", &changed);
+	}
+
+	pub fn start_editor_save(&self, vault: &OpenedVault) -> (SaveToken, SaveStage) {
+		let (token, started) = vault.start_save();
+		(token, block_on(started))
+	}
+
 	fn branch(&self, name: &str, content: &str) -> Vec<u8> {
 		let db = open(&self.origin);
 		set(&db, name, content);
@@ -1577,4 +1593,140 @@ fn retirement_requires_one_fresh_read_of_all_enabled_buckets_and_all_records_ena
 	fixture.put("aws", &fixture.origin);
 	attempts();
 	assert!(!has_merge_evidence(&fixture.dir, "main", base));
+}
+
+fn finish_history_save(vault: &mut OpenedVault, action: SaveAction) -> (String, bool) {
+	let (_, started) = vault.start_save_with(action);
+	let finished = match block_on(started) {
+		SaveStage::Merge(pending) => block_on(vault.finish_save_merge(*pending)),
+		done => done,
+	};
+	let SaveStage::Done(message, uploaded) = finished else {
+		panic!("a save can request only one merge")
+	};
+	(message, uploaded)
+}
+
+fn log_actions(vault: &Database) -> Vec<u8> {
+	vault
+		.change_log()
+		.unwrap()
+		.into_iter()
+		.map(|event| event.action)
+		.collect()
+}
+
+#[test]
+fn history_actions_commit_and_upload_the_same_state_to_other_copies() {
+	let mut fixture = Fixture::new("history-actions");
+	let original = open(&fixture.local());
+	let result = finish_history_save(&mut fixture.vault, SaveAction::SetHistory(HistoryState::On));
+	assert!(result.1, "{}", result.0);
+	let (peer, _) = merge(&original, &open(&fixture.object("aws"))).unwrap();
+	assert_eq!(peer.history_setting(), Ok(HistoryState::On));
+	assert_eq!(peer.change_log().unwrap()[0].history_state, Some(1));
+
+	set(&fixture.vault.database, "base", "updated");
+	block_on(fixture.vault.save_synced()).unwrap();
+	let with_history = open(&fixture.local());
+	assert_eq!(with_history.entry_history("base").unwrap().len(), 1);
+	let result = finish_history_save(
+		&mut fixture.vault,
+		SaveAction::ClearHistory(Some("base".into())),
+	);
+	assert!(result.1, "{}", result.0);
+	let (peer, _) = merge(&with_history, &open(&fixture.object("aws"))).unwrap();
+	assert!(peer.entry_history("base").unwrap().is_empty());
+	assert_eq!(log_actions(&peer)[0], 7);
+
+	let before_log_clear = open(&fixture.local());
+	let result = finish_history_save(&mut fixture.vault, SaveAction::ClearLog);
+	assert!(result.1, "{}", result.0);
+	assert!(fixture.buckets_match_local());
+	let (peer, _) = merge(&before_log_clear, &open(&fixture.object("aws"))).unwrap();
+	assert_eq!(log_actions(&peer), [71]);
+}
+
+#[test]
+fn clearing_the_log_then_merging_keeps_the_peers_unseen_event() {
+	let mut fixture = Fixture::new("history-unseen-event");
+	let peer = fixture.branch("unseen", "peer entry");
+	fixture.put("aws", &peer);
+	let (_, started) = fixture.vault.start_save_with(SaveAction::ClearLog);
+	assert_eq!(log_actions(&open(&fixture.local())), [71]);
+	let SaveStage::Merge(pending) = block_on(started) else {
+		panic!("the unseen event needs a merge");
+	};
+	let (status, uploaded) = fixture.complete(*pending);
+	assert!(uploaded, "{status}");
+	let saved = open(&fixture.local());
+	let events = saved.change_log().unwrap();
+	assert_eq!(events.len(), 2);
+	assert!(events.iter().any(|event| event.action == 71));
+	assert!(events.iter().any(|event| {
+		event.action == 1
+			&& event
+				.entry_name
+				.as_ref()
+				.is_some_and(|name| name.as_str() == "unseen")
+	}));
+	assert!(fixture.buckets_match_local());
+}
+
+#[test]
+fn a_failed_upload_leaves_the_local_clear_committed_for_the_next_save() {
+	let mut fixture = Fixture::new("history-clear-with-offline-bucket");
+	let previous = fixture.object("r2");
+	*fixture.buckets["r2"].refuse.lock().unwrap() = true;
+	let (status, _) = finish_history_save(&mut fixture.vault, SaveAction::ClearLog);
+	assert!(status.contains("Saved locally"), "{status}");
+	assert_eq!(fixture.object("r2"), previous);
+	assert_eq!(log_actions(&fixture.vault.database), [71]);
+	assert_eq!(log_actions(&open(&fixture.local())), [71]);
+	block_on(fixture.vault.save_synced()).unwrap();
+	assert!(fixture.buckets_match_local());
+	assert_eq!(log_actions(&open(&fixture.object("r2"))), [71]);
+}
+
+#[test]
+fn an_unchanged_history_setting_skips_the_local_write_and_bucket_requests() {
+	let mut fixture = Fixture::new("history-unchanged");
+	let local = fixture.local();
+	let revision = fixture.vault.database.revision();
+	let writer = fixture.vault.writer_file();
+	let status = finish_history_save(
+		&mut fixture.vault,
+		SaveAction::SetHistory(HistoryState::Off),
+	);
+	assert_eq!(status, ("Entry history is already off.".into(), true));
+	assert_eq!(fixture.local(), local);
+	assert_eq!(fixture.vault.database.revision(), revision);
+	assert_eq!(fixture.vault.writer_file(), writer);
+	assert!(
+		fixture
+			.buckets
+			.values()
+			.all(|bucket| *bucket.requests.lock().unwrap() == 0)
+	);
+}
+
+#[test]
+fn an_unverified_first_commit_refuses_a_history_action_and_leaves_its_state() {
+	let mut fixture = Fixture::new("history-unverified");
+	let local = fixture.local();
+	let revision = fixture.vault.database.revision();
+	fixture
+		.vault
+		.write_unverified
+		.store(true, Ordering::Release);
+	let (status, uploaded) =
+		finish_history_save(&mut fixture.vault, SaveAction::SetHistory(HistoryState::On));
+	assert!(!uploaded);
+	assert!(status.starts_with("Not saved:"), "{status}");
+	assert_eq!(
+		fixture.vault.database.history_setting(),
+		Ok(HistoryState::Off)
+	);
+	assert_eq!(fixture.vault.database.revision(), revision);
+	assert_eq!(fixture.local(), local);
 }

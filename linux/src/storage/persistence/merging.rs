@@ -2,7 +2,8 @@
 use super::*;
 use crate::storage::buckets::{MergeFailure, SaveBatch};
 use libkeptino::vault::{
-	MergeHold, MergeReport, OpenPeerError, Protection, merge, merge_across, report_between,
+	HistoryState, MergeHold, MergeReport, OpenPeerError, Protection, merge, merge_across,
+	report_between,
 };
 
 #[derive(Clone)]
@@ -17,12 +18,18 @@ pub struct PendingSave {
 	first: Committed,
 	batch: SaveBatch,
 	rekey: Option<RekeyMarker>,
+	history_action: bool,
 }
 
 impl PendingSave {
 	pub fn retry_message(&self) -> String {
+		let saved = if self.history_action {
+			"Saved locally."
+		} else {
+			"Saved."
+		};
 		format!(
-			"Saved. Not merged yet: save again to merge with {}.",
+			"{saved} Not merged yet: save again to merge with {}.",
 			self.batch.merge_names()
 		)
 	}
@@ -31,6 +38,23 @@ impl PendingSave {
 pub enum SaveStage {
 	Done(String, bool),
 	Merge(Box<PendingSave>),
+}
+
+pub enum SaveAction {
+	Ordinary,
+	SetHistory(HistoryState),
+	ClearHistory(Option<String>),
+	ClearLog,
+}
+
+impl SaveAction {
+	pub(crate) fn history_state(state: HistoryState) -> &'static str {
+		match state {
+			HistoryState::Off => "off",
+			HistoryState::On => "on",
+			HistoryState::IncludingWallets => "on, including Bitcoin wallets",
+		}
+	}
 }
 
 pub struct Wipe(Option<Database>);
@@ -91,6 +115,12 @@ enum EvidenceChange {
 	Across(merge_evidence::Entry),
 }
 
+struct CommitEvidence {
+	merged: bool,
+	change: EvidenceChange,
+	write_failed: bool,
+}
+
 fn write_database(
 	db: &Database,
 	dir: &Path,
@@ -100,6 +130,34 @@ fn write_database(
 	change: EvidenceChange,
 	evidence_write_failed: bool,
 ) -> Result<Committed, SaveFailure> {
+	Ok(write_database_with(
+		db,
+		dir,
+		name,
+		marker,
+		&SaveAction::Ordinary,
+		CommitEvidence {
+			merged,
+			change,
+			write_failed: evidence_write_failed,
+		},
+	)?
+	.expect("an ordinary save commits a revision"))
+}
+
+fn write_database_with(
+	db: &Database,
+	dir: &Path,
+	name: &str,
+	marker: Option<&RekeyMarker>,
+	action: &SaveAction,
+	commit: CommitEvidence,
+) -> Result<Option<Committed>, SaveFailure> {
+	let CommitEvidence {
+		merged,
+		change,
+		write_failed: evidence_write_failed,
+	} = commit;
 	let may_have_evidence = !matches!(
 		merge_evidence::read(dir, name, None),
 		merge_evidence::Read::None
@@ -122,91 +180,104 @@ fn write_database(
 	} else {
 		merge_evidence::Read::None
 	};
-	let bytes = db.save_with(
-		WRITE_AAD_FORMAT,
-		KdfParams::BUILD_DEFAULT,
-		read_writer(dir, name),
-		|bytes, writer, revision| {
-			let envelope = Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
-				.map_err(|err| SaveFailure::Refused(err.to_string()))?;
-			let next = Summary::of(bytes, &envelope);
-			let changing_salt = old.is_some_and(|copy| copy.salt != next.salt);
-			let rekeying = changing_salt || old.is_none() && marker.is_some();
-			let refused = || SaveFailure::Refused(merge_evidence::DAMAGED.into());
-			match change {
-				EvidenceChange::Carry => match evidence {
-					merge_evidence::Read::None => {
-						if let Some(old) = old {
-							merge_evidence::discard_staged_empty(dir, name, old)?;
-						}
+	let persist = |bytes: &[u8], writer: Option<[u8; 16]>, revision| -> Result<(), SaveFailure> {
+		let envelope = Envelope::parse(bytes, KdfParams::BUILD_DEFAULT)
+			.map_err(|err| SaveFailure::Refused(err.to_string()))?;
+		let next = Summary::of(bytes, &envelope);
+		let changing_salt = old.is_some_and(|copy| copy.salt != next.salt);
+		let rekeying = changing_salt || old.is_none() && marker.is_some();
+		let refused = || SaveFailure::Refused(merge_evidence::DAMAGED.into());
+		match change {
+			EvidenceChange::Carry => match evidence {
+				merge_evidence::Read::None => {
+					if let Some(old) = old {
+						merge_evidence::discard_staged_empty(dir, name, old)?;
 					}
-					merge_evidence::Read::Active(ref standing) => {
-						let mut successor = standing.clone().bind(next);
-						if let Some(old) = old.filter(|_| changing_salt) {
-							successor.authorize(old.digest, old.salt);
-						}
-						merge_evidence::stage(dir, name, Some(standing.clone()), successor)
-							.map_err(|_| refused())?;
-					}
-					merge_evidence::Read::Damaged => {
-						if rekeying {
-							return Err(refused());
-						}
-						if !evidence_write_failed {
-							let previous =
-								old.map(|copy| merge_evidence::Entry::for_copy(copy, true));
-							let _ = merge_evidence::stage(
-								dir,
-								name,
-								previous,
-								merge_evidence::Entry::for_copy(next, true),
-							);
-						}
-					}
-				},
-				EvidenceChange::Adopt => {
-					merge_evidence::adopt(dir, name, old, next).map_err(|err| {
-						SaveFailure::Refused(format!("Cannot record merge evidence: {err}"))
-					})?;
 				}
-				EvidenceChange::Across(successor) => {
-					let before = old.ok_or_else(refused)?;
-					let previous = evidence
-						.active()
-						.cloned()
-						.unwrap_or_else(|| merge_evidence::Entry::for_copy(before, false));
-					merge_evidence::stage(dir, name, Some(previous), successor.bind(next))
+				merge_evidence::Read::Active(ref standing) => {
+					let mut successor = standing.clone().bind(next);
+					if let Some(old) = old.filter(|_| changing_salt) {
+						successor.authorize(old.digest, old.salt);
+					}
+					merge_evidence::stage(dir, name, Some(standing.clone()), successor)
 						.map_err(|_| refused())?;
 				}
+				merge_evidence::Read::Damaged => {
+					if rekeying {
+						return Err(refused());
+					}
+					if !evidence_write_failed {
+						let previous = old.map(|copy| merge_evidence::Entry::for_copy(copy, true));
+						let _ = merge_evidence::stage(
+							dir,
+							name,
+							previous,
+							merge_evidence::Entry::for_copy(next, true),
+						);
+					}
+				}
+			},
+			EvidenceChange::Adopt => {
+				merge_evidence::adopt(dir, name, old, next).map_err(|err| {
+					SaveFailure::Refused(format!("Cannot record merge evidence: {err}"))
+				})?;
 			}
-			if let Some(marker) = marker {
-				let marker = RekeyMarker {
-					revision,
-					..marker.clone()
-				};
-				marker
-					.write_in(dir, name)
-					.map_err(|_| SaveFailure::Refused("Cannot record the rekey.".into()))?;
+			EvidenceChange::Across(successor) => {
+				let before = old.ok_or_else(refused)?;
+				let previous = evidence
+					.active()
+					.cloned()
+					.unwrap_or_else(|| merge_evidence::Entry::for_copy(before, false));
+				merge_evidence::stage(dir, name, Some(previous), successor.bind(next))
+					.map_err(|_| refused())?;
 			}
-			if let Some(writer) = writer {
-				write_writer(dir, name, &writer)?;
-			}
-			commit_local(dir, name, bytes)?;
-			if (merged || !matches!(evidence, merge_evidence::Read::None))
-				&& !merge_evidence::installed(dir, name, bytes)
-			{
-				return Err(SaveFailure::Unverified);
-			}
-			merge_evidence::compact(dir, name, next);
-			Ok(())
-		},
-	)?;
+		}
+		if let Some(marker) = marker {
+			let marker = RekeyMarker {
+				revision,
+				..marker.clone()
+			};
+			marker
+				.write_in(dir, name)
+				.map_err(|_| SaveFailure::Refused("Cannot record the rekey.".into()))?;
+		}
+		if let Some(writer) = writer {
+			write_writer(dir, name, &writer)?;
+		}
+		commit_local(dir, name, bytes)?;
+		if (merged || !matches!(evidence, merge_evidence::Read::None))
+			&& !merge_evidence::installed(dir, name, bytes)
+		{
+			return Err(SaveFailure::Unverified);
+		}
+		merge_evidence::compact(dir, name, next);
+		Ok(())
+	};
+	let writer = read_writer(dir, name);
+	let cost = KdfParams::BUILD_DEFAULT;
+	let bytes = match action {
+		SaveAction::Ordinary => db
+			.save_with(WRITE_AAD_FORMAT, cost, writer, persist)
+			.map(Some),
+		SaveAction::SetHistory(state) => {
+			db.save_history_setting_with(*state, WRITE_AAD_FORMAT, cost, writer, persist)
+		}
+		SaveAction::ClearHistory(name) => db
+			.save_clearing_history_with(name.as_deref(), WRITE_AAD_FORMAT, cost, writer, persist)
+			.map(Some),
+		SaveAction::ClearLog => db
+			.save_clearing_log_with(WRITE_AAD_FORMAT, cost, writer, persist)
+			.map(Some),
+	}?;
+	let Some(bytes) = bytes else {
+		return Ok(None);
+	};
 	let revision = db.revision().expect("the saved revision");
 	remember(dir, name, revision);
-	Ok(Committed {
+	Ok(Some(Committed {
 		bytes: Arc::new(bytes),
 		revision,
-	})
+	}))
 }
 
 impl OpenedVault {
@@ -216,6 +287,13 @@ impl OpenedVault {
 
 	/// The first save commits before the returned future polls any bucket.
 	pub fn start_save(&self) -> (SaveToken, impl Future<Output = SaveStage> + use<>) {
+		self.start_save_with(SaveAction::Ordinary)
+	}
+
+	pub fn start_save_with(
+		&self,
+		action: SaveAction,
+	) -> (SaveToken, impl Future<Output = SaveStage> + use<>) {
 		let sync = Arc::clone(&self.sync);
 		let token = SaveToken(Arc::clone(&sync));
 		let rekey = Arc::clone(&self.rekey);
@@ -262,23 +340,39 @@ impl OpenedVault {
 					));
 				}
 			}
-			write_database(
+			write_database_with(
 				&self.database,
 				&dir,
 				&name,
 				marker.as_ref(),
-				false,
-				EvidenceChange::Carry,
-				evidence_write_failed,
+				&action,
+				CommitEvidence {
+					merged: false,
+					change: EvidenceChange::Carry,
+					write_failed: evidence_write_failed,
+				},
 			)
 		})();
 		if matches!(local, Err(SaveFailure::Unverified)) {
 			self.pause_unverified();
 		}
 		let unverified = Arc::clone(&self.write_unverified);
+		let history_action = !matches!(action, SaveAction::Ordinary);
 		(token, async move {
 			let first = match local {
-				Ok(local) => local,
+				Ok(Some(local)) => local,
+				Ok(None) => {
+					let SaveAction::SetHistory(state) = action else {
+						unreachable!("only an unchanged setting skips the commit")
+					};
+					return SaveStage::Done(
+						format!(
+							"Entry history is already {}.",
+							SaveAction::history_state(state)
+						),
+						true,
+					);
+				}
 				Err(err) => return SaveStage::Done(format!("Not saved: {err}"), false),
 			};
 			let paused = {
@@ -305,6 +399,7 @@ impl OpenedVault {
 					first,
 					batch,
 					rekey: marker,
+					history_action,
 				}))
 			} else {
 				send_save(
@@ -316,6 +411,7 @@ impl OpenedVault {
 					batch,
 					first.bytes,
 					None,
+					history_action,
 				)
 				.await
 			}
@@ -357,6 +453,7 @@ impl OpenedVault {
 						pending.batch,
 						bytes,
 						note,
+						pending.history_action,
 					)
 					.await
 				}
@@ -830,6 +927,7 @@ async fn send_save(
 	batch: SaveBatch,
 	bytes: Arc<Vec<u8>>,
 	note: Option<String>,
+	history_action: bool,
 ) -> SaveStage {
 	if unverified.load(Ordering::Acquire) {
 		return SaveStage::Done(SaveFailure::Unverified.to_string(), false);
@@ -853,7 +951,11 @@ async fn send_save(
 			}
 		}
 	}
-	let status = report.message(None);
+	let status = if history_action {
+		report.history_save_message()
+	} else {
+		report.message(None)
+	};
 	let message = note.map_or_else(|| status.clone(), |note| format!("{note} {status}"));
 	if report.problems.is_empty() {
 		info(&status);

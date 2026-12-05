@@ -10,7 +10,7 @@ mod repair_file;
 pub use libkeptino::vault::Keep;
 #[cfg(test)]
 pub use merging::tests::Fixture as MergeFixture;
-pub use merging::{MergeCandidate, MergeSource, OpenMerge, SaveStage, SaveToken};
+pub use merging::{MergeCandidate, MergeSource, OpenMerge, SaveAction, SaveStage, SaveToken};
 #[path = "../../../platform/vault_file.rs"]
 mod vault_file;
 

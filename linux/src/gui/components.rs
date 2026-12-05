@@ -3,13 +3,17 @@
 //! commits, everything else outlined or an icon, secrets and figures in a
 //! monospace face, and a status line whose parts are separated by pipes.
 
+#[path = "history_components.rs"]
+mod history;
+pub(super) use history::{entry_history_screen, history_panel};
+
 use crate::gui::keypad::{self, Keypad, Layer, Target};
 use crate::gui::no_copy::no_copy;
 use crate::gui::note_box::{self, note_box};
 use crate::gui::paste_lines::paste_lines;
 use crate::gui::timed_copy::timed_copy;
 use crate::gui::{
-	messages::{InspectField, ListFilter, Message},
+	messages::{HistoryMessage, InspectField, ListFilter, Message},
 	state::{
 		GeneratorChoice, Inspect, KeysScreen, MergePanel, StorageScreen, StoredFingerprint,
 		StrengthForm, merge_key_name,
@@ -36,6 +40,7 @@ use libkeptino::checklist::{Checklist, MAX_ITEMS};
 use libkeptino::roaming::UvMode;
 use libkeptino::vault::{EntryKind, Keep, Protection};
 use libkeptino::{bitcoin, generator, health};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 const BUTTON_HEIGHT: u32 = 38;
@@ -59,6 +64,7 @@ const DIE: &[u8] = include_bytes!("icons/die.svg");
 const EYE_OPEN: &[u8] = include_bytes!("icons/show.svg");
 const EYE_CROSSED: &[u8] = include_bytes!("icons/hide.svg");
 const HEALTH: &[u8] = include_bytes!("icons/health.svg");
+const HISTORY: &[u8] = include_bytes!("icons/history.svg");
 const KEY: &[u8] = include_bytes!("icons/key.svg");
 const KEYPAD: &[u8] = include_bytes!("icons/keypad.svg");
 const LOCK: &[u8] = include_bytes!("icons/lock.svg");
@@ -84,8 +90,7 @@ pub fn theme() -> Theme {
 	)
 }
 
-/// The title bar: the brand, the vault's name once one is open, its three
-/// vault actions as icons, and the close button. The empty middle drags
+/// The title bar: the brand, the open vault's name and actions, and the close button. The empty middle drags
 /// the window.
 pub fn title_bar<'a>(vault: Option<&str>) -> Element<'a, Message> {
 	let mut bar = row![
@@ -114,6 +119,11 @@ pub fn title_bar<'a>(vault: Option<&str>) -> Element<'a, Message> {
 			.push(bar_icon(HEALTH, "Password health", Message::ShowHealth))
 			.push(bar_icon(KEY, "Password and keys", Message::ShowKeys))
 			.push(bar_icon(STORAGE, "Storage", Message::ShowStorage))
+			.push(bar_icon(
+				HISTORY,
+				"Change log and entry history",
+				Message::History(HistoryMessage::OpenPanel),
+			))
 			.push(bar_icon(LOCK, "Lock (Ctrl+L)", Message::Lock))
 			.push(
 				container(space::horizontal())
@@ -519,6 +529,7 @@ pub struct EditorView<'a> {
 	pub entry: &'a PasswordEntry,
 	/// The editor shows a stored entry rather than a new one.
 	pub is_stored: bool,
+	pub history_available: bool,
 	/// The kind of that stored entry, which decides the kinds on offer.
 	pub stored_kind: Option<EntryKind>,
 	/// The text in a checklist's Add field.
@@ -731,7 +742,11 @@ pub(super) fn version_secret_fields(kind: EntryKind) -> &'static [(&'static str,
 	}
 }
 
-fn version_fields<'a>(view: &EditorView<'a>, entry: &'a PasswordEntry) -> Element<'a, Message> {
+fn read_only_fields<'a>(
+	entry: &'a PasswordEntry,
+	secrets: &'a BTreeMap<u8, Zeroizing<String>>,
+	wrapping: text::Wrapping,
+) -> iced::widget::Column<'a, Message> {
 	let mut fields = column![].spacing(10);
 	for (label, value) in [
 		("Name", entry.get_name()),
@@ -742,16 +757,21 @@ fn version_fields<'a>(view: &EditorView<'a>, entry: &'a PasswordEntry) -> Elemen
 		("Path", entry.get_derivation_path()),
 	] {
 		if !value.is_empty() {
-			fields = fields.push(labeled_row(label, row![text(value)]));
+			fields = fields.push(labeled_row(label, row![text(value).wrapping(wrapping)]));
 		}
 	}
 	for &(label, id) in version_secret_fields(entry.kind()) {
-		let value = view
-			.version_secrets
-			.get(&id)
-			.map_or("Hidden", |value| value.as_str());
-		fields = fields.push(labeled_row(label, row![text(value).font(Font::MONOSPACE)]));
+		let value = secrets.get(&id).map_or("Hidden", |value| value.as_str());
+		fields = fields.push(labeled_row(
+			label,
+			row![text(value).font(Font::MONOSPACE).wrapping(wrapping)],
+		));
 	}
+	fields
+}
+
+fn version_fields<'a>(view: &EditorView<'a>, entry: &'a PasswordEntry) -> Element<'a, Message> {
+	let fields = read_only_fields(entry, view.version_secrets, text::Wrapping::default());
 	let reveal = if view.version_secrets.is_empty() {
 		"Reveal secrets"
 	} else {
@@ -1849,7 +1869,7 @@ fn entry_fields<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 /// New and Delete on the left; on the right what is not set or saved,
 /// Revert, Set entry and Save. Every button in the row looks alike; the
 /// amber note carries the state.
-fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
+pub(super) fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 	let marker = if view.draft {
 		"Entry edited, not set".to_owned()
 	} else {
@@ -1888,6 +1908,13 @@ fn action_row<'a>(view: &EditorView<'a>) -> Element<'a, Message> {
 			colors::TEXT
 		),
 		rename,
+		outline_button_maybe(
+			"History",
+			view.history_available
+				.then_some(Message::History(HistoryMessage::OpenEntry)),
+			colors::COBALT,
+			colors::TEXT,
+		),
 	]
 	.spacing(10)
 	.align_y(Center);

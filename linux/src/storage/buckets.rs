@@ -820,6 +820,18 @@ pub(super) struct Report {
 
 impl Report {
 	pub(super) fn message(&self, paused: Option<&str>) -> String {
+		self.message_with_saved_line(paused, "Saved.")
+	}
+
+	pub(super) fn history_save_message(&self) -> String {
+		if self.problems.is_empty() {
+			self.message(None)
+		} else {
+			self.message_with_saved_line(None, "Saved locally.")
+		}
+	}
+
+	fn message_with_saved_line(&self, paused: Option<&str>, saved: &str) -> String {
 		if let Some(reason) = paused {
 			return format!("Saved locally only. {reason}");
 		}
@@ -845,7 +857,7 @@ impl Report {
 				_ => format!("{name} holds a copy not synced here"),
 			});
 		}
-		format!("Saved. {}.", parts.join("; "))
+		format!("{saved} {}.", parts.join("; "))
 	}
 }
 

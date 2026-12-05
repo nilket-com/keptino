@@ -4,7 +4,7 @@ use crate::storage::persistence::{
 	Keep, MergeSource, OpenMerge, OpenedVault, Refusal, SaveStage, SaveToken,
 };
 use iced::widget::text_editor;
-use libkeptino::vault::EntryKind;
+use libkeptino::vault::{EntryKind, HistoryState, Stamp};
 use std::sync::{Arc, atomic::AtomicBool};
 use zeroize::Zeroizing;
 
@@ -24,6 +24,21 @@ pub enum InspectField {
 	Fingerprint,
 	Path,
 	Descriptor,
+}
+
+#[derive(Clone)]
+pub enum HistoryMessage {
+	OpenPanel,
+	OpenEntry,
+	Back,
+	Choose(HistoryState),
+	ChangeSetting,
+	ClearAll,
+	ClearLog,
+	ClearEntry,
+	Select(Stamp),
+	Reveal(Stamp),
+	Restore(Stamp),
 }
 
 #[derive(Clone)]
@@ -140,6 +155,7 @@ pub enum Message {
 	QuerySubmit,
 	Save,
 	ShowHealth,
+	History(HistoryMessage),
 	SaveResult(String),
 	SaveStage(
 		SaveToken,

@@ -1,7 +1,14 @@
+#[path = "history_state.rs"]
+pub(super) mod history;
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod history_tests;
+
 use crate::gui::keypad::{self, Keypad};
 use crate::gui::{
 	clipboard, components,
-	messages::{InspectField, ListFilter, Message},
+	messages::{HistoryMessage, InspectField, ListFilter, Message},
 	session_lock,
 };
 use crate::storage::KdfParams;
@@ -10,10 +17,11 @@ use crate::storage::{
 	buckets::{self, Status},
 	persistence::{
 		self, CopyChoice, Displaced, MergeCandidate, OpenMerge, OpenedVault, Pick, Refusal,
-		SaveStage, SaveToken,
+		SaveAction, SaveStage, SaveToken,
 	},
 	profiles, strength,
 };
+use history::{HistoryQuestion, HistoryView};
 use iced::{
 	Element, Event, Size, Subscription, Task, application, keyboard,
 	widget::{
@@ -502,6 +510,7 @@ struct UnlockedState {
 	status: String,
 	vault: OpenedVault,
 	saving: bool,
+	saving_history: bool,
 	protection_changed_during_save: bool,
 	versions: Vec<Sibling<crate::storage::SecretMemory>>,
 	version_writer: Option<[u8; 16]>,
@@ -517,6 +526,9 @@ struct UnlockedState {
 	keys: Option<Box<KeysScreen>>,
 	/// The Storage panel in place of the editor, if any (ADR 0088).
 	storage: Option<Box<StorageScreen>>,
+	history: Option<HistoryView>,
+	history_question: Option<HistoryQuestion>,
+	history_available: bool,
 	/// The names the find text lands on, in navigation order.
 	matches: Vec<String>,
 	/// The entry on screen has edits that are not set.
@@ -575,6 +587,7 @@ impl UnlockedState {
 			status: vault.status_after(vault.newest().map(components::newest_line).as_deref()),
 			vault,
 			saving: false,
+			saving_history: false,
 			protection_changed_during_save: false,
 			versions: Vec::new(),
 			version_writer: None,
@@ -586,6 +599,9 @@ impl UnlockedState {
 			health: None,
 			keys: None,
 			storage: None,
+			history: None,
+			history_question: None,
+			history_available: false,
 			matches: Vec::new(),
 			draft: false,
 			unsaved: false,
@@ -960,6 +976,7 @@ impl UnlockedState {
 		self.checklist_add.zeroize();
 		self.close_generator();
 		self.load_versions(true);
+		self.refresh_history();
 		if std::mem::take(&mut self.draft) {
 			" Unset edits were discarded."
 		} else {
@@ -1174,6 +1191,7 @@ impl UnlockedState {
 			find_count: self.find_count(),
 			entry: &self.password_entry,
 			is_stored: self.opened.is_some(),
+			history_available: self.history_available,
 			stored_kind: self.stored_kind(),
 			checklist_add: &self.checklist_add,
 			revealed: components::Revealed {
@@ -1515,6 +1533,7 @@ impl UnlockedState {
 				self.refresh_list();
 				if !is_opened || is_new {
 					self.load_versions(false);
+					self.refresh_history();
 				}
 				self.status = if let Some(old) = copied_from {
 					format!(
@@ -1595,7 +1614,13 @@ impl UnlockedState {
 					} else {
 						""
 					};
-					self.status = format!("Delete '{name}'?{extra} Press Delete again to confirm.");
+					let history = if self.history_available {
+						" This deletes its history too."
+					} else {
+						""
+					};
+					self.status =
+						format!("Delete '{name}'?{extra}{history} Press Delete again to confirm.");
 				} else {
 					self.confirm_delete = false;
 					if db.delete_password_entry(&name) {
@@ -1920,7 +1945,7 @@ fn update(app_state: &mut AppState, message: Message) -> Task<Message> {
 	// message goes on to be refused with the rest (ADR 0074).
 	let refused = touches_entry(&message)
 		&& matches!(app_state, AppState::Unlocked(state)
-			if state.password_entry.kind() == EntryKind::Unknown);
+			if state.password_entry.kind() == EntryKind::Unknown || state.history.is_some());
 	let keypad = match app_state {
 		AppState::Locked(state) => &mut state.keypad,
 		AppState::Unlocked(state) => &mut state.keypad,
@@ -2077,16 +2102,30 @@ fn view(app_state: &AppState) -> Element<'_, Message> {
 			components::with_keypad(screen, keypad.as_deref())
 		}
 		AppState::Unlocked(state) => {
-			let screen = match (&state.health, &state.keys, &state.inspect, &state.storage) {
-				(Some(report), _, _, _) => components::health_screen(report, &state.status),
-				(None, Some(keys), _, _) => components::keys_screen(keys, &state.status),
-				(None, None, Some(inspect), _) => {
+			let screen = match (
+				&state.history,
+				&state.health,
+				&state.keys,
+				&state.inspect,
+				&state.storage,
+			) {
+				(Some(HistoryView::Panel(panel)), ..) => {
+					components::history_panel(panel, state.history_question.as_ref(), &state.status)
+				}
+				(Some(HistoryView::Entry(history)), ..) => components::entry_history_screen(
+					history,
+					state.history_question.as_ref(),
+					&state.status,
+				),
+				(None, Some(report), _, _, _) => components::health_screen(report, &state.status),
+				(None, None, Some(keys), _, _) => components::keys_screen(keys, &state.status),
+				(None, None, None, Some(inspect), _) => {
 					components::inspect_screen(inspect, &state.status)
 				}
-				(None, None, None, Some(storage)) => {
+				(None, None, None, None, Some(storage)) => {
 					components::storage_screen(storage, &state.status)
 				}
-				(None, None, None, None) => components::editor_screen(state.editor_view()),
+				(None, None, None, None, None) => components::editor_screen(state.editor_view()),
 			};
 			components::with_keypad(screen, state.keypad.as_deref())
 		}
@@ -2367,8 +2406,32 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 			};
 			return Task::none();
 		}
+		Message::Escape if state.history.is_some() => Message::History(HistoryMessage::Back),
 		message => message,
 	};
+	if state.history.is_some()
+		&& (touches_entry(&message)
+			|| matches!(
+				message,
+				Message::OpenEntry(_)
+					| Message::NavigatePrevious
+					| Message::NavigateNext
+					| Message::FocusFind
+					| Message::ToggleList
+					| Message::PasswordEntryDelete
+					| Message::PasswordEntryRename
+					| Message::PasswordEntryRenameConfirm
+					| Message::PasswordEntryNew
+					| Message::PasswordEntryRevert
+					| Message::SiblingTab(_)
+					| Message::SiblingReveal
+					| Message::KeepVersion
+					| Message::SplitVersion
+					| Message::ConfirmSplit
+					| Message::SelectionCopied
+			)) {
+		return Task::none();
+	}
 	if state.update_versions(&message) {
 		return Task::none();
 	}
@@ -2459,6 +2522,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 		status,
 		vault,
 		saving,
+		saving_history,
 		protection_changed_during_save,
 		confirm_delete: _,
 		health,
@@ -3070,29 +3134,17 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				}
 			}
 		}
-		Message::Save => {
-			if *saving {
-				return Task::none();
-			}
-			if let Some(screen) = storage.as_mut() {
-				screen.merge = None;
-			}
-			*saving = true;
-			*protection_changed_during_save = false;
-			*unsaved = false;
-			*saving_names = set_names.clone();
-			*status = "Saving Database...".to_string();
-			let (token, started) = vault.start_save();
-			return save_task(token, started);
-		}
+		Message::History(action) => return state.update_history(action),
+		Message::Save => return state.begin_save(SaveAction::Ordinary),
 		Message::SaveResult(msg) => {
 			*saving = false;
 			// Saved locally counts as saved; nothing written does not.
 			let failed = msg.starts_with("Not saved") || msg.starts_with("Local save failed");
 			let carried = std::mem::take(saving_names);
-			if failed {
+			let history = std::mem::take(saving_history);
+			if failed && !history {
 				*unsaved = true;
-			} else {
+			} else if !failed {
 				// A set made while the save ran is newer than the one it
 				// wrote, and stays flagged; a deleted name is already gone.
 				set_names.retain(|name, number| carried.get(name) != Some(number));
@@ -3101,6 +3153,7 @@ fn update_unlocked(message: Message, app_state: &mut AppState) -> Task<Message> 
 				screen.rows = vault.storage_rows();
 			}
 			*status = msg;
+			state.refresh_history();
 		}
 		Message::CloseWindow => {
 			// Closing drops what is not saved, so it is asked once first
